@@ -1,0 +1,4328 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-12-07T13:26:08",
+    "ignored_checks": [
+        {
+            "description": "Global label only appears once in the schematic",
+            "key": "single_global_label"
+        },
+        {
+            "description": "Four connection points are joined together",
+            "key": "four_way_junction"
+        },
+        {
+            "description": "SPICE model issue",
+            "key": "simulation_model_issue"
+        },
+        {
+            "description": "Assigned footprint doesn't match footprint filters",
+            "key": "footprint_filter"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/5a218bce-0376-40aa-b768-b359859d8e79",
+            "violations": [
+                {
+                    "description": "当前配置中不包含封装库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 J2 [CONN2]",
+                            "pos": {
+                                "x": 30.48,
+                                "y": 33.02
+                            },
+                            "uuid": "6e8bc7f3-dec8-4ce6-83bc-d868598acaec"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 J2 [CONN2]",
+                            "pos": {
+                                "x": 30.48,
+                                "y": 33.02
+                            },
+                            "uuid": "6e8bc7f3-dec8-4ce6-83bc-d868598acaec"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C1 [C]",
+                            "pos": {
+                                "x": 30.48,
+                                "y": 93.98
+                            },
+                            "uuid": "504b99e9-f179-4209-b33b-76a80e0cdf6c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C1 [C]",
+                            "pos": {
+                                "x": 30.48,
+                                "y": 93.98
+                            },
+                            "uuid": "504b99e9-f179-4209-b33b-76a80e0cdf6c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 U1 [ME6211C33]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 68.58
+                            },
+                            "uuid": "389b1358-23a4-4940-9570-e538de30c168"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 U1 [ME6211C33]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 68.58
+                            },
+                            "uuid": "389b1358-23a4-4940-9570-e538de30c168"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Connector_PinHeader_2.54mm'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_1 [CONN4_C2]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 264.16
+                            },
+                            "uuid": "6327ea4c-e3b5-4b6a-8661-7810b4268457"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_1 [CONN4_C2]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 264.16
+                            },
+                            "uuid": "6327ea4c-e3b5-4b6a-8661-7810b4268457"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Connector_PinHeader_2.54mm'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_3 [CONN4_C2]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 320.04
+                            },
+                            "uuid": "9ff76c9a-7a61-494a-94b8-9fb6fc545d06"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_3 [CONN4_C2]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 320.04
+                            },
+                            "uuid": "9ff76c9a-7a61-494a-94b8-9fb6fc545d06"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C2 [C]",
+                            "pos": {
+                                "x": 60.96,
+                                "y": 93.98
+                            },
+                            "uuid": "dd8b80c5-a76c-4d79-8ed2-e4820130f812"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C2 [C]",
+                            "pos": {
+                                "x": 60.96,
+                                "y": 93.98
+                            },
+                            "uuid": "dd8b80c5-a76c-4d79-8ed2-e4820130f812"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Diode_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 D2 [TVS]",
+                            "pos": {
+                                "x": 71.12,
+                                "y": 33.02
+                            },
+                            "uuid": "c214edc5-c656-44a6-bcc9-db942f64b132"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 D2 [TVS]",
+                            "pos": {
+                                "x": 71.12,
+                                "y": 33.02
+                            },
+                            "uuid": "c214edc5-c656-44a6-bcc9-db942f64b132"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Connector_JST'",
+                    "items": [
+                        {
+                            "description": "符号 J10 [SH12P]",
+                            "pos": {
+                                "x": 78.74,
+                                "y": 167.64
+                            },
+                            "uuid": "33e6c92c-c129-43b7-bd68-5da71a66caa7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 J10 [SH12P]",
+                            "pos": {
+                                "x": 78.74,
+                                "y": 167.64
+                            },
+                            "uuid": "33e6c92c-c129-43b7-bd68-5da71a66caa7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C21 [C]",
+                            "pos": {
+                                "x": 86.36,
+                                "y": 60.96
+                            },
+                            "uuid": "b9ce652a-095a-4dd1-80af-5e6aa726e6a0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C21 [C]",
+                            "pos": {
+                                "x": 86.36,
+                                "y": 60.96
+                            },
+                            "uuid": "b9ce652a-095a-4dd1-80af-5e6aa726e6a0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C3 [C]",
+                            "pos": {
+                                "x": 91.44,
+                                "y": 93.98
+                            },
+                            "uuid": "7f9363ff-f1d8-4561-8445-367f67658a5e"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C3 [C]",
+                            "pos": {
+                                "x": 91.44,
+                                "y": 93.98
+                            },
+                            "uuid": "7f9363ff-f1d8-4561-8445-367f67658a5e"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Connector_PinHeader_2.54mm'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_2 [CONN4_C2]",
+                            "pos": {
+                                "x": 106.68,
+                                "y": 264.16
+                            },
+                            "uuid": "85425cb6-cb03-4ccd-9ef9-0729b51295f0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_2 [CONN4_C2]",
+                            "pos": {
+                                "x": 106.68,
+                                "y": 264.16
+                            },
+                            "uuid": "85425cb6-cb03-4ccd-9ef9-0729b51295f0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Connector_PinHeader_2.54mm'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_4 [CONN4_C2]",
+                            "pos": {
+                                "x": 106.68,
+                                "y": 320.04
+                            },
+                            "uuid": "84e1f540-ae8f-4d37-b6a2-cfd76b0be1fa"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 TP_C2_4 [CONN4_C2]",
+                            "pos": {
+                                "x": 106.68,
+                                "y": 320.04
+                            },
+                            "uuid": "84e1f540-ae8f-4d37-b6a2-cfd76b0be1fa"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_THT'",
+                    "items": [
+                        {
+                            "description": "符号 C_BULK [C]",
+                            "pos": {
+                                "x": 111.76,
+                                "y": 33.02
+                            },
+                            "uuid": "0c909c78-d4ed-48d2-8c13-8b6bba3ecefb"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C_BULK [C]",
+                            "pos": {
+                                "x": 111.76,
+                                "y": 33.02
+                            },
+                            "uuid": "0c909c78-d4ed-48d2-8c13-8b6bba3ecefb"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C22 [C]",
+                            "pos": {
+                                "x": 121.92,
+                                "y": 60.96
+                            },
+                            "uuid": "18940780-d742-4f61-9c3d-c9bb1f89d276"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C22 [C]",
+                            "pos": {
+                                "x": 121.92,
+                                "y": 60.96
+                            },
+                            "uuid": "18940780-d742-4f61-9c3d-c9bb1f89d276"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C4 [C]",
+                            "pos": {
+                                "x": 121.92,
+                                "y": 93.98
+                            },
+                            "uuid": "575a69d8-978e-4ef8-8d29-ac80749baf37"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C4 [C]",
+                            "pos": {
+                                "x": 121.92,
+                                "y": 93.98
+                            },
+                            "uuid": "575a69d8-978e-4ef8-8d29-ac80749baf37"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_DFN_QFN'",
+                    "items": [
+                        {
+                            "description": "符号 U11 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 63.5
+                            },
+                            "uuid": "d446af8b-b479-473f-bb2b-ce05e742f795"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 U11 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 63.5
+                            },
+                            "uuid": "d446af8b-b479-473f-bb2b-ce05e742f795"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C11 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 101.6
+                            },
+                            "uuid": "a32d4365-e066-41fb-89ce-1ba5747d95f4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C11 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 101.6
+                            },
+                            "uuid": "a32d4365-e066-41fb-89ce-1ba5747d95f4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_DFN_QFN'",
+                    "items": [
+                        {
+                            "description": "符号 U12 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 152.4
+                            },
+                            "uuid": "dc06b583-8345-4e82-82ec-7cec1cbc76b6"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 U12 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 152.4
+                            },
+                            "uuid": "dc06b583-8345-4e82-82ec-7cec1cbc76b6"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C12 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 190.5
+                            },
+                            "uuid": "e7b97615-9448-4b31-a529-cffac2e68958"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C12 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 190.5
+                            },
+                            "uuid": "e7b97615-9448-4b31-a529-cffac2e68958"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_DFN_QFN'",
+                    "items": [
+                        {
+                            "description": "符号 U13 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 241.3
+                            },
+                            "uuid": "a951e5b3-1880-434d-9cef-424ac3bc48d0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 U13 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 241.3
+                            },
+                            "uuid": "a951e5b3-1880-434d-9cef-424ac3bc48d0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C13 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 279.4
+                            },
+                            "uuid": "49d5c8bc-ed4c-4e6d-88e3-2653e33187c8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C13 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 279.4
+                            },
+                            "uuid": "49d5c8bc-ed4c-4e6d-88e3-2653e33187c8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_DFN_QFN'",
+                    "items": [
+                        {
+                            "description": "符号 U14 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 330.2
+                            },
+                            "uuid": "3cc9f9e1-834b-45fa-9d06-04ca2bdeabd6"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 U14 [EFM8BB21]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 330.2
+                            },
+                            "uuid": "3cc9f9e1-834b-45fa-9d06-04ca2bdeabd6"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C14 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 368.3
+                            },
+                            "uuid": "88372089-4b57-4692-aeba-ff9f390dbb2c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C14 [C]",
+                            "pos": {
+                                "x": 187.96,
+                                "y": 368.3
+                            },
+                            "uuid": "88372089-4b57-4692-aeba-ff9f390dbb2c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C15 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 101.6
+                            },
+                            "uuid": "cc7b7ebf-5140-4a79-aa4a-ed8491d5f920"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C15 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 101.6
+                            },
+                            "uuid": "cc7b7ebf-5140-4a79-aa4a-ed8491d5f920"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C16 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 190.5
+                            },
+                            "uuid": "0c3fb3de-2e35-43a1-aecb-32bdadc0fc05"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C16 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 190.5
+                            },
+                            "uuid": "0c3fb3de-2e35-43a1-aecb-32bdadc0fc05"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C17 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 279.4
+                            },
+                            "uuid": "37ab0f75-ae54-4646-ad1b-90cc44129bea"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C17 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 279.4
+                            },
+                            "uuid": "37ab0f75-ae54-4646-ad1b-90cc44129bea"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Capacitor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 C18 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 368.3
+                            },
+                            "uuid": "8efeb03e-1ce0-4940-b7f0-821bf865e834"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 C18 [C]",
+                            "pos": {
+                                "x": 218.44,
+                                "y": 368.3
+                            },
+                            "uuid": "8efeb03e-1ce0-4940-b7f0-821bf865e834"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R25 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 40.64
+                            },
+                            "uuid": "727a4f54-32ab-4cde-a3ed-34acb6f7310c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R25 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 40.64
+                            },
+                            "uuid": "727a4f54-32ab-4cde-a3ed-34acb6f7310c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R1 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 63.5
+                            },
+                            "uuid": "7e7509bb-d0c2-4f37-9ee9-154d787a537f"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R1 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 63.5
+                            },
+                            "uuid": "7e7509bb-d0c2-4f37-9ee9-154d787a537f"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R27 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 91.44
+                            },
+                            "uuid": "355e025e-9a0e-4a60-abb1-1d808c4c9294"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R27 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 91.44
+                            },
+                            "uuid": "355e025e-9a0e-4a60-abb1-1d808c4c9294"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R40 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 129.54
+                            },
+                            "uuid": "bc7a8be3-d111-4bdd-9f26-7b1e1882cf0e"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R40 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 129.54
+                            },
+                            "uuid": "bc7a8be3-d111-4bdd-9f26-7b1e1882cf0e"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R4 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 152.4
+                            },
+                            "uuid": "5faba7f7-2123-47c6-8a18-d7a4a76ee9bd"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R4 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 152.4
+                            },
+                            "uuid": "5faba7f7-2123-47c6-8a18-d7a4a76ee9bd"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R42 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 180.34
+                            },
+                            "uuid": "b807041f-f459-4193-8170-2f4ee11182f8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R42 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 180.34
+                            },
+                            "uuid": "b807041f-f459-4193-8170-2f4ee11182f8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R55 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 218.44
+                            },
+                            "uuid": "238c24e1-474e-4c0b-9fdc-8ade225fce07"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R55 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 218.44
+                            },
+                            "uuid": "238c24e1-474e-4c0b-9fdc-8ade225fce07"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R7 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 241.3
+                            },
+                            "uuid": "f326173d-01c8-4565-aaef-7c7f0763822b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R7 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 241.3
+                            },
+                            "uuid": "f326173d-01c8-4565-aaef-7c7f0763822b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R57 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 269.24
+                            },
+                            "uuid": "ec2dcbcd-a2ea-4394-bc73-bd423b604060"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R57 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 269.24
+                            },
+                            "uuid": "ec2dcbcd-a2ea-4394-bc73-bd423b604060"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R70 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 307.34
+                            },
+                            "uuid": "e40cf0f9-039b-40cb-90fe-2aa665e5c2f3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R70 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 307.34
+                            },
+                            "uuid": "e40cf0f9-039b-40cb-90fe-2aa665e5c2f3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R10 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 330.2
+                            },
+                            "uuid": "f78263a0-e5c7-4501-b9ac-f298ec66410b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R10 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 330.2
+                            },
+                            "uuid": "f78263a0-e5c7-4501-b9ac-f298ec66410b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R72 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 358.14
+                            },
+                            "uuid": "125bd1c4-1e3f-41e6-97fd-d8855fac4f12"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R72 [R]",
+                            "pos": {
+                                "x": 259.08,
+                                "y": 358.14
+                            },
+                            "uuid": "125bd1c4-1e3f-41e6-97fd-d8855fac4f12"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R26 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 63.5
+                            },
+                            "uuid": "c864797c-5725-4149-a1c7-ed876c8cad6f"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R26 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 63.5
+                            },
+                            "uuid": "c864797c-5725-4149-a1c7-ed876c8cad6f"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R28 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 91.44
+                            },
+                            "uuid": "84dbb673-cdbc-40e0-be20-21d67e0ecdc3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R28 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 91.44
+                            },
+                            "uuid": "84dbb673-cdbc-40e0-be20-21d67e0ecdc3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R41 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 152.4
+                            },
+                            "uuid": "a68ab883-12d4-4c7e-9ecb-da9018d414cb"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R41 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 152.4
+                            },
+                            "uuid": "a68ab883-12d4-4c7e-9ecb-da9018d414cb"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R43 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 180.34
+                            },
+                            "uuid": "cce6c636-2770-4063-8a1c-607d69b41b2b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R43 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 180.34
+                            },
+                            "uuid": "cce6c636-2770-4063-8a1c-607d69b41b2b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R56 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 241.3
+                            },
+                            "uuid": "bf0378fa-beaa-40ce-aaa7-631911066f17"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R56 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 241.3
+                            },
+                            "uuid": "bf0378fa-beaa-40ce-aaa7-631911066f17"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R58 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 269.24
+                            },
+                            "uuid": "ee64d6ad-f1b1-4caf-8b95-da30cf724bae"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R58 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 269.24
+                            },
+                            "uuid": "ee64d6ad-f1b1-4caf-8b95-da30cf724bae"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R71 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 330.2
+                            },
+                            "uuid": "8121d1dc-f9d9-43ca-b12e-ee9cdb774966"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R71 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 330.2
+                            },
+                            "uuid": "8121d1dc-f9d9-43ca-b12e-ee9cdb774966"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R73 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 358.14
+                            },
+                            "uuid": "09d1644a-522c-4ecd-a574-629e34c1855d"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R73 [R]",
+                            "pos": {
+                                "x": 287.02,
+                                "y": 358.14
+                            },
+                            "uuid": "09d1644a-522c-4ecd-a574-629e34c1855d"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q14 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 43.18
+                            },
+                            "uuid": "d196d536-3cd2-4c27-acf3-f5f2b712854a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q14 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 43.18
+                            },
+                            "uuid": "d196d536-3cd2-4c27-acf3-f5f2b712854a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q24 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 132.08
+                            },
+                            "uuid": "e8cfbc5d-6ad8-4a36-8b46-1c474303efc6"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q24 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 132.08
+                            },
+                            "uuid": "e8cfbc5d-6ad8-4a36-8b46-1c474303efc6"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q34 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 220.98
+                            },
+                            "uuid": "accedc0e-31c5-4fce-8b31-99425d2abc9c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q34 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 220.98
+                            },
+                            "uuid": "accedc0e-31c5-4fce-8b31-99425d2abc9c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q44 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 309.88
+                            },
+                            "uuid": "ab59b3f3-eda4-49c4-a91e-110e22025353"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q44 [AO3400A]",
+                            "pos": {
+                                "x": 289.56,
+                                "y": 309.88
+                            },
+                            "uuid": "ab59b3f3-eda4-49c4-a91e-110e22025353"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R29 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 91.44
+                            },
+                            "uuid": "59618f3b-c27d-4651-b08d-a3dac37b1a6b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R29 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 91.44
+                            },
+                            "uuid": "59618f3b-c27d-4651-b08d-a3dac37b1a6b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R44 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 180.34
+                            },
+                            "uuid": "9dac15cd-cf30-4e19-8f49-99e043c81522"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R44 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 180.34
+                            },
+                            "uuid": "9dac15cd-cf30-4e19-8f49-99e043c81522"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R59 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 269.24
+                            },
+                            "uuid": "fde9d8b3-58bb-49eb-b949-edd51246f981"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R59 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 269.24
+                            },
+                            "uuid": "fde9d8b3-58bb-49eb-b949-edd51246f981"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R74 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 358.14
+                            },
+                            "uuid": "f7481eea-ed13-49ca-a654-8a35d47075d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R74 [R]",
+                            "pos": {
+                                "x": 314.96,
+                                "y": 358.14
+                            },
+                            "uuid": "f7481eea-ed13-49ca-a654-8a35d47075d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q11 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 68.58
+                            },
+                            "uuid": "6f8ac72c-d842-4856-9883-160556a2f131"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q11 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 68.58
+                            },
+                            "uuid": "6f8ac72c-d842-4856-9883-160556a2f131"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q21 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 157.48
+                            },
+                            "uuid": "3e2451f3-61d9-4f86-b2b7-efcb85b3bd20"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q21 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 157.48
+                            },
+                            "uuid": "3e2451f3-61d9-4f86-b2b7-efcb85b3bd20"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q31 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 246.38
+                            },
+                            "uuid": "f72f04fe-d3bb-4fea-83d2-6459d9b7bdf7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q31 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 246.38
+                            },
+                            "uuid": "f72f04fe-d3bb-4fea-83d2-6459d9b7bdf7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q41 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 335.28
+                            },
+                            "uuid": "372ad4aa-6609-4321-9480-7ef24e8d709a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q41 [CMS10NP02]",
+                            "pos": {
+                                "x": 317.5,
+                                "y": 335.28
+                            },
+                            "uuid": "372ad4aa-6609-4321-9480-7ef24e8d709a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R13 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 40.64
+                            },
+                            "uuid": "8e893490-729c-4a99-a313-2d381845c875"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R13 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 40.64
+                            },
+                            "uuid": "8e893490-729c-4a99-a313-2d381845c875"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R16 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 129.54
+                            },
+                            "uuid": "24602393-cd3c-4cdd-b427-80d5db2454ac"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R16 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 129.54
+                            },
+                            "uuid": "24602393-cd3c-4cdd-b427-80d5db2454ac"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R19 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 218.44
+                            },
+                            "uuid": "0c661e18-a472-4435-b9de-dcf5f55b5c3a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R19 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 218.44
+                            },
+                            "uuid": "0c661e18-a472-4435-b9de-dcf5f55b5c3a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R22 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 307.34
+                            },
+                            "uuid": "b859e1c6-785f-4cdb-a756-6558daaba566"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R22 [R]",
+                            "pos": {
+                                "x": 320.04,
+                                "y": 307.34
+                            },
+                            "uuid": "b859e1c6-785f-4cdb-a756-6558daaba566"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R30 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 40.64
+                            },
+                            "uuid": "6620d90d-7655-4efb-8cb6-93240150e892"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R30 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 40.64
+                            },
+                            "uuid": "6620d90d-7655-4efb-8cb6-93240150e892"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R2 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 63.5
+                            },
+                            "uuid": "1b591684-e878-41eb-bfae-2fb8585a141c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R2 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 63.5
+                            },
+                            "uuid": "1b591684-e878-41eb-bfae-2fb8585a141c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R32 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 91.44
+                            },
+                            "uuid": "23ba65a9-5e3f-42fb-9095-de3c5ebd2811"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R32 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 91.44
+                            },
+                            "uuid": "23ba65a9-5e3f-42fb-9095-de3c5ebd2811"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R45 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 129.54
+                            },
+                            "uuid": "5809b5b0-8090-4b42-a1f0-c656e18be707"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R45 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 129.54
+                            },
+                            "uuid": "5809b5b0-8090-4b42-a1f0-c656e18be707"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R5 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 152.4
+                            },
+                            "uuid": "882a4e10-734b-419e-8dc5-790479fe4f76"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R5 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 152.4
+                            },
+                            "uuid": "882a4e10-734b-419e-8dc5-790479fe4f76"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R47 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 180.34
+                            },
+                            "uuid": "04a26c20-48c7-4679-bbf5-74b063cfa864"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R47 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 180.34
+                            },
+                            "uuid": "04a26c20-48c7-4679-bbf5-74b063cfa864"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R60 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 218.44
+                            },
+                            "uuid": "7eca2b4e-55e5-48ce-9645-f364aee5229d"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R60 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 218.44
+                            },
+                            "uuid": "7eca2b4e-55e5-48ce-9645-f364aee5229d"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R8 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 241.3
+                            },
+                            "uuid": "0f8ebde8-fe1d-400c-9ad0-35f7282d4208"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R8 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 241.3
+                            },
+                            "uuid": "0f8ebde8-fe1d-400c-9ad0-35f7282d4208"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R62 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 269.24
+                            },
+                            "uuid": "4038e1fe-2b4c-44c8-8125-3fdba4f67156"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R62 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 269.24
+                            },
+                            "uuid": "4038e1fe-2b4c-44c8-8125-3fdba4f67156"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R75 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 307.34
+                            },
+                            "uuid": "7616b33b-5253-424b-a0bd-0ce311ac17a3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R75 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 307.34
+                            },
+                            "uuid": "7616b33b-5253-424b-a0bd-0ce311ac17a3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R11 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 330.2
+                            },
+                            "uuid": "f5c7b6d8-e361-49c7-a74e-942c899002d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R11 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 330.2
+                            },
+                            "uuid": "f5c7b6d8-e361-49c7-a74e-942c899002d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R77 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 358.14
+                            },
+                            "uuid": "00452690-6eba-48f5-a271-d8233e35c782"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R77 [R]",
+                            "pos": {
+                                "x": 350.52,
+                                "y": 358.14
+                            },
+                            "uuid": "00452690-6eba-48f5-a271-d8233e35c782"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R31 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 63.5
+                            },
+                            "uuid": "0bd2726d-7029-463a-ac18-1bd546c693e9"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R31 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 63.5
+                            },
+                            "uuid": "0bd2726d-7029-463a-ac18-1bd546c693e9"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R33 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 91.44
+                            },
+                            "uuid": "df0fe211-dd6e-4b27-9481-f753eefc8a05"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R33 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 91.44
+                            },
+                            "uuid": "df0fe211-dd6e-4b27-9481-f753eefc8a05"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R46 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 152.4
+                            },
+                            "uuid": "88b5ef15-652c-4a1e-9838-cb2b62afb802"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R46 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 152.4
+                            },
+                            "uuid": "88b5ef15-652c-4a1e-9838-cb2b62afb802"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R48 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 180.34
+                            },
+                            "uuid": "ad99dde2-7b41-41e7-b37b-717619a1054e"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R48 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 180.34
+                            },
+                            "uuid": "ad99dde2-7b41-41e7-b37b-717619a1054e"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R61 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 241.3
+                            },
+                            "uuid": "57167ed2-890f-4e21-8fcb-60f164203920"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R61 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 241.3
+                            },
+                            "uuid": "57167ed2-890f-4e21-8fcb-60f164203920"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R63 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 269.24
+                            },
+                            "uuid": "2be75731-51aa-43d4-9bfc-a93d3034d1d7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R63 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 269.24
+                            },
+                            "uuid": "2be75731-51aa-43d4-9bfc-a93d3034d1d7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R76 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 330.2
+                            },
+                            "uuid": "43389978-2fe0-4123-9f6f-6d25d81c0268"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R76 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 330.2
+                            },
+                            "uuid": "43389978-2fe0-4123-9f6f-6d25d81c0268"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R78 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 358.14
+                            },
+                            "uuid": "e60648d6-9273-4d58-bde3-deb0b440e9f3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R78 [R]",
+                            "pos": {
+                                "x": 378.46,
+                                "y": 358.14
+                            },
+                            "uuid": "e60648d6-9273-4d58-bde3-deb0b440e9f3"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q15 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 43.18
+                            },
+                            "uuid": "fd4d4885-4790-436a-933d-8cd2f76fd514"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q15 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 43.18
+                            },
+                            "uuid": "fd4d4885-4790-436a-933d-8cd2f76fd514"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q25 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 132.08
+                            },
+                            "uuid": "13bdb900-1a5b-4589-a0eb-25113a5e68a4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q25 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 132.08
+                            },
+                            "uuid": "13bdb900-1a5b-4589-a0eb-25113a5e68a4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q35 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 220.98
+                            },
+                            "uuid": "4de9719b-564c-4800-af3c-725448aa3187"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q35 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 220.98
+                            },
+                            "uuid": "4de9719b-564c-4800-af3c-725448aa3187"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q45 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 309.88
+                            },
+                            "uuid": "be6d1f1d-4caa-46e4-8e23-ff6354575f6a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q45 [AO3400A]",
+                            "pos": {
+                                "x": 381.0,
+                                "y": 309.88
+                            },
+                            "uuid": "be6d1f1d-4caa-46e4-8e23-ff6354575f6a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R34 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 91.44
+                            },
+                            "uuid": "cea1bbe5-2401-4770-bbbe-554caf6e7616"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R34 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 91.44
+                            },
+                            "uuid": "cea1bbe5-2401-4770-bbbe-554caf6e7616"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R49 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 180.34
+                            },
+                            "uuid": "74b82e86-63e4-43d1-85c2-72c985fea47a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R49 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 180.34
+                            },
+                            "uuid": "74b82e86-63e4-43d1-85c2-72c985fea47a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R64 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 269.24
+                            },
+                            "uuid": "a977b9fe-0a60-4a1c-bb58-6c55885b1c36"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R64 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 269.24
+                            },
+                            "uuid": "a977b9fe-0a60-4a1c-bb58-6c55885b1c36"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R79 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 358.14
+                            },
+                            "uuid": "5a01e738-57a6-4b40-849a-e251147035ac"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R79 [R]",
+                            "pos": {
+                                "x": 406.4,
+                                "y": 358.14
+                            },
+                            "uuid": "5a01e738-57a6-4b40-849a-e251147035ac"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q12 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 68.58
+                            },
+                            "uuid": "4e481805-5ac4-40e7-b4c2-0b2029e38eff"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q12 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 68.58
+                            },
+                            "uuid": "4e481805-5ac4-40e7-b4c2-0b2029e38eff"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q22 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 157.48
+                            },
+                            "uuid": "dddab7ed-0085-42f1-adb6-486d38a042e8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q22 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 157.48
+                            },
+                            "uuid": "dddab7ed-0085-42f1-adb6-486d38a042e8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q32 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 246.38
+                            },
+                            "uuid": "6bc13d87-ae40-4aa8-ac36-6591b37f1b43"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q32 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 246.38
+                            },
+                            "uuid": "6bc13d87-ae40-4aa8-ac36-6591b37f1b43"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q42 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 335.28
+                            },
+                            "uuid": "1c321827-ec18-4a32-8e62-aad12f685869"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q42 [CMS10NP02]",
+                            "pos": {
+                                "x": 408.94,
+                                "y": 335.28
+                            },
+                            "uuid": "1c321827-ec18-4a32-8e62-aad12f685869"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R14 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 40.64
+                            },
+                            "uuid": "b7540db7-43be-4679-a0f9-bc8be09607b8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R14 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 40.64
+                            },
+                            "uuid": "b7540db7-43be-4679-a0f9-bc8be09607b8"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R17 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 129.54
+                            },
+                            "uuid": "eb062e1c-c693-4e7a-bc61-d7de35aefeda"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R17 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 129.54
+                            },
+                            "uuid": "eb062e1c-c693-4e7a-bc61-d7de35aefeda"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R20 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 218.44
+                            },
+                            "uuid": "17ad4fd9-7d2a-474c-ad1c-1ddb52bb2392"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R20 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 218.44
+                            },
+                            "uuid": "17ad4fd9-7d2a-474c-ad1c-1ddb52bb2392"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R23 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 307.34
+                            },
+                            "uuid": "49f8ad60-f923-4ceb-8757-7bee0b2413dc"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R23 [R]",
+                            "pos": {
+                                "x": 411.48,
+                                "y": 307.34
+                            },
+                            "uuid": "49f8ad60-f923-4ceb-8757-7bee0b2413dc"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R35 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 40.64
+                            },
+                            "uuid": "6288a9cd-d6ea-41aa-a7cb-351ef50700f7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R35 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 40.64
+                            },
+                            "uuid": "6288a9cd-d6ea-41aa-a7cb-351ef50700f7"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R3 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 63.5
+                            },
+                            "uuid": "71f8e108-07f8-4332-9679-af383979ab3b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R3 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 63.5
+                            },
+                            "uuid": "71f8e108-07f8-4332-9679-af383979ab3b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R37 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 91.44
+                            },
+                            "uuid": "d3f6c080-463d-486b-a390-dc0dbdc0c0d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R37 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 91.44
+                            },
+                            "uuid": "d3f6c080-463d-486b-a390-dc0dbdc0c0d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R50 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 129.54
+                            },
+                            "uuid": "61e637cc-6a6b-48a9-938f-fe967f4ea71b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R50 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 129.54
+                            },
+                            "uuid": "61e637cc-6a6b-48a9-938f-fe967f4ea71b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R6 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 152.4
+                            },
+                            "uuid": "48616485-8979-4473-b048-91e8a7a17d71"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R6 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 152.4
+                            },
+                            "uuid": "48616485-8979-4473-b048-91e8a7a17d71"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R52 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 180.34
+                            },
+                            "uuid": "4d0f576a-917e-480e-aa5c-153160db97d1"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R52 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 180.34
+                            },
+                            "uuid": "4d0f576a-917e-480e-aa5c-153160db97d1"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R65 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 218.44
+                            },
+                            "uuid": "22fa8814-59db-48d5-b0b3-81b6d95c6965"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R65 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 218.44
+                            },
+                            "uuid": "22fa8814-59db-48d5-b0b3-81b6d95c6965"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R9 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 241.3
+                            },
+                            "uuid": "53f0e03e-e53f-4145-a3a3-0ec02bf1a092"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R9 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 241.3
+                            },
+                            "uuid": "53f0e03e-e53f-4145-a3a3-0ec02bf1a092"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R67 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 269.24
+                            },
+                            "uuid": "05fd9d04-f9d1-46eb-b3e3-5a87a8c23a9b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R67 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 269.24
+                            },
+                            "uuid": "05fd9d04-f9d1-46eb-b3e3-5a87a8c23a9b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R80 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 307.34
+                            },
+                            "uuid": "d5686468-3c30-4ca7-b0a1-c95f995233c5"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R80 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 307.34
+                            },
+                            "uuid": "d5686468-3c30-4ca7-b0a1-c95f995233c5"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R12 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 330.2
+                            },
+                            "uuid": "78cfb086-2ece-4232-b990-a47e7ab99cd0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R12 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 330.2
+                            },
+                            "uuid": "78cfb086-2ece-4232-b990-a47e7ab99cd0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R82 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 358.14
+                            },
+                            "uuid": "4a175d62-89ea-40ce-b919-bcd790a4a4d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R82 [R]",
+                            "pos": {
+                                "x": 441.96,
+                                "y": 358.14
+                            },
+                            "uuid": "4a175d62-89ea-40ce-b919-bcd790a4a4d4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R36 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 63.5
+                            },
+                            "uuid": "a54f75dc-245c-45f1-ab71-dffdb277a822"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R36 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 63.5
+                            },
+                            "uuid": "a54f75dc-245c-45f1-ab71-dffdb277a822"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R38 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 91.44
+                            },
+                            "uuid": "5e0412a3-9a80-41a8-98e8-0f7bc952e3e1"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R38 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 91.44
+                            },
+                            "uuid": "5e0412a3-9a80-41a8-98e8-0f7bc952e3e1"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R51 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 152.4
+                            },
+                            "uuid": "230ce45f-fa7d-476d-8f22-e175089d2582"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R51 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 152.4
+                            },
+                            "uuid": "230ce45f-fa7d-476d-8f22-e175089d2582"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R53 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 180.34
+                            },
+                            "uuid": "92687fe1-7a83-4349-8536-4f5e8ad4bff0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R53 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 180.34
+                            },
+                            "uuid": "92687fe1-7a83-4349-8536-4f5e8ad4bff0"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R66 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 241.3
+                            },
+                            "uuid": "c6f9e4bd-3cc6-4042-af56-7702ac36024c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R66 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 241.3
+                            },
+                            "uuid": "c6f9e4bd-3cc6-4042-af56-7702ac36024c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R68 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 269.24
+                            },
+                            "uuid": "f1ce77ad-38d6-45c3-8d26-324880ae0d2c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R68 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 269.24
+                            },
+                            "uuid": "f1ce77ad-38d6-45c3-8d26-324880ae0d2c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R81 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 330.2
+                            },
+                            "uuid": "8c1c677c-6471-4f35-84d6-d64eec0eefef"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R81 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 330.2
+                            },
+                            "uuid": "8c1c677c-6471-4f35-84d6-d64eec0eefef"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R83 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 358.14
+                            },
+                            "uuid": "9c4dd0e0-e659-446f-89e4-c520be67ba11"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R83 [R]",
+                            "pos": {
+                                "x": 469.9,
+                                "y": 358.14
+                            },
+                            "uuid": "9c4dd0e0-e659-446f-89e4-c520be67ba11"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q16 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 43.18
+                            },
+                            "uuid": "fd772fb7-1227-4f07-83f7-70e73b529704"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q16 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 43.18
+                            },
+                            "uuid": "fd772fb7-1227-4f07-83f7-70e73b529704"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q26 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 132.08
+                            },
+                            "uuid": "8ed58294-08cb-4268-a73c-70ecc9858c5a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q26 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 132.08
+                            },
+                            "uuid": "8ed58294-08cb-4268-a73c-70ecc9858c5a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q36 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 220.98
+                            },
+                            "uuid": "8169e2cc-5022-4500-8b20-604e25b19eb2"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q36 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 220.98
+                            },
+                            "uuid": "8169e2cc-5022-4500-8b20-604e25b19eb2"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_TO_SOT_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 Q46 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 309.88
+                            },
+                            "uuid": "4c150d61-2a85-4f0e-b453-c8aacd45f2b5"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q46 [AO3400A]",
+                            "pos": {
+                                "x": 472.44,
+                                "y": 309.88
+                            },
+                            "uuid": "4c150d61-2a85-4f0e-b453-c8aacd45f2b5"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R39 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 91.44
+                            },
+                            "uuid": "90b91f2b-2b1e-4350-8bfd-e6e26ed2077c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R39 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 91.44
+                            },
+                            "uuid": "90b91f2b-2b1e-4350-8bfd-e6e26ed2077c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R54 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 180.34
+                            },
+                            "uuid": "b3c9e9fe-9ec3-46b1-9947-fc34ca089d85"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R54 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 180.34
+                            },
+                            "uuid": "b3c9e9fe-9ec3-46b1-9947-fc34ca089d85"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R69 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 269.24
+                            },
+                            "uuid": "045fcad1-6bbf-42c1-9c18-2a457ab45b4b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R69 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 269.24
+                            },
+                            "uuid": "045fcad1-6bbf-42c1-9c18-2a457ab45b4b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R84 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 358.14
+                            },
+                            "uuid": "3dfeea03-1615-4f18-af49-dbe8a54f9804"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R84 [R]",
+                            "pos": {
+                                "x": 497.84,
+                                "y": 358.14
+                            },
+                            "uuid": "3dfeea03-1615-4f18-af49-dbe8a54f9804"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q13 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 68.58
+                            },
+                            "uuid": "03f97511-8b64-4072-9751-ad7da8c4e30c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q13 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 68.58
+                            },
+                            "uuid": "03f97511-8b64-4072-9751-ad7da8c4e30c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q23 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 157.48
+                            },
+                            "uuid": "962f6820-4d2f-4ac8-be00-c1d9daad4d6c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q23 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 157.48
+                            },
+                            "uuid": "962f6820-4d2f-4ac8-be00-c1d9daad4d6c"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q33 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 246.38
+                            },
+                            "uuid": "e4cb6ec5-1af5-400e-94be-670ed14c28c4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q33 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 246.38
+                            },
+                            "uuid": "e4cb6ec5-1af5-400e-94be-670ed14c28c4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Package_SO'",
+                    "items": [
+                        {
+                            "description": "符号 Q43 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 335.28
+                            },
+                            "uuid": "3b410c96-1dcf-4590-bec3-8228ae8fa2db"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 Q43 [CMS10NP02]",
+                            "pos": {
+                                "x": 500.38,
+                                "y": 335.28
+                            },
+                            "uuid": "3b410c96-1dcf-4590-bec3-8228ae8fa2db"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R15 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 40.64
+                            },
+                            "uuid": "611b1c22-c4ca-4430-afff-fd7d0e5bf3ae"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R15 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 40.64
+                            },
+                            "uuid": "611b1c22-c4ca-4430-afff-fd7d0e5bf3ae"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R18 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 129.54
+                            },
+                            "uuid": "02d45707-011c-4492-bc6e-2907899ddad1"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R18 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 129.54
+                            },
+                            "uuid": "02d45707-011c-4492-bc6e-2907899ddad1"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R21 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 218.44
+                            },
+                            "uuid": "3d46581e-99e7-41e6-a209-a906e14e98eb"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R21 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 218.44
+                            },
+                            "uuid": "3d46581e-99e7-41e6-a209-a906e14e98eb"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R24 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 307.34
+                            },
+                            "uuid": "43a6ca0c-d7ba-43d0-96ac-2af7f3988742"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R24 [R]",
+                            "pos": {
+                                "x": 502.92,
+                                "y": 307.34
+                            },
+                            "uuid": "43a6ca0c-d7ba-43d0-96ac-2af7f3988742"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R77 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 91.44
+                            },
+                            "uuid": "21b76ecf-d154-449f-b22a-461ab5fcd462"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R77 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 91.44
+                            },
+                            "uuid": "21b76ecf-d154-449f-b22a-461ab5fcd462"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R78 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 180.34
+                            },
+                            "uuid": "c5712325-8e20-475b-b023-4468cd902382"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R78 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 180.34
+                            },
+                            "uuid": "c5712325-8e20-475b-b023-4468cd902382"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R79 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 269.24
+                            },
+                            "uuid": "f6f864ba-7f4a-4d95-aafb-7fd54a4c7adf"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R79 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 269.24
+                            },
+                            "uuid": "f6f864ba-7f4a-4d95-aafb-7fd54a4c7adf"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'Resistor_SMD'",
+                    "items": [
+                        {
+                            "description": "符号 R80 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 358.14
+                            },
+                            "uuid": "1b535ebb-0dbe-42bd-adf6-0183682041d5"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 R80 [R]",
+                            "pos": {
+                                "x": 538.48,
+                                "y": 358.14
+                            },
+                            "uuid": "1b535ebb-0dbe-42bd-adf6-0183682041d5"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM1 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 60.96
+                            },
+                            "uuid": "88f76cfe-1380-4e78-938b-bf65060eba73"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM1 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 60.96
+                            },
+                            "uuid": "88f76cfe-1380-4e78-938b-bf65060eba73"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM2 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 149.86
+                            },
+                            "uuid": "a9246f3b-d54b-4bfd-b2f8-8d2d728cb50a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM2 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 149.86
+                            },
+                            "uuid": "a9246f3b-d54b-4bfd-b2f8-8d2d728cb50a"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM3 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 238.76
+                            },
+                            "uuid": "a6769339-2681-4848-8ab3-ed2950617a49"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM3 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 238.76
+                            },
+                            "uuid": "a6769339-2681-4848-8ab3-ed2950617a49"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                },
+                {
+                    "description": "当前配置中不包含封装库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM4 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 327.66
+                            },
+                            "uuid": "e06336a5-c881-4ec5-bdab-b61fe46d2945"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "当前配置不包含符号库 'r7i'",
+                    "items": [
+                        {
+                            "description": "符号 JM4 [CONN3]",
+                            "pos": {
+                                "x": 543.56,
+                                "y": 327.66
+                            },
+                            "uuid": "e06336a5-c881-4ec5-bdab-b61fe46d2945"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "lib_symbol_issues"
+                }
+            ]
+        }
+    ],
+    "source": "r7i_esc_v2.kicad_sch"
+}
