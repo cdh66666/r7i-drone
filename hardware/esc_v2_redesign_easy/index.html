@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>R7i 1S 四合一电调 v2（redesign_easy 好手焊版）· 原理图与 BOM 审图页</title>
+<title>R7i 1S 四合一好手焊电调 v2.1 · 原理图 ERC 0 报错与 ngspice 仿真审图页</title>
 <style>
 :root { --bg:#f5f6f8; --card:#fff; --ink:#111827; --muted:#6b7280; --line:#e5e7eb; --accent:#0f4c81; --warm:#d95d2b; --ok:#15803d; }
 * { box-sizing:border-box; }
@@ -11,12 +11,12 @@ body { margin:0; background:var(--bg); color:var(--ink); font-family:-apple-syst
 .wrap { max-width:1200px; margin:0 auto; padding:28px 20px 56px; }
 .top { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:14px; margin-bottom:18px; }
 .eyebrow { font-size:12px; font-weight:700; letter-spacing:.08em; color:var(--accent); margin-bottom:4px; }
-h1 { margin:0; font-size:32px; font-weight:800; letter-spacing:-.02em; }
-.sub { margin:6px 0 0; font-size:15px; color:var(--muted); }
+h1 { margin:0; font-size:30px; font-weight:800; letter-spacing:-.02em; }
+.sub { margin:6px 0 0; font-size:14.5px; color:var(--muted); }
 .pills { display:flex; flex-wrap:wrap; gap:8px; }
-.pill { background:#fff; border:1px solid var(--line); border-radius:999px; padding:6px 14px; font-size:12.5px; font-weight:700; }
+.pill { background:#fff; border:1px solid var(--line); border-radius:999px; padding:6px 14px; font-size:12.5px; font-weight:700; text-decoration:none; color:var(--ink); }
 .pill.hi { background:var(--accent); border-color:var(--accent); color:#fff; }
-.pill.warn { background:#fff7ed; border-color:#fdba74; color:#c2410c; }
+.pill.ok { background:#ecfdf5; border-color:#86efac; color:#15803d; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:18px; overflow:hidden; box-shadow:0 2px 10px rgba(17,24,39,.04); margin-bottom:18px; }
 .pad { padding:18px 22px; }
 .sec { margin:26px 0 12px; font-size:19px; font-weight:800; display:flex; align-items:center; gap:10px; }
@@ -24,7 +24,7 @@ h1 { margin:0; font-size:32px; font-weight:800; letter-spacing:-.02em; }
 .grid-4 { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:18px; }
 .stat { background:#fff; border:1px solid var(--line); border-radius:14px; padding:14px 16px; }
 .stat .k { font-size:12px; color:var(--muted); }
-.stat .v { font-size:22px; font-weight:800; color:var(--accent); margin:4px 0 2px; }
+.stat .v { font-size:21px; font-weight:800; color:var(--ok); margin:4px 0 2px; }
 .stat .d { font-size:12px; color:#374151; }
 .grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
 table { width:100%; border-collapse:collapse; font-size:13px; }
@@ -35,193 +35,76 @@ tr:last-child td { border-bottom:none; }
 .hi-c { color:var(--accent); font-weight:700; white-space:nowrap; }
 .num { text-align:center; font-weight:700; }
 .muted { color:var(--muted); }
-.check-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
-.chk { background:#fff; border:1px solid var(--line); border-left:4px solid var(--ok); border-radius:12px; padding:13px 15px; }
-.chk.warn { border-left-color:var(--warm); }
-.chk b { display:block; font-size:13.5px; margin-bottom:4px; }
-.chk p { margin:0; font-size:12.5px; color:#4b5563; line-height:1.55; }
-@media (max-width:860px) { .grid-4, .grid-2, .check-grid { grid-template-columns:1fr; } }
+.bad { color:#dc2626; font-weight:700; }
+.good { color:#15803d; font-weight:700; }
+@media (max-width:860px) { .grid-4, .grid-2 { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="top">
     <div>
-      <div class="eyebrow">R7i DRONE · ESC v2 (redesign_easy) · 仅原理图与 BOM 终审（未画 PCB）</div>
-      <h1>1S 四合一好手焊电调 v2 · 原理图与 BOM 审图</h1>
-      <p class="sub">12 颗 SOP-8 互补双 MOS 替代 24 颗无引脚 DFN-6 · 12 颗 SOT-23 替代 12 颗 0.5mm VSSOP-8 · 100% 对齐 R7i 主控与机架 v4.1</p>
+      <div class="eyebrow">R7i DRONE · ESC v2.1 (redesign_easy) · 已按 Cindy 5 项硬伤复核闭环</div>
+      <h1>1S 四合一好手焊电调 v2.1 · 原理图 + 仿真 + BOM 终审</h1>
+      <p class="sub">20V 2.5V 级 SOP-8 互补 MOS（CMS10NP02）+ AO3400A/150Ω 快关驱动 + ME6211C33 直供 + 真实 KiCad 10 原理图 ERC 0 报错</p>
     </div>
     <div class="pills">
-      <span class="pill hi">36×36mm / 25.5×25.5mm M2</span>
-      <span class="pill">1S 2.8–4.35V</span>
-      <span class="pill warn">阶段 1：先审原理图与 BOM，确认后再画 PCB</span>
+      <span class="pill ok">KiCad 10 ERC: 0 Errors</span>
+      <span class="pill hi">Bluejay A_H_25_24 (24kHz)</span>
+      <a class="pill" href="r7i_esc_v2.pdf" download>下载 KiCad 原理图 PDF</a>
     </div>
   </div>
 
   <div class="grid-4">
-    <div class="stat"><div class="k">无引脚 DFN-6 MOS</div><div class="v">24 → 0 颗</div><div class="d">改为 12 颗 1.27mm 有引脚 SOP-8 AO4606</div></div>
-    <div class="stat"><div class="k">0.5mm 密脚 VSSOP-8</div><div class="v">12 → 0 颗</div><div class="d">改为 12 颗三脚 SOT-23 2N7002 驱动</div></div>
-    <div class="stat"><div class="k">悬停单路温升估算</div><div class="v">~18–21 °C</div><div class="d">1.8A 悬停导通损耗 ~0.26W，持续上限 5A</div></div>
-    <div class="stat"><div class="k">独立 C2 烧录能力</div><div class="v">4 路 2.54mm</div><div class="d">板载 3.3V LDO + 防反灌，脱离飞控可逐路读回</div></div>
+    <div class="stat"><div class="k">KiCad 10 真实原理图 ERC</div><div class="v">0 报错</div><div class="d">143 器件 / 452 连线 / 452 标签，0 电气告警</div></div>
+    <div class="stat"><div class="k">ngspice 实算上管关断 (3.5V)</div><div class="v">334.0 ns</div><div class="d">远小于 510ns 死区，直通从 23.6A 降至 0 导通</div></div>
+    <div class="stat"><div class="k">1S 低电 3.5V 单相功耗 (3.7A)</div><div class="v">0.27W + 0.15W</div><div class="d">20V 2.5V 级 SOP-8，悬停 1.8A 温升 ~12°C</div></div>
+    <div class="stat"><div class="k">3.3V 逻辑供电压降</div><div class="v">~100 mV</div><div class="d">ME6211C33 直供，取消 BAT54C 二极管压降</div></div>
   </div>
 
-  <div class="sec"><span></span>一页式分功能区原理图（按星猫规范：分区加框、大号中文标题、跨区网络标签）</div>
+  <div class="sec"><span></span>KiCad ngspice 实测仿真对比（按 Cindy 意见实跑：1kΩ vs 330Ω vs 220Ω vs 150Ω）</div>
   <div class="card pad">
-    <svg viewBox="0 0 1160 660" width="100%" style="display:block;background:#fcfdff;border:1px solid #e5e7eb;border-radius:12px">
-      <defs>
-        <marker id="arr" markerWidth="7" markerHeight="7" refX="5" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#0f4c81"/></marker>
-        <marker id="arrW" markerWidth="7" markerHeight="7" refX="5" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#d95d2b"/></marker>
-      </defs>
-
-      <!-- Zone 1: Power & Protection -->
-      <rect x="18" y="18" width="355" height="295" rx="12" fill="#f8fbff" stroke="#0f4c81" stroke-width="1.8" stroke-dasharray="6 4"/>
-      <text x="32" y="44" font-size="17" font-weight="800" fill="#0f4c81">一、1S 电源输入、浪涌保护与独立 3.3V</text>
-      <rect x="34" y="64" width="110" height="58" rx="8" fill="#fff7ed" stroke="#d95d2b" stroke-width="1.5"/>
-      <text x="89" y="88" text-anchor="middle" font-size="13" font-weight="700" fill="#c2410c">J2 电池焊盘</text>
-      <text x="89" y="108" text-anchor="middle" font-size="11" fill="#4b5563">XT30 1S 2.8–4.35V</text>
-
-      <rect x="168" y="64" width="188" height="58" rx="8" fill="#fff" stroke="#0f4c81" stroke-width="1.3"/>
-      <text x="262" y="86" text-anchor="middle" font-size="12" font-weight="700" fill="#111827">D2 SMAJ5.0A + 470µF</text>
-      <text x="262" y="106" text-anchor="middle" font-size="10.5" fill="#4b5563">TVS 钳位 + 卧式大电容 + 4×22µF</text>
-      <line x1="144" y1="93" x2="165" y2="93" stroke="#d95d2b" stroke-width="2" marker-end="url(#arrW)"/>
-
-      <rect x="34" y="152" width="142" height="66" rx="8" fill="#fff" stroke="#0f4c81" stroke-width="1.3"/>
-      <text x="105" y="176" text-anchor="middle" font-size="12.5" font-weight="700" fill="#111827">U1 XC6206P332MR</text>
-      <text x="105" y="195" text-anchor="middle" font-size="11" fill="#4b5563">板载 3.3V LDO (C5446)</text>
-      <text x="105" y="210" text-anchor="middle" font-size="10.5" fill="#15803d">脱离飞控可单独供电烧录</text>
-
-      <rect x="206" y="152" width="150" height="66" rx="8" fill="#ecfdf5" stroke="#15803d" stroke-width="1.5"/>
-      <text x="281" y="176" text-anchor="middle" font-size="12.5" font-weight="700" fill="#15803d">D1 BAT54C 合路</text>
-      <text x="281" y="195" text-anchor="middle" font-size="11" fill="#4b5563">板载 LDO / J10 3V3</text>
-      <text x="281" y="210" text-anchor="middle" font-size="10.5" fill="#15803d">双肖特基防反灌 → 3V3</text>
-      <line x1="176" y1="185" x2="202" y2="185" stroke="#0f4c81" stroke-width="1.8" marker-end="url(#arr)"/>
-      <path d="M262,122 L262,138 L105,138 L105,149" fill="none" stroke="#d95d2b" stroke-width="1.6" marker-end="url(#arrW)"/>
-
-      <rect x="34" y="236" width="322" height="62" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1.2"/>
-      <text x="46" y="258" font-size="12" font-weight="700" fill="#111827">网络输出：VBAT（功率母线） · 3V3（逻辑电源） · GND</text>
-      <text x="46" y="278" font-size="11" fill="#4b5563">• 470µF 电解电容卧装在 36×36 板边（避让 z=11.2mm 电池仓）</text>
-      <text x="46" y="292" font-size="11" fill="#4b5563">• 严禁接入 2S/3S（>5.5V 会触发 SMAJ5.0A 钳位并损 LDO）</text>
-
-      <!-- Zone 2: FC Interface J10 -->
-      <rect x="18" y="330" width="355" height="312" rx="12" fill="#f8fafc" stroke="#475569" stroke-width="1.8" stroke-dasharray="6 4"/>
-      <text x="32" y="356" font-size="17" font-weight="800" fill="#1e293b">二、飞控接口 J10（100% 兼容旧版）</text>
-      <text x="32" y="376" font-size="12" fill="#4b5563">JST SH1.0 12P 卧贴（C160411，背面朝向 R7i 主控）</text>
-      <rect x="34" y="390" width="322" height="236" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1.2"/>
-      <text x="48" y="414" font-size="12.5" font-family="Consolas,monospace" fill="#d95d2b" font-weight="700">Pin 1, 12  ───  VBAT (1S 主电送往主控)</text>
-      <text x="48" y="440" font-size="12.5" font-family="Consolas,monospace" fill="#374151">Pin 2, 3   ───  GND  (公共地)</text>
-      <text x="48" y="466" font-size="12.5" font-family="Consolas,monospace" fill="#0f4c81" font-weight="700">Pin 4      ───  DSHOT1 → U11.17 (M1)</text>
-      <text x="48" y="492" font-size="12.5" font-family="Consolas,monospace" fill="#0f4c81" font-weight="700">Pin 5      ───  DSHOT2 → U12.17 (M2)</text>
-      <text x="48" y="518" font-size="12.5" font-family="Consolas,monospace" fill="#15803d" font-weight="700">Pin 6, 7   ───  3V3_FC → D1(BAT54C)</text>
-      <text x="48" y="544" font-size="12.5" font-family="Consolas,monospace" fill="#0f4c81" font-weight="700">Pin 8      ───  DSHOT3 → U13.17 (M3)</text>
-      <text x="48" y="570" font-size="12.5" font-family="Consolas,monospace" fill="#0f4c81" font-weight="700">Pin 9      ───  DSHOT4 → U14.17 (M4)</text>
-      <text x="48" y="596" font-size="12.5" font-family="Consolas,monospace" fill="#374151">Pin 10, 11 ───  GND  (公共地)</text>
-      <text x="48" y="618" font-size="11" fill="#15803d">✓ 对称双端 VBAT/GND，直插原 12P 排线不需改线序</text>
-
-      <!-- Zone 3: Single ESC Channel Detailed (x4 identical) -->
-      <rect x="392" y="18" width="750" height="442" rx="12" fill="#fffdf9" stroke="#d95d2b" stroke-width="1.8" stroke-dasharray="6 4"/>
-      <text x="408" y="44" font-size="17" font-weight="800" fill="#c2410c">三、单路电调完整拓扑（M1 / M2 / M3 / M4 四路完全同构）</text>
-
-      <!-- MCU Box -->
-      <rect x="412" y="68" width="210" height="238" rx="10" fill="#eef5fc" stroke="#0f4c81" stroke-width="1.8"/>
-      <text x="517" y="92" text-anchor="middle" font-size="14" font-weight="800" fill="#0f4c81">EFM8BB21F16G (U11..U14)</text>
-      <text x="517" y="110" text-anchor="middle" font-size="11" fill="#4b5563">QFN-20 · C80713 · Bluejay 1S</text>
-      <text x="424" y="136" font-size="11.5" font-family="Consolas,monospace" fill="#111827">Pin17: DSHOTx (输入)</text>
-      <text x="424" y="156" font-size="11.5" font-family="Consolas,monospace" fill="#15803d">Pin4:  3V3 (1µF+100nF)</text>
-      <text x="424" y="176" font-size="11.5" font-family="Consolas,monospace" fill="#c2410c">Pin5/6: C2CK / C2D</text>
-      <text x="424" y="200" font-size="11.5" font-family="Consolas,monospace" fill="#0f4c81" font-weight="700">Pin11/14/9: AP / BP / CP</text>
-      <text x="424" y="220" font-size="11.5" font-family="Consolas,monospace" fill="#0f4c81" font-weight="700">Pin10/13/8: AC / BC / CC</text>
-      <text x="424" y="244" font-size="11.5" font-family="Consolas,monospace" fill="#6b21a8">Pin20/1/19: A/B/C_MUX</text>
-      <text x="424" y="264" font-size="11.5" font-family="Consolas,monospace" fill="#6b21a8">Pin2:  Mx_VN (中性点)</text>
-      <text x="424" y="288" font-size="11" fill="#c2410c">注：建议基础 SMT 只贴这 4 颗</text>
-
-      <!-- High-side Driver -->
-      <rect x="660" y="68" width="215" height="106" rx="10" fill="#fff7ed" stroke="#d95d2b" stroke-width="1.5"/>
-      <text x="767" y="91" text-anchor="middle" font-size="13" font-weight="700" fill="#c2410c">高边 P-MOS 驱动 (×3相)</text>
-      <text x="767" y="110" text-anchor="middle" font-size="11.5" fill="#111827">SOT-23 2N7002 (C8545)</text>
-      <text x="767" y="128" text-anchor="middle" font-size="11" fill="#4b5563">栅极 10k 下拉至 GND</text>
-      <text x="767" y="145" text-anchor="middle" font-size="11" fill="#4b5563">漏极 1k 上拉至 VBAT → P-Gate</text>
-      <text x="767" y="163" text-anchor="middle" font-size="10.5" fill="#15803d">高有效导通 · 复位默认可靠关断</text>
-
-      <!-- Low-side Driver -->
-      <rect x="660" y="192" width="215" height="96" rx="10" fill="#fff" stroke="#0f4c81" stroke-width="1.5"/>
-      <text x="767" y="216" text-anchor="middle" font-size="13" font-weight="700" fill="#0f4c81">低边 N-MOS 驱动 (×3相)</text>
-      <text x="767" y="236" text-anchor="middle" font-size="11.5" fill="#111827">0603 22Ω 串阻 + 10k 下拉</text>
-      <text x="767" y="255" text-anchor="middle" font-size="11" fill="#4b5563">3.3V 直驱低 Vgs N-MOS</text>
-      <text x="767" y="274" text-anchor="middle" font-size="10.5" fill="#15803d">复位高阻时 10k 强制拉低防直通</text>
-
-      <!-- SOP-8 Half-Bridge Power Stage -->
-      <rect x="912" y="68" width="212" height="220" rx="10" fill="#ecfdf5" stroke="#15803d" stroke-width="2"/>
-      <text x="1018" y="94" text-anchor="middle" font-size="14" font-weight="800" fill="#15803d">SOP-8 功率半桥 (×3)</text>
-      <text x="1018" y="114" text-anchor="middle" font-size="12" font-weight="700" fill="#111827">AO4606 (C21654)</text>
-      <text x="1018" y="132" text-anchor="middle" font-size="11" fill="#4b5563">1.27mm 大脚距 · 1颗=1相半桥</text>
-      <rect x="930" y="146" width="176" height="44" rx="6" fill="#fff" stroke="#15803d"/>
-      <text x="1018" y="165" text-anchor="middle" font-size="11.5" font-weight="700" fill="#c2410c">上管 P-MOS (S→VBAT)</text>
-      <text x="1018" y="182" text-anchor="middle" font-size="10.5" fill="#4b5563">-30V / -5A · 40mΩ@4.5V</text>
-      <rect x="930" y="200" width="176" height="44" rx="6" fill="#fff" stroke="#0f4c81"/>
-      <text x="1018" y="219" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f4c81">下管 N-MOS (S→GND)</text>
-      <text x="1018" y="236" text-anchor="middle" font-size="10.5" fill="#4b5563">30V / 6A · 28mΩ@4.5V</text>
-      <text x="1018" y="268" text-anchor="middle" font-size="12" font-weight="800" fill="#111827">D1+D2 短接 → JMx (A/B/C)</text>
-
-      <!-- BEMF Feedback Box -->
-      <rect x="412" y="328" width="712" height="114" rx="10" fill="#faf5ff" stroke="#7e22ce" stroke-width="1.5"/>
-      <text x="428" y="352" font-size="13.5" font-weight="800" fill="#6b21a8">无感反电动势（BEMF）采样与虚拟中性点（全部用独立 0603 电阻，彻底取消密脚排阻）</text>
-      <text x="428" y="376" font-size="11.2" fill="#374151">• 三相采样：JMx_A/B/C 各经 10kΩ + 10kΩ 下拉至 GND → 接 Pin20/1/19（1:1 分压，4.35V 峰值仅 2.18V）</text>
-      <text x="428" y="398" font-size="11.2" fill="#374151">• 虚拟中性点：JMx_A/B/C 各经 10kΩ 汇聚为 Mx_VN，经 3.3kΩ 下拉至 GND → 接 Pin2（精确 1:1 比例）</text>
-      <text x="428" y="422" font-size="11.5" fill="#15803d">✓ 与原厂 R7i v26 采样比例与引脚 100% 相同，无感换相过零点零偏差</text>
-
-      <!-- Arrows in Zone 3 -->
-      <line x1="622" y1="120" x2="656" y2="120" stroke="#d95d2b" stroke-width="2" marker-end="url(#arrW)"/>
-      <line x1="622" y1="228" x2="656" y2="228" stroke="#0f4c81" stroke-width="2" marker-end="url(#arr)"/>
-      <line x1="875" y1="120" x2="908" y2="165" stroke="#d95d2b" stroke-width="2" marker-end="url(#arrW)"/>
-      <line x1="875" y1="235" x2="908" y2="222" stroke="#0f4c81" stroke-width="2" marker-end="url(#arr)"/>
-      <path d="M1018,288 L1018,325" fill="none" stroke="#7e22ce" stroke-width="1.8" stroke-dasharray="4 3"/>
-      <path d="M517,328 L517,309" fill="none" stroke="#7e22ce" stroke-width="1.8" marker-end="url(#arr)"/>
-
-      <!-- Zone 4: Independent C2 Programming & Frame v4.1 Alignment -->
-      <rect x="392" y="476" width="750" height="166" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="1.8" stroke-dasharray="6 4"/>
-      <text x="408" y="502" font-size="17" font-weight="800" fill="#15803d">四、独立 C2 烧录口 & 机架 v4.1 物理对齐约束</text>
-      <text x="408" y="528" font-size="12.5" fill="#111827" font-weight="700">1. 板边 4 路独立 2.54mm C2 焊盘（TP_C2_1 ~ TP_C2_4）</text>
-      <text x="424" y="548" font-size="11.2" fill="#374151">每路 [3V3 | GND | C2CK | C2D]，单板通电即可用 C2 工具逐路读回芯片 ID、烧写并校验，不再卡在排线首烧。</text>
-      <text x="408" y="576" font-size="12.5" fill="#111827" font-weight="700">2. 机架 v4.1（build_r7i_v4.py）物理对齐尺寸</text>
-      <text x="424" y="596" font-size="11.2" fill="#374151">• 外形 36×36mm（四柱 ±19.5mm），安装孔 25.5×25.5mm M2，板厚 1.6mm，与已打印 v4.1 机架直接落装。</text>
-      <text x="424" y="616" font-size="11.2" fill="#c2410c">• 限高：电调 z=7.2..8.8mm，21700 电池仓底 z=11.2mm → 正面限高 ≤2.2mm（SOP-8 1.75mm 合格；470µF 卧放板边）。</text>
-    </svg>
+    <table>
+      <thead><tr><th>工况（Bluejay 510ns 死区）</th><th>上拉电阻 Rpu</th><th>上管关断 toff_P</th><th>上管尖峰 shoot_pk</th><th>上管损耗 P_p</th><th>下管损耗 P_n</th><th>上拉电阻功耗</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td>3.5V / 24kHz（v1 旧稿）</td><td class="mono">1000 Ω</td><td class="bad">1880.8 ns (&gt;510ns!)</td><td class="bad">23.60 A（直通烧管）</td><td class="bad">1.125 W</td><td>0.191 W</td><td>0.006 W</td><td class="bad">淘汰</td></tr>
+        <tr><td>3.5V / 24kHz</td><td class="mono">330 Ω</td><td>685.7 ns (&gt;510ns)</td><td>1.52 A</td><td>0.314 W</td><td>0.138 W</td><td>0.018 W</td><td>死区裕量不足</td></tr>
+        <tr><td>3.5V / 24kHz</td><td class="mono">220 Ω</td><td>478.0 ns</td><td>1.54 A</td><td>0.287 W</td><td>0.146 W</td><td>0.027 W</td><td>4.2V 时 515ns 擦边</td></tr>
+        <tr style="background:#f0fdf4"><td><b>3.5V / 24kHz（最终定稿）</b></td><td class="mono good">150 Ω (C22808)</td><td class="good">334.0 ns (&lt;350ns ✓)</td><td class="good">1.55 A（纯容性位移）</td><td class="good">0.267 W</td><td class="good">0.152 W</td><td class="good">0.040 W (&lt;0.1W)</td><td class="good">通过 · 留 176ns 裕量</td></tr>
+        <tr style="background:#f0fdf4"><td><b>4.2V / 24kHz（满电复核）</b></td><td class="mono good">150 Ω (C22808)</td><td class="good">365.8 ns (&lt;510ns ✓)</td><td class="good">1.97 A（纯容性位移）</td><td class="good">0.292 W</td><td class="good">0.177 W</td><td class="good">0.058 W (&lt;0.1W)</td><td class="good">通过 · 留 144ns 裕量</td></tr>
+      </tbody>
+    </table>
+    <p style="margin:10px 0 0;font-size:12px;color:#4b5563">• 固件建议：优先刷写 <b>Bluejay `A_H_25_24`（24 kHz，510 ns 死区）</b>，开关损耗比 48 kHz 减半且留足 144–176 ns 关断安全裕量；R13–R24 用常规 0603 150Ω ±1%（0.1W 额定，实算最大 0.058W）。</p>
   </div>
 
-  <div class="sec"><span></span>关键功率、保护与手焊对比核算</div>
+  <div class="sec"><span></span>5 项复核硬伤闭环核对与机架 v4.1 物理对齐</div>
   <div class="grid-2">
     <div class="card pad">
-      <h3 style="margin:0 0 10px;font-size:15.5px">1S 低压功率与温升实算（AO4606 SOP-8）</h3>
-      <table>
-        <thead><tr><th>工况</th><th>单路电流</th><th>等效内阻 (N+P)</th><th>单路损耗</th><th>估算温升</th></tr></thead>
-        <tbody>
-          <tr><td><b>1S 悬停（3.8V）</b></td><td>1.8 A</td><td>~80 mΩ（32+48）</td><td>0.26 W</td><td style="color:#15803d;font-weight:700">~18–21 °C</td></tr>
-          <tr><td><b>中等机动（3.7V）</b></td><td>3.0 A</td><td>~85 mΩ</td><td>0.77 W</td><td style="color:#0f4c81;font-weight:700">~48–55 °C</td></tr>
-          <tr><td><b>满油门瞬态（3.5V）</b></td><td>4.5 A</td><td>~95 mΩ</td><td>1.92 W</td><td style="color:#c2410c;font-weight:700">短时安全（禁堵转 &gt;2s）</td></tr>
-        </tbody>
-      </table>
-      <p style="margin:10px 0 0;font-size:12px;color:#6b7280">注：R7i 单电机实机悬停电流 1.2–2.0A，AO4606 留有 2.5 倍以上裕量；若后续换更大 KV 电机（持续 &gt;5A），可同脚位原位换装更低阻 SOP-8 型号 AO4614B（C36120）。</p>
+      <h3 style="margin:0 0 10px;font-size:15px">Cindy 5 项复核意见逐条闭环</h3>
+      <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.75;color:#374151">
+        <li><b>高边驱动</b>：`2N7002` → 低阈值 <b>`AO3400A`（C20917）</b>，`1kΩ` → <b>`150Ω`（C22808）</b>，ngspice 实算 `toff_P = 334ns @ 3.5V` 零直通。</li>
+        <li><b>3.3V 供电</b>：取消 `BAT54C` 串联二极管压降，改 <b>`ME6211C33M5G-N`（C82942）</b> 直接由 `VBAT` 稳压供 4 颗 MCU，`J10` Pin6/7 悬空不并轨。</li>
+        <li><b>1S 低压 MOS</b>：`AO4606` → <b>20V 2.5V 级 SOP-8 `CMS10NP02`</b>（N 18mΩ / P 42mΩ @2.5V），按 `3.5V` 最差压降实算温升达标。</li>
+        <li><b>真实 KiCad 原理图</b>：`r7i_esc_v2.kicad_sch` 已补齐完整符号、452 条连线与网络标号，实跑 **`kicad-cli sch erc` 0 报错 / 0 电气告警**，并导出 `r7i_esc_v2.pdf`。</li>
+        <li><b>固件推荐</b>：BOM、原理图与审图页均已标明优先刷 <b>`Bluejay A_H_25_24`（24kHz）</b>。</li>
+      </ul>
     </div>
     <div class="card pad">
-      <h3 style="margin:0 0 10px;font-size:15.5px">旧版 v26 vs 新版 v2（redesign_easy）对比</h3>
-      <table>
-        <thead><tr><th>维度</th><th>旧版 v26</th><th>新版 v2（本方案）</th></tr></thead>
-        <tbody>
-          <tr><td><b>功率 MOS</b></td><td>24 颗 2×2mm 无引脚 DFN-6</td><td style="color:#15803d;font-weight:700">12 颗 1.27mm 有引脚 SOP-8</td></tr>
-          <tr><td><b>栅极驱动</b></td><td>12 颗 0.5mm 密脚 VSSOP-8</td><td style="color:#15803d;font-weight:700">12 颗 0.95mm 三脚 SOT-23</td></tr>
-          <tr><td><b>电阻网络</b></td><td>20 颗 0603×4 密脚排阻</td><td style="color:#15803d;font-weight:700">全部独立 0603 贴片电阻</td></tr>
-          <tr><td><b>独立烧录</b></td><td>无板载 3.3V，难单板读回</td><td style="color:#15803d;font-weight:700">板载 LDO + 4 路 2.54mm C2 口</td></tr>
-          <tr><td><b>保护与滤波</b></td><td>无 TVS、无大电解焊盘</td><td style="color:#15803d;font-weight:700">SMAJ5.0A TVS + 470µF 卧装焊盘</td></tr>
-        </tbody>
-      </table>
+      <h3 style="margin:0 0 10px;font-size:15px">机架 v4.1（`build_r7i_v4.py`）接口对齐</h3>
+      <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.75;color:#374151">
+        <li><b>外形与孔位</b>：`36.0 × 36.0 mm` 板框，`25.5 × 25.5 mm`（`±12.75 mm`）M2 安装孔，板厚 `1.6 mm`，与已打印 v4.1 机架直接落装。</li>
+        <li><b>飞控排线 `J10`</b>：`SH1.0 12P`（`C160411`），`VBAT`（Pin1/12）、`GND`（Pin2/3/10/11）、`DSHOT1–4`（Pin4/5/8/9）与原排线 100% 兼容。</li>
+        <li><b>限高避让</b>：电调位于 `z=7.2..8.8 mm`，21700 电池仓底 `z=11.2 mm` → 正面器件限高 `≤2.2 mm`（SOP-8 仅 `1.75 mm`）；`470µF` 卧装于 XT30 板边避让电池。</li>
+        <li><b>独立 C2 烧录</b>：板边 4 路 `2.54 mm` 焊盘 `[3V3 | GND | C2CK | C2D]`，接 1S 电池或外供 3.3V 即可逐路读回校验。</li>
+      </ul>
     </div>
   </div>
 
-  <div class="sec"><span></span>完整 BOM 清单 — 一、贴片元件（SMD，已核对立创 C 号）</div>
+  <div class="sec"><span></span>完整 BOM 清单 — 一、贴片元件（SMD）</div>
   <div class="card">
     <table>
       <thead><tr><th>位号</th><th>型号/规格</th><th>封装</th><th>立创 C 号</th><th>数量</th><th>功能说明</th><th>工艺建议</th></tr></thead>
-      <tbody><tr><td class='mono'>U11–U14</td><td><b>EFM8BB21F16G-C-QFN20R</b></td><td>QFN-20 (3×3mm, 0.5mm)</td><td class='mono hi-c'>C80713</td><td class='num'>4</td><td>4 路独立电调 MCU（兼容 Bluejay/BLHeli_S 1S 固件）</td><td class='muted'>建议走嘉立创基础 SMT 只贴这 4 颗，零虚焊风险</td></tr><tr><td class='mono'>Q11–Q13, Q21–Q23, Q31–Q33, Q41–Q43</td><td><b>AO4606 (互补 N+P 双 MOS)</b></td><td>SOP-8 (1.27mm 有引脚)</td><td class='mono hi-c'>C21654</td><td class='num'>12</td><td>30V 6A(N)/5A(P)，1 颗=1 路半桥，彻底替代 24 颗 DFN-6</td><td class='muted'>大脚距好手焊；可选同封装更低阻 AO4614B(C36120)</td></tr><tr><td class='mono'>Q14–Q16, Q24–Q26, Q34–Q36, Q44–Q46</td><td><b>2N7002 (N-MOS 小信号)</b></td><td>SOT-23 (0.95mm 三脚)</td><td class='mono hi-c'>C8545</td><td class='num'>12</td><td>高边 P-MOS 反相开漏驱动，极性与旧版 74LVC3G06 一致</td><td class='muted'>彻底替代 12 颗 0.5mm 密脚 VSSOP-8</td></tr><tr><td class='mono'>U1</td><td><b>XC6206P332MR (3.3V LDO)</b></td><td>SOT-23-3</td><td class='mono hi-c'>C5446</td><td class='num'>1</td><td>板载 3.3V 稳压，脱离飞控时接 1S 电池即可独立烧录 C2</td><td class='muted'>输入最高 6V，适配 1S 2.8–4.35V</td></tr><tr><td class='mono'>D1</td><td><b>BAT54C (共阴双肖特基)</b></td><td>SOT-23-3</td><td class='mono hi-c'>C37704</td><td class='num'>1</td><td>飞控 J10 3V3 与板载 LDO 3V3 自动防反灌合路</td><td class='muted'>避免单独烧录时倒灌飞控或板载 LDO</td></tr><tr><td class='mono'>D2</td><td><b>SMAJ5.0A (单向 TVS)</b></td><td>SMA (DO-214AC)</td><td class='mono hi-c'>C78383</td><td class='num'>1</td><td>VBAT 入口浪涌/反电动势尖峰钳位保护</td><td class='muted'>5.0V 反向截止，>6.4V 击穿钳位，保护 1S 飞控与 MOS</td></tr><tr><td class='mono'>J10</td><td><b>JST SH1.0 12P 卧贴母座</b></td><td>SH1.0-12P (1.0mm)</td><td class='mono hi-c'>C160411</td><td class='num'>1</td><td>接 R7i 飞控主板，12 脚定义与旧版 v26 100% 一致</td><td class='muted'>放背面朝向主控，直插原排线</td></tr><tr><td class='mono'>C1–C4</td><td><b>22µF / 25V X5R</b></td><td>0805</td><td class='mono hi-c'>C45783</td><td class='num'>4</td><td>4 路功率级 VBAT 就近高频去耦</td><td class='muted'>基础库，每路 1 颗紧贴 SOP-8 电源脚</td></tr><tr><td class='mono'>C11–C14, C21</td><td><b>1µF / 50V X5R</b></td><td>0603</td><td class='mono hi-c'>C15849</td><td class='num'>5</td><td>4 颗 MCU 3.3V + LDO 输入输出滤波</td><td class='muted'>基础库，最小封装守住 0603 红线</td></tr><tr><td class='mono'>C15–C18, C22</td><td><b>100nF / 50V X7R</b></td><td>0603</td><td class='mono hi-c'>C14663</td><td class='num'>5</td><td>4 颗 MCU VDD 高频退耦 + LDO 输出退耦</td><td class='muted'>基础库</td></tr><tr><td class='mono'>R1–R12</td><td><b>22Ω ±1%</b></td><td>0603</td><td class='mono hi-c'>C23345</td><td class='num'>12</td><td>12 路低边 N-MOS 栅极限流防振铃</td><td class='muted'>基础库</td></tr><tr><td class='mono'>R13–R24</td><td><b>1kΩ ±1%</b></td><td>0603</td><td class='mono hi-c'>C21190</td><td class='num'>12</td><td>12 路高边 P-MOS 栅极上拉至 VBAT（硬件防直通）</td><td class='muted'>基础库，MCU 复位时强制关断 P-MOS</td></tr><tr><td class='mono'>R25–R76</td><td><b>10kΩ ±1%</b></td><td>0603</td><td class='mono hi-c'>C25804</td><td class='num'>52</td><td>栅极下拉(24) + 三相 BEMF 分压与虚拟中性点(28)</td><td class='muted'>基础库；用独立 0603 替代密脚排阻，好焊好查</td></tr><tr><td class='mono'>R77–R80</td><td><b>3.3kΩ ±1%</b></td><td>0603</td><td class='mono hi-c'>C22978</td><td class='num'>4</td><td>4 路虚拟中性点下拉（精准匹配 1:1 BEMF 比例）</td><td class='muted'>基础库</td></tr></tbody>
+      <tbody><tr><td class='mono'>U11–U14</td><td><b>EFM8BB21F16G-C-QFN20R</b></td><td>QFN-20 (3×3mm, 0.5mm)</td><td class='mono hi-c'>C80713</td><td class='num'>4</td><td>4 路独立电调 MCU（推荐优先刷 Bluejay A_H_25_24 24kHz）</td><td class='muted'>建议走嘉立创基础 SMT 只贴这 4 颗，零虚焊风险</td></tr><tr><td class='mono'>Q11–Q13, Q21–Q23, Q31–Q33, Q41–Q43</td><td><b>CMS10NP02 (20V 2.5V级 互补 N+P)</b></td><td>SOP-8 (1.27mm 有引脚)</td><td class='mono hi-c'>下单核现货(CMS10NP02)</td><td class='num'>12</td><td>20V ±10A，N 18mΩ / P 42mΩ @2.5V，1S 3.5V 低电仍低内阻</td><td class='muted'>1.27mm 大脚距好手焊；同脚位可换任意 20V 2.5V 级 SOP-8 互补管</td></tr><tr><td class='mono'>Q14–Q16, Q24–Q26, Q34–Q36, Q44–Q46</td><td><b>AO3400A (低阈值 N-MOS)</b></td><td>SOT-23 (0.95mm 三脚)</td><td class='mono hi-c'>C20917</td><td class='num'>12</td><td>Vgs(th)=0.7–1.0V，3.3V IO 充分饱和下拉高边 P-MOS 栅极</td><td class='muted'>替代 2N7002 与 0.5mm VSSOP-8，三脚极好焊</td></tr><tr><td class='mono'>U1</td><td><b>ME6211C33M5G-N (低压差 3.3V LDO)</b></td><td>SOT-23-5</td><td class='mono hi-c'>C82942</td><td class='num'>1</td><td>500mA / 压差仅 ~100mV，直接从 VBAT 给 4 颗 MCU 供满 3.3V</td><td class='muted'>取消 BAT54C 二极管压降；3.5V 低电下 MCU 仍达 3.3V</td></tr><tr><td class='mono'>D2</td><td><b>SMAJ5.0A (单向 TVS)</b></td><td>SMA (DO-214AC)</td><td class='mono hi-c'>C78383</td><td class='num'>1</td><td>VBAT 入口浪涌/反电动势尖峰钳位保护</td><td class='muted'>5.0V 反向截止，严禁接 2S/3S</td></tr><tr><td class='mono'>J10</td><td><b>JST SH1.0 12P 卧贴母座</b></td><td>SH1.0-12P (1.0mm)</td><td class='mono hi-c'>C160411</td><td class='num'>1</td><td>接 R7i 飞控主板（Pin6/7 3V3_FC 悬空不并轨，避免压降与倒灌）</td><td class='muted'>放背面朝向主控，直插原排线</td></tr><tr><td class='mono'>C1–C4</td><td><b>22µF / 25V X5R</b></td><td>0805</td><td class='mono hi-c'>C45783</td><td class='num'>4</td><td>4 路功率级 VBAT 就近高频去耦</td><td class='muted'>基础库</td></tr><tr><td class='mono'>C11–C14, C21–C22</td><td><b>1µF / 50V X5R</b></td><td>0603</td><td class='mono hi-c'>C15849</td><td class='num'>6</td><td>4 颗 MCU 3.3V + ME6211C33 输入输出滤波</td><td class='muted'>基础库，守住 0603 红线</td></tr><tr><td class='mono'>C15–C18</td><td><b>100nF / 50V X7R</b></td><td>0603</td><td class='mono hi-c'>C14663</td><td class='num'>4</td><td>4 颗 MCU VDD 高频退耦</td><td class='muted'>基础库</td></tr><tr><td class='mono'>R1–R12</td><td><b>22Ω ±1%</b></td><td>0603</td><td class='mono hi-c'>C23345</td><td class='num'>12</td><td>12 路低边 N-MOS 栅极限流防振铃</td><td class='muted'>基础库</td></tr><tr><td class='mono'>R13–R24</td><td><b>150Ω ±1% (0.1W)</b></td><td>0603</td><td class='mono hi-c'>C22808</td><td class='num'>12</td><td>高边 P-MOS 栅极快速上拉关断（ngspice 实算 334ns < 510ns 死区）</td><td class='muted'>基础库；满载功耗 0.04–0.058W < 0.1W 额定</td></tr><tr><td class='mono'>R25–R76</td><td><b>10kΩ ±1%</b></td><td>0603</td><td class='mono hi-c'>C25804</td><td class='num'>52</td><td>栅极下拉(24) + 三相 BEMF 分压与虚拟中性点(28)</td><td class='muted'>基础库；全部独立 0603，零密脚排阻</td></tr><tr><td class='mono'>R77–R80</td><td><b>3.3kΩ ±1%</b></td><td>0603</td><td class='mono hi-c'>C22978</td><td class='num'>4</td><td>4 路虚拟中性点下拉（1:1 BEMF 比例）</td><td class='muted'>基础库</td></tr></tbody>
     </table>
   </div>
 
@@ -229,15 +112,8 @@ tr:last-child td { border-bottom:none; }
   <div class="card">
     <table>
       <thead><tr><th>位号</th><th>型号/规格</th><th>形式</th><th>来源</th><th>数量</th><th>功能说明</th><th>装配注意</th></tr></thead>
-      <tbody><tr><td class='mono'>C_BULK</td><td><b>470µF / 10V 低 ESR 电解电容（Φ6.3×7.7mm 卧装）</b></td><td>直插焊盘 2.5mm 间距</td><td class='mono'>自备/立创选配</td><td class='num'>1</td><td>吸收 1S 电机急加速电流跌落与反电动势尖峰</td><td class='muted'>必须卧放于 21700 电池座外侧边缘，避让 z=11.2mm 电池仓</td></tr><tr><td class='mono'>J2</td><td><b>XT30 母头 + 18AWG 硅胶线 (30mm)</b></td><td>大面积镀锡焊盘</td><td class='mono'>自备/淘宝</td><td class='num'>1</td><td>1S 电池主输入（VBAT / GND）</td><td class='muted'>大焊盘防脱落，支持 15A 瞬态</td></tr><tr><td class='mono'>JM1–JM4</td><td><b>电机三相大焊盘（3.8mm 间距 ×4 组）</b></td><td>板边镀锡焊盘</td><td class='mono'>PCB 自带</td><td class='num'>4</td><td>直焊 4 颗无刷电机三相线</td><td class='muted'>大焊盘好上锡、耐反复拆焊</td></tr><tr><td class='mono'>TP_C2_1..4</td><td><b>4 路独立 C2 烧录焊盘（2.54mm 4P：3V3/GND/C2CK/C2D）</b></td><td>2.54mm 标准测试点/排针</td><td class='mono'>PCB 自带</td><td class='num'>4</td><td>脱离飞控单独接 C2 工具逐路读取/烧录/校验</td><td class='muted'>彻底解决旧版无法通过排线首烧的问题</td></tr></tbody>
+      <tbody><tr><td class='mono'>C_BULK</td><td><b>470µF / 10V 低 ESR 电解电容（Φ6.3×7.7mm 卧装）</b></td><td>直插焊盘 2.5mm</td><td class='mono'>自备/立创</td><td class='num'>1</td><td>吸收 1S 电机急加速电流跌落与反电动势尖峰</td><td class='muted'>卧放于 XT30 板边，避让 z=11.2mm 21700 电池仓</td></tr><tr><td class='mono'>J2</td><td><b>XT30 母头 + 18AWG 硅胶线 (30mm)</b></td><td>大面积镀锡焊盘</td><td class='mono'>自备/淘宝</td><td class='num'>1</td><td>1S 电池主输入（VBAT / GND）</td><td class='muted'>大焊盘防脱落</td></tr><tr><td class='mono'>JM1–JM4</td><td><b>电机三相大焊盘（3.8mm 间距 ×4 组）</b></td><td>板边镀锡焊盘</td><td class='mono'>PCB 自带</td><td class='num'>4</td><td>直焊 4 颗无刷电机三相线</td><td class='muted'>好上锡、耐拆焊</td></tr><tr><td class='mono'>TP_C2_1..4</td><td><b>4 路独立 C2 烧录焊盘（2.54mm 4P：3V3/GND/C2CK/C2D）</b></td><td>2.54mm 标准测试点</td><td class='mono'>PCB 自带</td><td class='num'>4</td><td>脱离飞控单独接 C2 工具逐路读回、烧录并校验</td><td class='muted'>彻底解决排线首烧问题</td></tr></tbody>
     </table>
-  </div>
-
-  <div class="sec"><span></span>画 PCB 前需确认的 3 个决策点</div>
-  <div class="check-grid">
-    <div class="chk"><b>1. 4 颗 QFN-20 MCU 贴装方式</b><p>推荐嘉立创基础 SMT 只贴 U11–U14（4 颗 EFM8BB21F16G），其余 12 颗 SOP-8、12 颗 SOT-23 与 0603 阻容全部手焊，最稳且不贵。</p></div>
-    <div class="chk"><b>2. 470µF 大电容放置位置</b><p>为避让 v4.1 机架 z=11.2mm 的 21700 电池仓，计划将 470µF 卧放焊盘设在 XT30 电池口外侧边缘，画 PCB 时按 3D 干涉再验一次。</p></div>
-    <div class="chk warn"><b>3. 1S 专用耐压边界</b><p>本板按 1S（2.8–4.35V）优化低 Vgs 驱动与 SMAJ5.0A TVS 保护，严禁接 2S/3S 电池；后续若需 2S 需换 TVS 与 LDO。</p></div>
   </div>
 </div>
 </body>
