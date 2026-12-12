@@ -1,0 +1,3 @@
+*.ino -text
+*.py text eol=lf
+*.jsonl text eol=lf
