@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>R7i · 飞行台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf1f5;color:#132b40;font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;font-size:14px;--line:#d7e1e8;--blue:#08649c;--green:#08785e;--red:#c43337;--muted:#52687b}
+main,.top{max-width:1200px;margin:auto;padding:0 22px}header{background:#10293e;color:white}.top,.flex,.status,.row,.pills,.badge,.commands{display:flex;align-items:center;gap:12px}.top{min-height:68px;justify-content:space-between}.brand{font:bold 25px Arial;letter-spacing:-.8px}.brand span{color:#68dfc3}.brand i{font-size:12px;letter-spacing:1px;font-style:normal;color:#a0bccf;margin-left:8px}.top .name{font-weight:600;border-left:1px solid #43617a;padding-left:16px}.pills{flex-wrap:wrap;gap:8px}.badge{font-size:13px;padding:7px 12px;border:1px solid #36516b;border-radius:30px;gap:7px}.dot{height:8px;width:8px;background:#ffb756;border-radius:50%}.ok .dot{background:#49e2ae}.bad .dot{background:#ff8982}.status{margin:16px 0;background:#fff;border-radius:14px;border:1px solid var(--line);padding:14px 18px;justify-content:space-between}
+.status strong{font-size:18px}.sub{font-size:13px;color:var(--muted);line-height:1.65}.status .sub{margin-top:4px}.status .lamp{height:38px;width:5px;background:#e3a63b;border-radius:5px;flex-shrink:0}.status.ok .lamp{background:#009975}.status.bad .lamp{background:var(--red)}.status.practice{background:#fff3ce;border-color:#c89b2b}.status.flying{background:#e4f7f1;border-color:#6dcbb0}
+button{font:inherit;font-weight:600;border:1px solid var(--line);background:white;color:#213f58;border-radius:10px;padding:11px 15px;cursor:pointer;touch-action:none;user-select:none;appearance:none;-webkit-tap-highlight-color:transparent}button:disabled{opacity:.48;cursor:default}button:enabled:hover{border-color:#7295af}button:focus-visible{outline:3px solid #51acd7;outline-offset:2px}button.down,button:enabled:active{background:#d5eafa;color:var(--blue);box-shadow:inset 0 0 0 2px var(--blue)}
+#stop,#stop:active{font-size:17px;flex-shrink:0;padding:14px 24px;min-width:184px;color:white;background:#c83139;border-color:transparent}#stop:enabled:hover{background:#ad1a28}kbd{font:600 13px Consolas,monospace;border:1px solid #bdd0dc;border-bottom-width:2px;border-radius:5px;padding:3px 6px;display:inline-block;min-width:25px;color:#415f76;background:#f7fafe}#stop kbd{font-size:12px;background:#a8242e;color:white;border-color:#df737e;margin-left:10px}
+.grid{display:grid;grid-template-columns:1.16fr 1fr .83fr;gap:14px}.card{background:white;border:1px solid var(--line);border-radius:16px;min-width:0;overflow:hidden;padding:18px;box-shadow:0 4px 10px #10293e04}h2{font-size:16px;margin:0;letter-spacing:.3px}.row{justify-content:space-between}.mono,.num,.motor b{font-family:Consolas,"SFMono-Regular",monospace;font-variant-numeric:tabular-nums}.tiny{font-size:12px;color:#607688}.pill{font-size:12px;background:#ecf3f7;color:#395a71;border-radius:6px;padding:5px 8px}.instruments{display:flex;flex-direction:column;justify-content:space-between}.sky{margin:14px 0 10px;border-radius:12px;background:#122c41;position:relative;overflow:hidden}.sky svg{display:block;width:100%;max-height:235px}.sky .axis{position:absolute;top:12px;color:#bed3e1;font:12px Consolas;left:12px}.sky .axis.r{left:auto;right:12px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.stats>div{border-right:1px solid var(--line);padding-left:6px}.stats>div:last-child{border:0}.num{font-size:23px;font-weight:bold;letter-spacing:-1px;margin-top:5px}.num small{font-size:12px;margin-left:3px;color:#73899b}
+.motors{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:14px}.motor{padding:9px 11px;background:#f2f6f9;border-radius:9px;position:relative;overflow:hidden;font-size:12px}.motor b{font-size:16px}.motor i{display:block;position:absolute;bottom:0;left:0;height:3px;background:#108e84;width:0}.motor span{color:#486379}.commands{flex-direction:column;gap:10px;align-items:stretch}.commands .row{margin-bottom:3px}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.pad button{padding:10px 0;font-size:14px;line-height:1.6}.pad button kbd{margin-bottom:4px}.pad .center{display:flex;align-items:center;justify-content:center;background:#f0f5f8;border:1px solid #e7eef2;border-radius:12px;color:#678196;font-size:11px;flex-direction:column}.center svg{width:36px;height:42px;margin-bottom:3px}.hint{padding:10px 12px;background:#f3f7fa;border-radius:9px;font-size:12px;color:#4b667c;line-height:1.65}.commands .hint{margin-top:auto}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}.pair button{font-size:13px;padding:10px 4px}.unlock{margin-top:2px;background:#08649c;color:white;border:0;position:relative;overflow:hidden;font-size:16px;min-height:50px}.unlock:disabled{background:#dfe7ed;color:#6a7f91;opacity:1}.unlock:enabled:active{background:#0a5789;color:#fff}.unlock::after{content:"";position:absolute;bottom:0;left:0;background:#68e3bd;height:5px;width:var(--hold,0%)}
+.power{display:flex;flex-direction:column;gap:15px}.gauge{display:flex;align-items:stretch;gap:15px;flex:1;min-height:225px}.track{position:relative;flex:0 0 28px;border-radius:8px;background:#e6eef3;overflow:hidden;margin-left:4px}.track i{position:absolute;background:#1483b5;bottom:0;width:100%;left:0}.track span{position:absolute;inset:0;background:repeating-linear-gradient(0deg,transparent 0 calc(10% - 2px),white calc(10% - 2px) 10%)}.track b{position:absolute;left:0;right:0;height:4px;bottom:0;background:#00ba82}.gkeys{flex:1;display:flex;flex-direction:column;gap:9px}.gkeys button{flex:1;background:#f6f9fb;min-height:58px}.gkeys button.down{background:#dbf0ff}.gkeys kbd{margin-right:6px}.gkeys .read{font:bold 44px/1.15 Consolas;text-align:center;letter-spacing:-3px}.read small{font-size:22px}.gkeys .sub{text-align:center;font-size:12px}.gkeys .sub span{color:#008465;font-weight:bold}.power .hint{margin-top:auto}.foot{margin:14px 0;display:grid;grid-template-columns:repeat(5,1fr);gap:8px}.foot b{display:block;font-size:15px;margin-top:5px}.fine{margin-bottom:16px;color:#51697b;line-height:1.65;font-size:12px}.fine a{color:var(--blue)}#fault{font-weight:600;color:#b1172b}#fault:empty{display:none}
+@media(max-width:950px){.grid{grid-template-columns:1fr .85fr}.instruments{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:12px}.instruments>.row{grid-column:1/-1}.sky{grid-row:2/4;margin:0}.sky svg{height:200px}.stats,.motors{align-self:center;margin:0}.foot{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:650px){.top,main{padding:0 10px}.name,.brand i,.badge:nth-child(2){display:none}.top{min-height:54px}.top .badge{padding:6px 8px}.status{padding:10px;position:sticky;top:4px;z-index:4;margin:8px 0;gap:6px;box-shadow:0 2px 8px #10293e15}.status .lamp{display:none}.status strong{font-size:14px}.status .sub{font-size:11px}.status #stop{min-width:78px;padding:14px 8px}.status kbd{display:none}.grid{grid-template-columns:1.35fr 1fr;gap:7px}.card{padding:10px;border-radius:12px}.grid h2{font-size:14px}.pill{font-size:10px;padding:3px 4px}.instruments{gap:8px;grid-template-columns:1fr 1.15fr}.sky{grid-row:2}.sky svg{height:98px}.sky .axis{display:none}.motors{grid-column:1/-1;grid-template-columns:repeat(4,1fr);gap:4px}.motor{padding:6px}.motor .row{flex-direction:column;align-items:start;gap:2px}.motor b{font-size:13px}.motor span{font-size:10px}.num{font-size:15px}.stats{display:flex;flex-direction:column;gap:5px}.stats>div{display:flex;justify-content:space-between;border:0;align-items:center}.stats .num{margin:0}.pad{gap:5px}.pad button,.pair button{font-size:12px}.pad button kbd,.gkeys button kbd{display:none}.pad button{padding:15px 0}.pad .center svg{width:23px;height:26px}.hint{font-size:11px;padding:6px}.gauge{gap:6px;min-height:156px}.track{flex-basis:14px;margin-left:0}.gkeys .read{font-size:30px}.gkeys button{font-size:12px;padding:8px 2px}.power{gap:8px}.power .row,.commands .row{gap:4px}.commands{gap:8px}.unlock{font-size:13px;padding:12px 2px}.foot{grid-template-columns:repeat(2,1fr);margin:8px 0}.foot b{font-size:13px}.tiny{font-size:11px}.pair{gap:4px}.pills{gap:4px}.gkeys .sub{font-size:10px}}
+</style></head>
+<body>
+<header><div class="top"><div class="flex"><div class="brand">R7<span>i</span><i>G6</i></div><div class="name">飞行控制台</div></div>
+<div class="pills"><div class="badge" id="link"><i class="dot"></i><span id="linkText">连接中</span></div><div class="badge mono" id="hz">— Hz</div><div class="badge mono" id="vb">— V</div></div></div></header>
+<main>
+<section class="status" id="status"><div class="flex"><i class="lamp"></i><div aria-live="polite"><strong id="headline">正在读取飞控</strong><div class="sub" id="info">未解锁，等待实时回传</div><div id="fault"></div></div></div><button id="stop">■ 急停 <kbd>空格</kbd></button></section>
+<div class="grid">
+<section class="card instruments">
+<div class="row"><h2>实时姿态</h2><span class="pill" id="imu">等待 IMU</span></div>
+<div class="sky">
+<svg viewBox="0 0 330 224" role="img" aria-label="姿态仪">
+<defs><clipPath id="scope"><circle cx="165" cy="112" r="93"/></clipPath></defs>
+<circle cx="165" cy="112" r="101" stroke="#49657a" fill="#0c2334"/><g clip-path="url(#scope)"><g id="horizon">
+<rect x="-110" y="-230" width="550" height="342" fill="#237ca3"/><rect x="-110" y="112" width="550" height="342" fill="#725d50"/>
+<path d="M-100 112H430" stroke="#e2f2fb" stroke-width="2"/><g stroke="#e2f2fb" stroke-width="1.3"><path d="M138 82h54m-41 15h28m-41 45h54m-41 -15h28m-41 -75h54m-41 15h28m-41 105h54m-41 -15h28"/></g>
+<g fill="#edf8ff" font-family="Consolas" font-size="10" text-anchor="end"><text x="133" y="85">10</text><text x="133" y="55">20</text><text x="133" y="145">10</text><text x="133" y="175">20</text></g>
+</g></g>
+<path d="M165 23l-6 10h12Z" fill="#fff"/><path d="M85 112h44l10 9m106-9h-44l-10 9m-40-9h9l5-5 5 5h9" fill="none" stroke="#ffdf6f" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+</svg><span class="axis">ROLL</span><span class="axis r">PITCH</span></div>
+<div class="stats"><div><span class="tiny">横滚</span><div class="num" id="roll">—</div></div><div><span class="tiny">俯仰</span><div class="num" id="pitch">—</div></div><div><span class="tiny">偏航速率</span><div class="num" id="yaw">—</div></div></div>
+<div><div class="motors" id="motors"></div>
+<div class="row" style="margin-top:10px"><span class="tiny" id="sleepInfo">停稳 45 秒后静默待机</span><button id="sleep" style="font-size:13px;padding:7px 10px" disabled>立即静默</button></div></div>
+</section>
+<section class="card commands">
+<div class="row"><h2>方向控制</h2><span class="pill">松开回正</span></div>
+<div class="pad">
+<button data-key="KeyQ"><kbd>Q</kbd><br>左转</button><button data-key="KeyW"><kbd>W</kbd><br>前进</button><button data-key="KeyE"><kbd>E</kbd><br>右转</button>
+<button data-key="KeyA"><kbd>A</kbd><br>向左</button><div class="center"><svg viewBox="0 0 40 44"><path d="M20 2L36 39 20 31 4 39Z" fill="#137a99"/><path d="M20 9v19" stroke="white" stroke-width="2"/></svg>机头</div><button data-key="KeyD"><kbd>D</kbd><br>向右</button>
+<span></span><button data-key="KeyS"><kbd>S</kbd><br>后退</button>
+</div>
+<div class="hint" id="directions">方向以机头为准。横滚、俯仰自动回平，偏航控制转速。松键后仍可能漂移。</div>
+<div class="pair"><button id="practice">练习按键</button><button id="zero" disabled>重校零偏</button></div>
+<button id="arm" class="unlock" disabled>长按 1 秒解锁</button>
+</section>
+<section class="card power">
+<div class="row"><h2>手动油门</h2><span class="pill">无定高</span></div>
+<div class="gauge"><div class="track"><i id="fill"></i><span></span><b id="actual"></b></div><div class="gkeys">
+<button data-key="ArrowUp"><kbd>↑</kbd>增加油门</button>
+<div><div class="read"><span id="throttle">0.0</span><small>%</small></div><div class="sub">四路均值 <span id="mean">—</span></div></div>
+<button data-key="ArrowDown"><kbd>↓</kbd>减小油门</button>
+</div></div>
+<div class="hint">按住调节，松开保持当前油门。离地前后都需手动控高。空格会立刻断推力，有坠落风险。</div>
+<div class="sub" id="ack">等待操控回执</div>
+</section>
+</div>
+<section class="card foot">
+<div><span class="tiny">控制模式</span><b id="mode">自稳 · 手动油门</b></div>
+<div><span class="tiny">偏航角速度环</span><b id="yp">—</b></div>
+<div><span class="tiny">向下测距 · 仅监测</span><b id="tof">—</b></div>
+<div><span class="tiny">光流 · 仅监测</span><b id="flow">—</b></div>
+<div><span class="tiny">黑匣子 · 最近 20 秒</span><b id="bb">等待记录</b></div>
+</section>
+<div class="fine">首次带动力测试请用固定试验架，远离桨盘，勿手持。切换窗口、页面失焦或通信超时会触发停机。恢复连接后需重新解锁。<span id="logLink"></span></div>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),text=(id,v)=>{$(id).textContent=v};
+const local=location.hostname==='127.0.0.1'&&location.port==='8791',token='__LOCAL_NONCE__';
+const keys=new Set(),fingers=new Map(),buttons=[...document.querySelectorAll('[data-key]')];
+const directions=buttons.map(b=>b.dataset.key);
+const motors=['M1 前左 ↻','M2 前右 ↺','M3 后左 ↺','M4 后右 ↻'];
+$('motors').innerHTML=motors.map((m,i)=>`<div class="motor"><div class="row"><span>${m}</span><b id="m${i}">—</b></div><i id="bar${i}"></i></div>`).join('');
+if(local)$('logLink').innerHTML=' <a href="/" target="_blank" rel="noopener">查看遥测记录</a>';
+let state=null,at=-1e9,rtt=0,good=0,gen=0,owner=0,seq=0,armedAt=0,throttle=0,ackAt=0;
+let arming=false,practice=false,holding=null,busy=false,polling=false,note='',noteUntil=0,confirmStop=false;
+let lastFrame=performance.now(),zeroAt=-1,zeroTime=0,stopBusy=false,readyAt=0;
+const has=k=>keys.has(k)||[...fingers.values()].includes(k);
+const fresh=()=>performance.now()-at<380;
+const enabled=()=>practice||!!(owner&&seq>0&&fresh());
+const validRpm=(s,i)=>!!s&&!s.quiet&&!s.waking&&s.esc_valid?.length===4&&s.esc_valid[i]===true&&Number.isFinite(s.rpm[i])&&s.rpm[i]>=0;
+const missingRpm=s=>[0,1,2,3].filter(i=>!validRpm(s,i)).map(i=>'M'+(i+1)).join('、');
+const idle=s=>s&&s.arm===0&&s.mode===0&&s.thr===0&&s.sp===0&&s.d.every(v=>v===0)&&s.rpm.every(v=>v===0);
+const stopped=s=>idle(s)&&!missingRpm(s);
+const locked=()=>local&&!practice&&!arming&&!owner&&!stopBusy&&fresh()&&state?.guard===6&&state.paired===1&&!state.cal&&!state.saving&&zeroAt<0&&idle(state);
+const zeroReady=()=>locked()&&!confirmStop&&stopped(state);
+const sleepReady=()=>locked()&&!state.waking&&!sleepBusy&&(state.quiet===1||(state.quiet===0&&!confirmStop&&stopped(state)));
+const ready=()=>zeroReady()&&good>=6&&state.imu&&state.still&&state.yp>0&&!state.block&&!sleepBusy;
+function message(msg,ms=4000){note=msg;noteUntil=performance.now()+ms}
+function clear(){keys.clear();fingers.clear();throttle=0;buttons.forEach(b=>b.classList.remove('down'))}
+function faults(f){return ['IMU 异常','操控失联','倾角过大','低电压或电压数据失效','偏航过速','控制超时','电机停转'].filter((x,i)=>f&(1<<i)).join('、')}
+async function api(path,data=null,limit=350){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),limit);
+  try{
+    const options={cache:'no-store',signal:controller.signal,redirect:'error',headers:{}};
+    if(local)options.headers['X-Console']=token;
+    if(data!==null){options.method='POST';options.body=new URLSearchParams(data)}
+    const res=await fetch('/api/'+path,options);
+    if(!res.ok)throw Error('HTTP '+res.status);
+    return await res.json();
+  }finally{clearTimeout(timer)}
+}
+function accept(s,start){
+  if(s.guard!==6||!Number.isInteger(s.tick)||!s.boot||!Array.isArray(s.d)||s.d.length!==4||!Array.isArray(s.rpm)||s.rpm.length!==4||![s.roll,s.pitch,s.gy,s.hz,s.vb].every(Number.isFinite))throw Error('固件或数据不匹配');
+  if(state&&s.boot!==state.boot){good=0;cancelHold();if(owner)throw Error('飞控已重启')}
+  if(state&&state.boot===s.boot&&(((s.tick-state.tick)>>>0)>2147483647||s.tick===state.tick))throw Error('回传过期');
+  const now=performance.now();rtt=Math.round(now-start);
+  if(rtt>270)throw Error('通信延迟过高');
+  good=(rtt<145&&now-at<380)?Math.min(good+1,20):0;
+  at=now;state=s;if(practice&&s.arm){clear();practice=false}
+  if(confirmStop&&!stopBusy&&stopped(s)){confirmStop=false;message('已确认四路输出及转速归零')}
+  if(zeroAt>=0&&s.zeroAt!==zeroAt&&s.imu&&s.still){zeroAt=-1;message('零偏已重新校准')}
+  if(zeroAt>=0&&now-zeroTime>8000){zeroAt=-1;message('校准尚未通过，请检查振动和 IMU')}
+}
+function render(){
+  const s=state,live=fresh()&&s,control=enabled(),now=performance.now();
+  $('link').className='badge '+(live?'ok':'bad');text('linkText',live?rtt+' ms':'等待连接');
+  text('hz',live?s.hz+' Hz':'— Hz');text('vb',live?(s.vb/1000).toFixed(2)+' V':'— V');
+  let h='正在连接无人机',detail='检查 WLAN 2 是否已连接 R7i-G6-6988',style='';
+  if(practice){h='按键练习 · 不发送操控';detail='仪表仍显示实机数据。退出练习后油门清零。';style='practice'}
+  else if(confirmStop){h='等待停转回传';detail=live&&s.quiet?'静默中，转速未知。确认已停稳后可唤醒检查。':(live&&missingRpm(s)?missingRpm(s)+' 回传缺失。':'')+'远离桨盘，未确认停转';style='bad'}
+  else if(!live){style='bad';if(s)h='失去回传 · 控制已撤销'}
+  else if(owner){h=seq?'已解锁 · 手动控高':'正在核对零油门';detail=s.sat?'输出受限，减小指令幅度':'松开方向键回平，松开上下键保留油门';style='flying'}
+  else if(arming){h='正在申请控制权';detail='保持零油门'}
+  else if(s.arm){h='其他页面正在操控';detail='本页只读，仍可急停';style='bad'}
+  else if(!local||s.paired!==1){h='只读监看';detail='请通过本机飞行控制台操作'}
+  else if(s.saving){h='正在保存黑匣子';detail='保持供电，保存完成后可继续'}
+  else if(zeroAt>=0||s.cal){h='正在重校陀螺仪';detail='请水平放稳，等待零偏更新'}
+  else if(s.quiet){h='电调静默待机 · 已锁定';detail='点「唤醒电调」恢复零油门回传。唤醒不会解锁。'}
+  else if(s.waking){h='正在唤醒电调';detail='等待四路重新回报零转速，可能有短促提示音'}
+  else if(missingRpm(s)){h=missingRpm(s)+' 转速回传缺失';detail='已锁定 · “—” 表示转速未知，等待四路回传。'+(s.block&&s.block!=='电调转速回传中断'?s.block:'');style='bad'}
+  else if(s.block){h=s.block;detail='已锁定 · 条件满足后自动重新检查'}
+  else if(ready()){h='自检通过 · 已锁定';detail='确认桨盘周围无人，再长按解锁。解锁时油门为零。';style='ok'}
+  else {h='正在检查通信';detail='等待连续低延迟回传 '+Math.min(good,6)+' / 6'}
+  if(noteUntil>now&&!practice&&!confirmStop&&!owner)detail=note;
+  text('headline',h);text('info',detail);$('status').className='status '+style;
+  text('fault',live&&s.f?(s.arm?'告警 · ':'上次保护 · ')+faults(s.f):'');
+  $('arm').disabled=!ready();$('practice').disabled=!!(owner||arming||confirmStop||s?.arm)&&!practice;
+  $('sleep').disabled=!sleepReady();
+  text('sleep',live&&s.quiet?'唤醒电调':'立即静默');
+  text('sleepInfo',!live?'等待连接':s.quiet?'已暂停四路转速回传':s.waking?'正在恢复零油门回传':s.arm?'已解锁，静默不可用':missingRpm(s)?missingRpm(s)+' 回传缺失，静默暂停':'停稳 45 秒后静默待机');
+  text('practice',practice?'退出练习':'练习按键');$('zero').disabled=!zeroReady();
+  buttons.forEach(b=>{b.disabled=!control;b.classList.toggle('down',control&&has(b.dataset.key))});
+  text('throttle',(throttle/10).toFixed(1));$('fill').style.height=throttle/10+'%';
+  const average=live?s.d.reduce((a,b)=>a+b,0)/40:0;
+  text('mean',live?average.toFixed(1)+'%':'—');$('actual').style.bottom=Math.min(98,average)+'%';
+  text('ack',practice?'模拟输入 · 不送出':owner?'回执 #'+seq+' · '+Math.round(now-ackAt)+' ms 前':live?'电机转速单位为 RPM':'回传中断');
+  text('imu',live?(s.imu?(s.still?'IMU 已静置':'IMU 在线'):'IMU 校准中'):'IMU 离线');
+  $('horizon').setAttribute('transform',live?`rotate(${-s.roll} 165 112) translate(0 ${3*s.pitch})`:'');
+  $('horizon').style.opacity=live?1:.2;
+  for(const [id,key,unit] of [['roll','roll','°'],['pitch','pitch','°'],['yaw','gy','°/s']])text(id,live?s[key].toFixed(1)+unit:'—');
+  motors.forEach((_,i)=>{text('m'+i,live&&validRpm(s,i)?s.rpm[i]:'—');$('bar'+i).style.width=live?s.d[i]/10+'%':'0'});
+  text('yp',!live?'—':s.yp>0?'已启用 · P '+s.yp.toFixed(2):'未启用');
+  text('tof',live&&s.tof>0?s.tof+' mm':'无有效距离');
+  text('flow',live&&s.fn>0?'质量 '+s.fq+' · '+s.fx+' / '+s.fy:'等待数据');
+  text('bb',live?(s.saving?'保存中':s.frames?(s.saved?'已保存 ':'')+s.frames+' 帧':'等待记录'):'—');
+  text('mode',practice?'离线按键练习':'自稳 · 手动油门');
+}
+async function poll(){
+  if(polling||owner||arming||document.hidden)return;
+  polling=true;const mine=gen,start=performance.now();
+  try{
+    const s=await api('state',null,330);
+    if(mine===gen&&!owner&&!arming)accept(s,start);
+  }catch(e){if(mine===gen){good=0;cancelHold();if(!fresh())message('等待有效遥测 · '+e.message,800)}}
+  finally{polling=false;render()}
+}
+function cancelHold(){
+  holding=null;$('arm').style.setProperty('--hold','0%');
+}
+function stop(reason,force=false){
+  const send=!!((force&&!practice)||owner||arming);
+  ++gen;cancelHold();clear();owner=0;seq=0;arming=false;practice=false;busy=false;good=0;
+  if(send){
+    confirmStop=true;
+    if(!stopBusy){
+      stopBusy=true;
+      fetch('/api/stop',{method:'POST',body:'',keepalive:true,headers:local?{'X-Console':token}:{}}).catch(()=>{}).finally(()=>stopBusy=false);
+    }
+  }
+  message(reason);render();
+}
+async function arm(){
+  cancelHold();if(!ready()||performance.now()-at>240||document.hidden||!document.hasFocus())return;
+  const mine=++gen;clear();arming=true;render();
+  try{
+    const start=performance.now();
+    const res=await api('arm',{on:1,tick:state.tick,challenge:state.challenge},280);
+    if(mine!==gen)return;
+    if(!res.ok||!res.lease){arming=false;message(res.why||'解锁被拒绝');return}
+    if(document.hidden||!document.hasFocus()||performance.now()-start>260)throw Error('页面失去控制');
+    owner=res.lease;armedAt=ackAt=at=performance.now();seq=0;state.tick=res.tick;arming=false;
+    pump();
+  }catch(e){if(mine===gen)stop('未收到解锁确认',true)}
+  finally{if(mine===gen)render()}
+}
+async function pump(){
+  if(!owner||busy)return;
+  const start=performance.now(),mine=gen,next=seq+1,first=seq===0;
+  if(!fresh()||start-ackAt>320||document.hidden||!document.hasFocus()){stop('控制超时');return}
+  const axis=(a,b)=>first?0:Number(has(a))-Number(has(b));
+  const cmd={lease:owner,seq:next,tick:state.tick,thr:first?0:Math.round(throttle),r:axis('KeyD','KeyA'),p:axis('KeyS','KeyW'),y:axis('KeyE','KeyQ')};
+  busy=true;
+  try{
+    const s=await api('stick',cmd,280);
+    if(mine!==gen)return;
+    if(s.boot!==state.boot||s.ack!==next||s.thr!==cmd.thr||!s.arm||s.mode!==1)throw Error('回执不匹配');
+    accept(s,start);seq=next;ackAt=at;
+  }catch(e){if(mine===gen)stop('操控中断 · '+e.message)}
+  finally{if(mine===gen){busy=false;render()}}
+}
+$('arm').onpointerdown=e=>{
+  if(e.button!==0||!e.isPrimary||!ready()||holding)return;
+  e.preventDefault();$('arm').setPointerCapture(e.pointerId);holding={id:e.pointerId,start:performance.now()};
+};
+for(const ev of ['pointerup','pointercancel','lostpointercapture'])$('arm').addEventListener(ev,cancelHold);
+$('arm').onpointermove=e=>{if(holding){const r=$('arm').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)cancelHold()}};
+$('stop').onpointerdown=e=>{e.preventDefault();stop('手动急停',true)};
+$('stop').onclick=e=>{if(e.detail===0)stop('手动急停',true)};
+$('practice').onclick=()=>{if(owner||arming||confirmStop||state?.arm&&!practice)return;cancelHold();clear();practice=!practice;render()};
+let sleepBusy=false;
+$('sleep').onclick=async()=>{
+  if(!sleepReady())return;
+  const op=state.quiet?'wake':'quiet';
+  cancelHold();sleepBusy=true;good=0;noteUntil=0;render();
+  try{if(!(await api(op,{},500)).ok)throw Error('busy')}
+  catch(e){message('指令未确认，请以飞控回传为准')}
+  finally{sleepBusy=false;poll()}
+};
+$('zero').onclick=async()=>{
+  if(!zeroReady())return;
+  cancelHold();zeroAt=state.zeroAt;zeroTime=performance.now();good=0;message('正在重校，请静置');render();
+  try{const r=await api('zero',{});if(!r.ok)throw Error('busy')}catch(e){zeroAt=-1;message('重校请求未被确认')}
+};
+for(const b of buttons){
+  b.onpointerdown=e=>{if(!enabled()||e.button!==0)return;e.preventDefault();b.setPointerCapture(e.pointerId);fingers.set(e.pointerId,b.dataset.key);render()};
+  for(const ev of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(ev,e=>{fingers.delete(e.pointerId);render()});
+}
+let spaceDown=false;
+addEventListener('keydown',e=>{
+  if(e.code==='Space'||e.key===' '){e.preventDefault();e.stopImmediatePropagation();if(!spaceDown&&!e.repeat){spaceDown=true;stop('空格急停',true)}return}
+  if(!directions.includes(e.code)||e.metaKey||e.altKey||e.ctrlKey)return;
+  e.preventDefault();if(enabled()&&!e.repeat)keys.add(e.code);
+},true);
+addEventListener('keyup',e=>{if(e.code==='Space'||e.key===' '){e.preventDefault();spaceDown=false}keys.delete(e.code)},true);
+function leave(){spaceDown=false;if(owner||arming||holding||practice)stop('已退出控制');else clear()}
+addEventListener('blur',leave);addEventListener('pagehide',leave);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();else poll()});
+document.addEventListener('contextmenu',e=>{if(e.target.closest('button'))e.preventDefault()});
+function frame(now){
+  const dt=Math.min(Math.max(0,now-lastFrame),55)/1000;lastFrame=now;
+  if(holding){
+    if(!ready())cancelHold();
+    else{const v=now-holding.start;$('arm').style.setProperty('--hold',Math.min(100,v/10)+'%');if(v>=1000)arm()}
+  }
+  if(enabled()){
+    const delta=Number(has('ArrowUp'))-Number(has('ArrowDown'));
+    const rate=delta>0?(throttle>=525?65:240):(throttle>525?110:315);
+    throttle=Math.max(0,Math.min(1000,throttle+dt*rate*delta));
+  }
+  requestAnimationFrame(frame);
+}
+setInterval(()=>{if(owner){if(performance.now()-ackAt>320)stop('回执超时');else pump()}},50);
+setInterval(()=>{if(owner&&!throttle&&performance.now()-armedAt>30000)stop('零油门超时');if(owner&&throttle>0)armedAt=performance.now();render()},90);
+setInterval(poll,140);render();poll();requestAnimationFrame(frame);
+</script></body></html>

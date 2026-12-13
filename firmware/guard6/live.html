@@ -1,0 +1,96 @@
+<!doctype html><html lang="zh-CN"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>星猫 R7i · 实机记录</title>
+<style>
+*{box-sizing:border-box}body{font:15px system-ui;background:#08141c;color:#ecf4f8;margin:4vh auto;width:min(960px,94%)}header,footer{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}small,span,footer{color:#a5bac9}small{letter-spacing:3px}h1{font-size:28px;margin:6px 0}a{color:#60ebd0;text-decoration:none;border:1px solid;padding:10px 16px;border-radius:10px}main{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}section,article{border:1px solid #294051;background:#10232f;border-radius:14px;padding:16px;min-width:0}article{margin:12px 0}b{display:block;font:600 clamp(18px,3vw,26px) monospace;margin-top:8px;color:#7de5d4}p{line-height:1.7;color:#ffd391}canvas{width:100%;height:140px}footer{margin-top:16px;font-size:13px}@media(max-width:660px){main{grid-template-columns:1fr 1fr}}
+</style>
+<header><div><small>STARCAT / R7i A3</small><h1>实机遥测与日志</h1></div><a href="/pilot">打开飞行控制台 ↗</a></header>
+<p id="msg">正在读取…</p>
+<style>table{width:100%;text-align:left;border-collapse:collapse;font-size:clamp(12px,3vw,15px)}td,th{padding:10px 2px;border-bottom:1px solid #294051}th{color:#a5bac9}tbody tr:last-child{color:#ffd391}strong{color:#7de5d4}</style>
+<article><strong id="mode">读取飞控模式…</strong>
+<p id="reason"></p>
+<h3>偏航方向检查 · 只读</h3>
+<p>关闭电机操控页，保持上锁。机身平放在可转动的底板上，手远离桨叶。点开始后，从上往下看，缓慢顺时针转动底板约 45°，停稳，再逆时针转回。不要启动电机。</p>
+<button id="check" disabled style="font:inherit;padding:10px 16px;border:0;background:#7de5d4;border-radius:8px">开始检查</button>
+<p id="result" role="status">等待静止遥测</p></article>
+<strong>实时数据</strong><main></main>
+<article><details><summary>历史记录 · 无桨旋向和校准</summary>
+<details><summary>12 月 12 日 · 校准前后静置均值</summary>
+<table><thead><tr><th>指标</th><th>校准前 · 15 帧</th><th>校准后 · 50 帧</th></tr></thead>
+<tbody><tr><td>合加速度</td><td>1.122 g</td><td>1.003 g</td></tr>
+<tr><td>横滚</td><td>+1.3°</td><td>−0.2°</td></tr>
+<tr><td>俯仰</td><td>+1.5°</td><td>−0.1°</td></tr></tbody></table>
+<p>偏航纠偏方向离线检查通过 9 / 9。未验证带载响应。</p></details>
+<table><thead><tr><th>电机</th><th>人工确认</th><th>指令</th><th>峰值 RPM</th></tr></thead>
+<tbody>
+<tr><td>M1 前左</td><td>顺时针 ↻</td><td>15%</td><td>5307</td></tr>
+<tr><td>M2 前右</td><td>逆时针 ↺</td><td>15%</td><td>5285</td></tr>
+<tr><td>M3 后左</td><td>逆时针 ↺</td><td>15%</td><td>5285</td></tr>
+<tr><td>M4 后右</td><td>顺时针 ↻</td><td>5%</td><td>1893</td></tr>
+</tbody></table><br><span>M4 单独复测 0.8 秒，其他三路保持为零，结束后全部停转。测试力度不同，峰值不可直接比较。姿态修正已在重启后读回。</span></details></article>
+<article>角速度 · 最近 30 秒 <span>（°/s）</span>　<i style="color:#62edd0">横滚</i>　<i style="color:#80aaff">俯仰</i>　<i style="color:#ffc368">偏航</i><canvas width="900" height="140"></canvas><span id="scale"></span></article>
+<p>记录页只读，输出为飞控指令，RPM 为电调回传值。方向检查期间请保持上锁。</p>
+<footer></footer>
+<script>
+const $=s=>document.querySelector(s),labels=['电压 / V','飞控 / Hz','IMU','故障码','横滚 / °','俯仰 / °','航向 / °','合加速度 / g','横滚 / °每秒','俯仰 / °每秒','偏航 / °每秒','偏航 P',...[1,2,3,4].map(n=>'M'+n+' 输出 / RPM')];
+$('main').innerHTML=labels.map(l=>'<section><span>'+l+'</span><b>—</b></section>').join('');
+let hist=[],ctx=$('canvas').getContext('2d');
+function draw(s){
+ if(!s)hist=[];else if(hist.at(-1)?.t!==s.t)hist.push(s);
+ hist=hist.filter(v=>v.t>=s.t-30);
+ ctx.clearRect(0,0,900,140);
+ const max=Math.max(1,...hist.flatMap(v=>[v.gr,v.gp,v.gy].map(Math.abs)));
+ $('#scale').textContent=s?'纵轴 ±'+max.toFixed(1):'';
+ ctx.fillStyle='#466170';ctx.fillRect(0,70,900,1);
+ ['gr','gp','gy'].forEach((k,i)=>{ctx.strokeStyle=['#62edd0','#80aaff','#ffc368'][i];ctx.lineWidth=2;ctx.beginPath();hist.forEach(v=>ctx.lineTo(899-(s.t-v.t)*30,70-v[k]*65/max));ctx.stroke()})
+}
+let phase=0,origin,prev,steady=0,hits=0,startTime;
+const check=$('#check'),result=$('#result');
+check.onclick=()=>{phase=1;prev=null;check.disabled=true;result.textContent='等待静止基准…'};
+function assess(s){
+ const safe=s&&s.arm===0&&s.mode===0&&s.imu===1&&!s.f&&!s.thr&&!s.sp&&s.esc_valid?.length===4&&s.esc_valid.every(Boolean)&&
+   [s.rpm,s.d].every(v=>v?.length===4&&v.every(x=>x===0))&&Math.max(Math.abs(s.roll),Math.abs(s.pitch))<10;
+ $('#mode').textContent=!s?'无实时数据':s.mode===2?'四路同速测试 · 无自稳':s.arm?'已解锁 · 停止方向检查':'上锁 · 只读监测';
+ const missing=s?[0,1,2,3].filter(i=>!s.esc_valid?.[i]).map(i=>'M'+(i+1)).join('、'):'';
+ $('#reason').textContent=s?.quiet?'电调静默待机，转速回传已暂停':s?.waking?'唤醒中，等待四路转速回传':missing?missing+' 暂无有效转速回传。'+(s.block||''):s?.block||'方向检查不代表带载稳定。';
+ check.disabled=!!phase||!safe||!s.still;
+ function end(text){phase=0;result.textContent=text}
+ if(!safe)return end('请保持上锁、停转、水平并确认遥测在线');
+ if(!phase){
+   if(!s.still){
+     const axes=[['横滚',s.gr],['俯仰',s.gp],['偏航',s.gy]].filter(([,v])=>Math.abs(v)>=2);
+     result.textContent='等待静止 · '+(axes.length?axes.map(([k,v])=>k+' '+v.toFixed(1)+'°/秒').join('，')+'。若机身已静止，请校准陀螺仪零偏。':'三轴角速度均需连续 1 秒低于 2°/秒');
+   }else if(/^(等待静止|请保持)/.test(result.textContent))result.textContent='已静止 · 请点「开始检查」';
+   return;
+ }
+ if(prev===s.t)return;
+ if(prev!==null&&(s.t-prev>1||s.t<prev||s.t-startTime>30))return end('采样中断或超时，请重新检查');
+ prev=s.t;
+ if(phase===1){
+   if(!s.still)return end('请先停稳再开始');
+   origin=s.yaw;startTime=s.t;phase=2;steady=hits=0;
+ }
+ const delta=(s.yaw-origin+540)%360-180;
+ const sign=phase===2?1:-1;
+ if(sign*s.gy>4)hits++;
+ if(Math.abs(delta)>85||delta< -15)return end('转动方向或幅度不符，检查机头方向和偏航符号');
+ const reached=phase===2?delta>=30:Math.abs(delta)<10;
+ steady=reached&&Math.abs(s.gy)<3&&(phase===2||s.still)?steady+1:0;
+ result.textContent=(phase===2?'① 顺时针转约 45° 后停稳':'② 逆时针转回原位后停稳')+' · 相对角度 '+delta.toFixed(0)+'° · '+s.gy.toFixed(1)+'°/s';
+ if(steady>=2&&hits>=2){
+   if(phase===3)return end('两次转动与预期符号一致 · 仅验证传感器方向，未验证带载纠偏');
+   phase=3;steady=hits=0;result.textContent='② 逆时针转回原位后停稳';
+ }
+}
+async function update(){
+ let a;try{a=await(await fetch('/live',{signal:AbortSignal.timeout(1200)})).json()}catch{}
+ let s=a?.s;
+ if(s&&Math.abs(Date.now()/1000-s.t)>1.5)s=null;
+ assess(s);
+ $('a').hidden=!!s?.arm;
+ const complete=s?.esc_valid?.length===4&&s.esc_valid.every(Boolean);
+ $('#msg').textContent=!s?'遥测中断 · 等待重连':(s.arm?'已解锁':'未解锁')+'　·　'+(s.d.some(Boolean)?'有电机输出':s.quiet?'零输出 · 转速回传已暂停':!complete?'零输出 · 转速未确认':s.rpm.some(Boolean)?'仍有转速':'四路输出及转速为零')+'　·　'+new Date(s.t*1000).toLocaleTimeString();
+ let vals=s?[(s.vb/1000).toFixed(3),s.hz,s.imu?'在线':'异常',s.f,s.roll,s.pitch,s.yaw,Math.hypot(s.ax,s.ay,s.az).toFixed(3),s.gr,s.gp,s.gy,a.params.yp,...s.rpm.map((r,i)=>s.d[i]+' / '+(s.esc_valid?.[i]?r:'—'))]:[];
+ document.querySelectorAll('b').forEach((el,i)=>el.textContent=vals[i]??'—');
+ $('footer').textContent=a?'记录 '+a.session+'　·　已收 '+a.n+' 帧　·　黑匣子 '+a.bb:'记录服务离线';
+ draw(s);setTimeout(update,250)
+}update()
+</script></html>

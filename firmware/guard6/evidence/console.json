@@ -1,0 +1,37 @@
+{
+  "mock": true,
+  "network": "loopback only",
+  "passed": true,
+  "checks": [
+    "origin",
+    "nonce",
+    "readonly",
+    "missing_pair",
+    "still",
+    "practice",
+    "zero",
+    "desktop",
+    "mobile",
+    "hold",
+    "first_zero",
+    "sequence",
+    "release",
+    "space",
+    "blur",
+    "wrong_ack",
+    "timeout",
+    "reboot",
+    "no_rearm",
+    "blackbox",
+    "quiet",
+    "wake",
+    "missing_rpm",
+    "stop_unknown",
+    "rpm_recovery"
+  ],
+  "hashes": {
+    "plan1/pilot.html": "6588a09e203f0ce19edc420e3e6534d198a453e5c9fff3bded33885bbd126be6",
+    "console_g6.py": "9e771a40a5674002a326108d44c0353d73eb5a0abf7a3bdb057114559d9d121f",
+    "verify_console.py": "714eaedb3d2fc907b5605fe2a71165ae78f90fb6d17770a35395a97d72c8103f"
+  }
+}

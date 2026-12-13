@@ -2,3 +2,10 @@
 /build_cam/
 /bluejay/
 __pycache__/
+pilot_local.h
+/guard6/logs/
+/guard6/fb2-guard6/
+/guard6/cache-g6/
+/guard6/.env*
+/guard6/*.bin
+/guard6/*.elf

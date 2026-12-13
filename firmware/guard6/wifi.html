@@ -1,0 +1,79 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>R7i · 天线位置实测</title>
+<style>
+*{box-sizing:border-box}body{margin:4vh auto;width:min(94%,1000px);background:#08141c;color:#f2f8fa;font:15px/1.55 system-ui}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1,h2,p{margin:4px 0 10px}h1{font-size:28px}h2{font-size:18px}small,span,p,th{color:#a3bfce}small{letter-spacing:2px}
+section,article{padding:18px;border:1px solid #274454;background:#102431;border-radius:16px}article{margin-top:14px}
+main{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+b{display:block;font:600 clamp(24px,3.6vw,42px)/1.5 ui-monospace,monospace;font-variant-numeric:tabular-nums}
+strong,#db,#q{color:#68eed3}#ms,em{color:#9dbbff;font-style:normal}#notice,.warn{color:#ffbd82}
+#link{padding:6px 12px;border:1px solid;border-radius:20px}canvas{width:100%;height:162px;display:block}
+input,button{font:inherit;border-radius:10px;border:1px solid #436473;padding:9px 13px;color:inherit;background:#112e40;max-width:100%}
+button{cursor:pointer}button:disabled{opacity:.45;cursor:default}#save{color:#082b2b;background:#68eed3;border:0;font-weight:bold}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{padding:10px 5px;text-align:right;border-bottom:1px solid #274454;white-space:nowrap}td:first-child,th:first-child{text-align:left}
+.scroll{overflow:auto}footer{margin-top:12px}#progress{margin-top:8px} @media(max-width:650px){main{grid-template-columns:1fr 1fr}section,article{padding:12px}h1{font-size:23px}body{margin-top:16px}}
+</style>
+<header><div><small>R7i　/　WLAN 2　·　只读</small><h1>天线位置实测</h1></div><strong id="link">连接中</strong></header>
+<p id="notice">保持上锁，调整机载天线前请断电。</p>
+<main><section><span>信号强度 · dBm</span><b id="db">—</b><span>越接近 0 越强</span></section>
+<section><span>网卡信号质量</span><b id="q">—</b><span id="weak">近 10 秒最低值</span></section>
+<section><span>飞控往返 · ms</span><b id="ms">—</b><span id="tail">近 10 秒 P95</span></section>
+<section><span>近 10 秒未响应率</span><b id="miss">—</b><span id="count">等待采样</span></section></main>
+<article><div class="row"><h2>最近 60 秒</h2><div><strong>━ 信号 dBm</strong>　<em>━ 往返 ms</em>　<span class="warn">▏未响应</span></div></div>
+<canvas id="plot"></canvas><div class="row"><span>60 秒前</span><span>30 秒前</span><span id="clock">现在</span></div></article>
+<article><h2>比较天线位置</h2>
+<p>保持距离、朝向和遮挡一致。每个位置静置 10 秒，先比未响应次数，再比 P95 延迟和最低信号。</p>
+<div class="row"><input id="name" maxlength="24" aria-label="位置名称" placeholder="位置名称" value="B 位"><button id="save" disabled>测这个位置 · 10 秒</button><button id="download">导出对比 CSV</button></div>
+<p id="progress" role="status"></p>
+<div class="scroll"><table><thead><tr><th>位置</th><th>中位 dBm</th><th>最低 dBm</th><th>中位 ms</th><th>P95 ms</th><th>未响应</th></tr></thead><tbody></tbody></table></div></article>
+<footer><p>电脑端实测 · 每秒约 4 次。每次只发一个只读查询，200 ms 内无有效回复或断连记为未响应。P95 表示 95% 的有效回复在该时间内返回。此页不会解锁或启动电机。</p></footer>
+<script>
+const $=k=>document.getElementById(k),put=(k,v)=>$(k).textContent=v,fmt=(v,end='')=>Number.isFinite(v)?v+end:'—';
+let run=null,base=[],records=JSON.parse(localStorage.getItem('r7i-places')||'[]');
+function stats(a){
+ const values=k=>a.map(r=>r[k]).filter(Number.isFinite).sort((x,y)=>x-y),d=values('db'),m=values('ms');
+ const med=v=>v.length?+((v[(v.length-1)>>1]+v[v.length>>1])/2).toFixed(2):null;
+ return [med(d),d[0],med(m),m[Math.ceil(.95*m.length)-1],a.length-m.length+'/'+a.length]
+}
+function table(){
+ const body=document.querySelector('tbody');body.replaceChildren();
+ for(const r of [...base,...records]){const tr=body.insertRow();for(const v of r)tr.insertCell().textContent=v??'—'}
+ $('download').disabled=!body.rows.length;
+}
+fetch('/baseline').then(r=>r.json()).then(a=>{if(a.length)base=[['A · 护圈外缘',...stats(a)]];table()}).catch(table);
+$('download').onclick=()=>{
+ const csv=[...document.querySelectorAll('tr')].map(tr=>[...tr.cells].map((td,i)=>'"'+(i===0&&/^\s*[=+\-@]/.test(td.textContent)?"'":'')+td.textContent.replaceAll('"','""')+'"').join(',')).join('\r\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'}));a.download='R7i-antenna.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+function plot(a,now){
+ const c=$('plot'),w=c.clientWidth,h=c.clientHeight,px=devicePixelRatio;c.width=w*px;c.height=h*px;const g=c.getContext('2d');g.scale(px,px);
+ const x=t=>35+(w-70)*(1-(now-t)/60000);
+ for(let i=0;i<=4;i++){let y=10+i*(h-20)/4;g.fillStyle='#294655';g.fillRect(34,y,w-68,1);g.fillStyle='#68eed3';g.fillText(-20-i*20,2,y+4);g.fillStyle='#9dbbff';g.fillText(200-i*50,w-28,y+4)}
+ g.fillStyle='#ffad77';for(const r of a)if(r.ms===null)g.fillRect(x(r.t),h-16,3,7);
+ for(const [k,color] of [['db','#68eed3'],['ms','#9dbbff']]){
+  g.strokeStyle=color;g.lineWidth=2;g.beginPath();let prev=0;
+  for(const r of a){if(!Number.isFinite(r[k])){prev=0;continue}const y=10+(h-20)*Math.min(1,Math.max(0,k==='db'?(-20-r.db)/80:1-r.ms/200));g[r.t-prev>700?'moveTo':'lineTo'](x(r.t),y);prev=r.t}g.stroke()
+ }
+}
+$('save').onclick=()=>{run={t:Date.now(),name:$('name').value.trim()||'位置 '+(records.length+2)};$('save').disabled=true};
+function draw(a){
+ const now=Date.now();a=a.filter(v=>now-v.t<60000);const last=a.at(-1),s=last&&now-last.t<1400?last:null;
+ const win=a.filter(r=>now-r.t<10000),st=stats(win),miss=win.filter(r=>r.ms===null).length;
+ put('link',!s?'等待实时采样':({offline:'WLAN 2 未连接',other:'未连到 R7i',route:'等待网络',timeout:'飞控未响应',ok:s.arm?'已解锁 · 停止位置测试':'已连接 · 上锁'})[s.status]);
+ $('link').className=s?.status==='ok'&&!s.arm?'':'warn';
+ put('notice',(s?.block?s.block+'　·　':'')+'调整机载天线前请断电，避免引线碰桨。');
+ put('db',fmt(s?.db));put('q',fmt(s?.q,'%'));put('ms',fmt(s?.ms));put('weak','近 10 秒最低 '+fmt(st[1],' dBm'));put('tail','近 10 秒 P95 '+fmt(st[3],' ms'));
+ put('miss',win.length?(100*miss/win.length).toFixed(1)+'%':'—');put('count',st[4]+' 次未响应');put('clock',s?new Date(s.t).toLocaleTimeString():'等待更新');plot(a,now);
+ if(run){let b=a.filter(v=>v.t>=run.t&&v.t<run.t+10000);put('progress','正在测量 '+run.name+' · 剩余 '+Math.max(0,Math.ceil((run.t+10000-now)/1000))+' 秒');
+  if(b.some(v=>v.arm)){run=null;put('progress','已解锁，取消测量')}
+  else if(now-run.t>=10500){
+   if(b.length<34||b.some((v,i)=>i&&v.t-b[i-1].t>750))put('progress','采样中断，请重测');
+   else{records.push([run.name,...stats(b)]);localStorage.setItem('r7i-places',JSON.stringify(records));put('progress','已保存 '+run.name+' · '+b.length+' 次采样');$('name').value=String.fromCharCode(66+records.length%25)+' 位';table()}
+   run=null
+  }
+ }
+ $('save').disabled=!!run||s?.arm!==0
+}
+async function tick(){let a=[];try{a=await(await fetch('/samples',{signal:AbortSignal.timeout(900)})).json()}catch{}draw(a);setTimeout(tick,250)}tick();
+</script></html>

@@ -1,0 +1,6 @@
+{
+  "sha256": "1fb3b70e1ed65c0f53bfd7cb519b955dd5a84bec715d945a8deaa471e752bfc2",
+  "source": "f9b64293105a202df520b98f2c4c598a9c1e7ca4d6e67032760ebc59f3e92495",
+  "size": 1168160,
+  "fqbn": "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi,PartitionScheme=min_spiffs,USBMode=hwcdc"
+}
