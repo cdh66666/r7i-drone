@@ -74,7 +74,7 @@ struct PilotPacket;
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#define FW_VER "r7i-v12.40-rc2"
+#define FW_VER "r7i-v12.40-rc3"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -1653,7 +1653,11 @@ static void controlStep(float dt) {
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
     const float KU_H = 9.81f * PI_F / 180.0f;             // (m/s^2) per deg of tilt
-    const float WN_H = 0.7f, ZETA_H = 1.0f, CH_H = 0.7f;
+    // Offline replay of the v12.39-r blackbox shows good flow quality in released-stick
+    // windows, but the 0.7 rad/s loop takes too long to correct a small position error.
+    // Increase the closed-loop response conservatively while keeping the same damping,
+    // tilt limits, flow confidence gate, and integral limits.
+    const float WN_H = 0.85f, ZETA_H = 1.0f, CH_H = 0.85f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
