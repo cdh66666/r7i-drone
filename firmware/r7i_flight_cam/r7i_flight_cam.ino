@@ -74,7 +74,7 @@ struct PilotPacket;
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#define FW_VER "r7i-v12.40-rc3"
+#define FW_VER "r7i-v12.40-rc4"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -2047,7 +2047,7 @@ main{height:calc(100vh - 54px);max-width:1600px;margin:0 auto;padding:4px 10px 6
 <button data-key="ArrowDown"><kbd>↓</kbd>降低</button>
 </div></div>
 <div class="pair"><button id="takeoff" style="background:#0a7c5a;color:#fff;border:0" disabled><kbd style="background:#085f45;color:#fff;border-color:#26a67e">Enter</kbd> 一键起飞</button><button id="land" disabled><kbd>L</kbd> 平稳降落</button></div>
-<div class="hint">纯键盘操控：<b>长按 Enter 1 秒</b>解锁 → 再按 <b>Enter</b> 一键起飞 35 cm → <b>↑/↓</b> 调高度 → <b>L</b> 平稳降落 → <b>空格</b>急停。</div>
+<div class="hint">纯键盘操控：<b>长按 Enter 1 秒</b>解锁 → 再按 <b>Enter</b> 一键起飞 50 cm → <b>↑/↓</b> 调高度 → <b>L</b> 平稳降落 → <b>空格</b>急停。</div>
 <div class="sub" id="ack">等待操控回执</div>
 </section>
 </div>
@@ -2172,7 +2172,7 @@ function render(){
   if(practice){h='按键练习 · 不发送操控';detail='仪表仍显示实机数据。退出练习后油门清零。';style='practice'}
   else if(confirmStop){h='等待停转回传';detail='若电机仍在转，远离桨盘并安全断电';style='bad'}
   else if(!live){style='bad';if(s)h='失去回传 · 控制已撤销'}
-  else if(owner){h=seq?'v9.0 已解锁 · 全功能就绪':'正在核对零油门';detail=s.sat?'输出受限，减小指令幅度':'点 Enter 起飞(35cm) · WASD 前后左右 · ↑↓ 调高 · Q/E或←→ 偏航 · L 降落 · 空格急停';style='flying'}
+  else if(owner){h=seq?'v9.0 已解锁 · 全功能就绪':'正在核对零油门';detail=s.sat?'输出受限，减小指令幅度':'点 Enter 起飞(50cm) · WASD 前后左右 · ↑↓ 调高 · Q/E或←→ 偏航 · L 降落 · 空格急停';style='flying'}
   else if(arming){h='正在申请控制权';detail='保持零油门'}
   else if(s.arm){h='其他页面正在操控';detail='本页只读，仍可急停';style='bad'}
   else if(s.saving){h='正在保存黑匣子';detail='保持供电，保存完成后可继续'}
@@ -2362,7 +2362,7 @@ for(const b of buttons){
   b.onpointerdown=e=>{if(!enabled()||e.button!==0)return;e.preventDefault();b.setPointerCapture(e.pointerId);fingers.set(e.pointerId,b.dataset.key);render()};
   for(const ev of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(ev,e=>{fingers.delete(e.pointerId);render()});
 }
-function doTakeoff(){if(!enabled()||airborne)return;airborne=true;landing=false;targetCm=35;throttle=cmToCmd(35);message('已一键起飞，目标 35 cm，用 ↑/↓ 调高度');render()}
+function doTakeoff(){if(!enabled()||airborne)return;airborne=true;landing=false;targetCm=50;throttle=cmToCmd(50);message('已一键起飞，目标 50 cm，用 ↑/↓ 调高度');render()}
 let landAt=0;
 function doLand(){if(!enabled()||landing)return;landing=true;airborne=true;throttle=380;landAt=performance.now();message('正在平稳降落…');render();if(owner&&pumpCtl){try{pumpCtl.abort()}catch(e){}urgentSend=true}}
 $('takeoff').onclick=doTakeoff;
