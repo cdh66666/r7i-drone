@@ -39,6 +39,8 @@
 #include <WebServer.h>
 #include <esp_camera.h>
 #include <esp_http_server.h>
+#include <esp_wifi.h>
+#include <lwip/sockets.h>
 #include <esp_cpu.h>
 #include <soc/gpio_struct.h>
 
@@ -49,19 +51,36 @@
 #include <Update.h>
 #include <Arduino.h>
 #include <esp_mac.h>
+#include <esp_random.h>
+struct PilotPacket;
+#include <VL53L1X.h>
+#include <Bitcraze_PMW3901.h>
+#if __has_include("pilot_local.h")
+#include "pilot_local.h"
+#else
+#define PILOT_KEY ""
+#define AP_KEY ""
+#endif
+// v12.13: optional station link to the company IoT network - credentials live only in the local, unpublished
+// pilot_local.h (never in the repo / source). Without IOT_SSID the firmware stays AP-only exactly as before.
+#ifndef IOT_SSID
+#define IOT_SSID ""
+#endif
+#ifndef IOT_PASS
+#define IOT_PASS ""
+#endif
 #include <esp_timer.h>
 #include <esp_ota_ops.h>
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#define FW_VER "r7i-v1"
+#define FW_VER "r7i-v12.40-rc2"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
-static const char* AP_SSID = "DroneBench";
-static const uint8_t AP_CH = 6;
+static const char* AP_SSID = "R7i-G6-6988";
 
 // 模组脚位 → GPIO（hw_r7i/gen/design.py，11-22 重排）：DSHOT1..4 = 模组 4/5/6/7 脚 = IO4..IO7
-static const int PIN_DSHOT[4] = {7, 6, 5, 4};  // 12P直连线交叉修正：M1=IO7, M2=IO6, M3=IO5, M4=IO4
+static const int DRAM_ATTR PIN_DSHOT[4] = {7, 6, 5, 4};  // 12P直连线交叉修正：M1=IO7, M2=IO6, M3=IO5, M4=IO4 (DRAM_ATTR 防 Flash Cache 抖动)
 static const int PIN_SDA = 40, PIN_SCL = 41;   // I2C：舵机小板、气压计 SPA06、测距 VL53L1X、摄像头 SCCB
 static const int PIN_VBAT = 2, PIN_PGOOD = 43;  // 电池 1M/1M 分压；PGOOD = USB 有电（VIN_DET，高 = 插着）
 static const int PIN_LED = 45;                 // 状态灯（黄）
@@ -105,17 +124,34 @@ static Params P = {
 };
 
 static Preferences prefs;
+static int g_autoLandEn = 1;       // v12.7: low-voltage auto-land enable (NVS "autoLand", default on; endurance runs may switch off)
+#include "id170.h"
+#include "flow169.h"
+static Id170 ident168;
+static volatile int g_identEn=0;    // v12.29: runtime request, not persisted; set via /api/params?ident=1&axis=1|2 while disarmed; cleared on disarm
+static volatile int g_identAxis=0;  // 1 roll, 2 pitch
+static volatile uint32_t lastBbpAt=0;  // v12.33: last external /api/bbp request (page-archive yield flag)
 
-static float g_rot = 0.0f;
-static float g_yi = 0.5f;    // 偏航积分（RAM，页面每次连上写入）   // IMU 安装角（度），存 NVS "rot"
+
+static float g_rot = 90.0f;
+static float g_yi = 0.75f;    // 偏航积分（RAM）  v12.4: 0.45 -> 0.75 (Noah: conservative first step before full flight verification)
 
 static void paramsDefault() {
-  P.angP = 6.0f;
-  P.rp = 0.5f; P.ri = 0.5f; P.rd = 0.01f;     // r7i：仿真推荐
-  P.pp = 0.5f; P.pi = 0.5f; P.pd = 0.01f;
-  P.yp = 0.0f;
-  P.idle = 0; P.mthr = 900; P.mang = 25.0f;   // r7i 悬停约 700‰，700 上限飞不起来
-  P.sgR = 1; P.sgP = 1; P.sgY = -1;
+  P.angP = 5.5f;   // v12.25: restored v12.20 inner loop. v12.21 analytic gains (2.43/0.604/0.10/0) were designed on the
+  // closed-loop apparent K=7.88 and have NEGATIVE phase margin (-51.5/-38.4 deg) under the high-frequency plant model
+  // (roll K=71, tau=41 ms, delay=54 ms; pitch 54/43/58): NOT safe to fly. Old gains: PM +13.0/+18.0 deg, GM 16.6/18.6 dB
+  // -> marginally stable (matches the 0.55 Hz lightly damped sway seen in flight). Only use to collect identification data.
+  // v12.15: locked wide-margin rate-loop baseline (the v12.14 0.6875x effective gain: 0.45/0.28/0.018 * 0.6875)
+  // v12.38 (Noah): rate-loop P .31 -> .40 on roll+pitch, from the measured 0.2-1 Hz chirp response (v12.37 flight 2):
+  // closed-loop target->roll peaks 1.66x at 0.7 Hz and 1.63x at 1.0 Hz (measured P there is ~30x lower than the old
+  // high-band extrapolation and lags ~140 deg). With the measured P, kp .40 lowers the peak to ~1.39x (0.8 Hz 1.15,
+  // 1.0 Hz 1.21) while the high-band loop stays at |L|~1.0-1.45, phase -142..-151 deg at 3-4.5 Hz (PM ~30-35 deg).
+  // Same structure, one constant pair, continuous (no switch).
+  P.rp = 0.40f; P.ri = 0.22f; P.rd = 0.0125f;
+  P.pp = 0.40f; P.pi = 0.22f; P.pd = 0.0125f;
+  P.yp = 0.80f;
+  P.idle = 0; P.mthr = 980; P.mang = 25.0f;   // r7i R5V (173g) 悬停约 754‰
+  P.sgR = 1; P.sgP = -1; P.sgY = -1; g_rot = 90;
   P.trMax = 250.0f;
   P.trimR = 0.0f; P.trimP = 0.0f;
 }
@@ -132,13 +168,19 @@ static void paramsSave() {
   prefs.putFloat("trMax", P.trMax);
   prefs.putFloat("trimR", P.trimR); prefs.putFloat("trimP", P.trimP);
   prefs.putFloat("rot", g_rot);
+  prefs.putInt("pver", 7);   // v12.36: bump past v12.35-robust pver=5 blob so old stored gains can never shadow the baseline   // v12.25: NVS parameter version (stored v12.21 gains must not shadow the restored v12.20 baseline)
+  prefs.putInt("autoLand", g_autoLandEn);
   prefs.end();
 }
 
 static void paramsLoad() {
   paramsDefault();
   prefs.begin("r7i", true);
-  if (prefs.isKey("angP")) {
+  if (prefs.isKey("autoLand")) g_autoLandEn = prefs.getInt("autoLand", 1);
+  // v12.15: only honour stored PIDs written by this parameter version (pver>=2); an older NVS blob is ignored and
+  // overwritten with the new defaults after the clamps below (otherwise old 0.45/0.28/0.018 would shadow them).
+  const bool useStored = prefs.isKey("angP") && prefs.getInt("pver", 0) >= 7;
+  if (useStored) {
     P.angP = prefs.getFloat("angP", P.angP);
     P.rp = prefs.getFloat("rp", P.rp); P.ri = prefs.getFloat("ri", P.ri); P.rd = prefs.getFloat("rd", P.rd);
     P.pp = prefs.getFloat("pp", P.pp); P.pi = prefs.getFloat("pi", P.pi); P.pd = prefs.getFloat("pd", P.pd);
@@ -153,12 +195,13 @@ static void paramsLoad() {
   prefs.end();
   // 越界修正（NVS 里可能存过坏值）
   if (P.idle < 0) P.idle = 0; if (P.idle > 300) P.idle = 300;
-  if (P.mthr < 100) P.mthr = 100; if (P.mthr > 1000) P.mthr = 1000;
+  if (P.mthr < 980) P.mthr = 980; if (P.mthr > 1000) P.mthr = 1000;
   if (P.mang < 5.0f) P.mang = 5.0f; if (P.mang > 45.0f) P.mang = 45.0f;
   if (P.trMax < 30.0f) P.trMax = 30.0f; if (P.trMax > 500.0f) P.trMax = 500.0f;
   if (P.sgR != -1) P.sgR = 1;
   if (P.sgP != -1) P.sgP = 1;
   if (P.sgY != -1) P.sgY = 1;
+  if (!useStored) paramsSave();   // persist the new baseline + pver=4 (first boot after upgrade)
 }
 
 // ---------------------------------------------------------------- 飞行状态
@@ -168,6 +211,10 @@ static volatile int      g_mode = M_IDLE;
 static volatile bool     g_armed = false;
 static volatile int      g_thr = 0;        // 油门指令 0..1000
 static volatile int      g_spin = 0;       // 起转测试 ppm
+static volatile int      g_bumpCh = -1;    // 单路点动电机索引 0..3 (-1=关)
+static volatile int      g_bumpThr = 0;    // 单路点动低油门 80..260
+static volatile uint32_t g_bumpStart = 0;  // 唤醒零帧结束 millis()
+static volatile uint32_t g_bumpUntil = 0;  // 单路点动截止 millis()
 static volatile float    g_stkRoll = 0;    // -1..1
 static volatile float    g_stkPitch = 0;   // -1..1
 static volatile float    g_stkYaw = 0;     // -1..1
@@ -185,8 +232,60 @@ static volatile uint32_t g_armMs = 0;
 static volatile int      g_jogPm[4]  = {0, 0, 0, 0};
 static volatile uint32_t g_jogEnd[4] = {0, 0, 0, 0};
 
-static uint32_t vbatMv = 0;
-static bool imuOK = false;
+static volatile uint32_t vbatMv = 0;
+static volatile uint32_t batteryAt = 0;
+static volatile uint32_t lease = 0, lastSeq = 0, armChallenge = 0;
+static volatile bool chimeDone = false;
+static volatile bool stopPending=false, calibrating=false;
+static bool imuPresent=false;
+static volatile uint32_t calTries=0;
+static volatile uint32_t maxPeriod=0, longPeriods=0;
+static volatile uint8_t g_diagStage=0, g_longStage=0;   // v12.10: where a >4 ms control tick spent its time
+static volatile uint32_t g_longCnt=0, g_wakeLongCnt=0;   // v12.10: long in-tick / long wake-gap counters
+static int64_t g_csT0=0;   // controlStep start (esp_timer us) for the stage diagnostic
+static inline float smooth01(float x){ x = x<0.0f?0.0f:(x>1.0f?1.0f:x); return x*x*(3.0f-2.0f*x); }   // v12.9 continuous weights: smoothstep only, no hard switch
+static uint32_t stallAt[4]={}, stallGood[4]={};
+static volatile uint32_t lastEscAt[4]={};
+static volatile bool escQuiet=false;
+static uint32_t idleStart=0, wakeStart=0;
+static volatile bool escWaking=false;
+static uint32_t bootId=0;
+static volatile bool otaOpen=false, otaFinished=false;
+static float slewThr=0, angleItR=0, angleItP=0;
+static bool g_altHold=true, g_posHold=true, g_stkHoriz=true;
+static float g_altTargetMm=350.0f, g_altP=0.55f, g_altD=0.23f, g_altI=0.06f;
+static float g_flowP=0.105f, g_flowMaxDeg=8.0f, g_flowSignR=1.0f, g_flowSignP=1.0f;
+static float posIntR=0.0f, posIntP=0.0f, prevFxRaw=0.0f, prevFyRaw=0.0f;
+static bool touchOk=false;   // v12.9: touchdown confidence latch (reset on arm/disarm)
+static float sampleConf169=0.0f, posConf=0.0f;   // v12.9: continuous position-hold confidence weight [0,1]
+static float touchProb=0.0f;   // v12.9: continuous touchdown confidence (replaces the discrete 60 ms timer)
+static float altHoverBase=745.0f;   // v12.9: online-adapted hover-thrust feed-forward (was fixed g_altHoverThr)
+static volatile bool armReq=false; static volatile uint32_t armReqLease=0, armReqMs=0, armDoneLease=0;   // v12.9: arming executed on the control task
+static const uint32_t ARM_REQ_TIMEOUT_MS = 40u;   // v12.9 Noah review (a): one shared window for the HTTP wait AND the control-task accept
+static bool altKfReady = false;   // v12.8: altitude KF initialised (defined with the KF module below)
+static int g_thrOutPrev = 0;     // v12.8: actual motor throttle of the previous tick (after alt-hold, low-bat cap, vcomp) -> baro prop-wash feed-forward uses the same quantity as the blackbox thr column
+static float altFiltMm=0, vzMmS=0, altInt=0, altThrSlew=0;
+static float altAzBias=0, altZInt=0, altRefZ=0, altRefV=0;
+static uint32_t altLastSeq=0, flowLastSeq=0, baroLastSeq=0;
+static float flowVxF=0, flowVyF=0, flowTrimR=0, flowTrimP=0;
+static float evxS=0, evyS=0;   // v12.17: height-adaptive smoothed velocity error
+// v12.0 Earth-frame horizontal estimator + disturbance observer + terrain offset + open-loop landing state
+static float velWx=0, velWy=0, distWx=0, distWy=0, terrOffMm=0;
+static float flowAx=0, flowAy=0;   // v12.5: low-pass world-frame flow acceleration (m/s^2) used by Mahony quasi-static gate
+static uint32_t flowPrevMs=0;      // v12.6: previous flow sample timestamp for real flowDt integration
+static float yaw0=0, flowBiasVx=0, flowBiasVy=0;   // v12.0: takeoff heading zero + in-air optical-flow velocity bias (m/s, body frame)
+static bool softLandPrev=false; static float landThr=0;
+static float stkRollF=0, stkPitchF=0, stkYawF=0, yawHoldDeg=0;
+static float posEstX=0, posEstY=0, posRefX=0, posRefY=0, prevVRefX=0, prevVRefY=0;
+static volatile bool g_altActive=false, g_posActive=false;
+static bool softLanding=false;   // v10.9: closed-loop soft landing active (0<requested<420 while hovering)
+static uint32_t tiltMs=0, yawMs=0;
+static volatile uint32_t missedSamples=0;
+static volatile bool mixLimited=false;
+#define F_YAW 16
+#define F_SENSOR_TIME 32
+#define F_ESC 64
+static volatile bool imuOK = false;
 static uint32_t i2cFail = 0;
 
 // 故障位
@@ -225,6 +324,9 @@ struct Pid {
 };
 
 static Pid pidR, pidP, pidY;
+// v12.15: the v12.14 online identifier was removed (closed-loop RLS of angular accel on its own output is biased:
+// K_hat drifted 32->13 and corr 0.69->1.55 within ~5 s at hover = the exact moment both v12.14 flights oscillated).
+// Replaced by the locked wide-margin rate-loop baseline in paramsDefault (rp/pp .31, ri/pi .22, rd/pd .0125).
 static const float IMAX = 150.0f;    // 积分限幅 ppm
 static const float DFC  = 30.0f;     // D 项低通 Hz（越低越不放大高频振动）
 static float armRamp = 0;            // 解锁软启动 0→1
@@ -233,11 +335,13 @@ static float armRamp = 0;            // 解锁软启动 0→1
 struct DbgT { float spR, spP, oR, oP, oY, thr, auth; };
 static DbgT dbg = {0, 0, 0, 0, 0, 0, 1};
 
+
 // ---------------------------------------------------------------- IMU
 static float gb[3] = {0, 0, 0};      // 陀螺零偏 dps
+static float mahIR = 0.0f, mahIP = 0.0f;   // v12.5: Mahony PI online gyro-rate bias integral (deg/s), reset on arm/disarm
 static float fa[3] = {0, 0, 0};      // 加计低通
 static float fg[3] = {0, 0, 0};      // 陀螺低通
-static bool  zeroReq = false;
+static volatile bool zeroReq = false;
 static volatile uint32_t g_zeroMs = 0;
 static volatile bool levelReq = false;
 
@@ -297,6 +401,7 @@ static bool imuInit() {
   delay(80);
 
   Wire1.begin(PIN_IMU_SDIO, PIN_IMU_SCK, 400000);
+  Wire1.setTimeOut(4);
   delay(10);
   g_imuUseI2c = true;
   for (uint8_t addr : { (uint8_t)0x6A, (uint8_t)0x6B }) {
@@ -306,8 +411,8 @@ static bool imuInit() {
       uint8_t who = 0;
       if (imuR(0x00, &who, 1) && who == 0x05) {
         imuW(0x02, 0x40);    // CTRL1: ADDR_AI=1, BE=0 (little endian)
-        imuW(0x03, 0x24);    // CTRL2: ±8g (4096 LSB/g), 500Hz ODR
-        imuW(0x04, 0x54);    // CTRL3: ±512dps (64 LSB/dps), 500Hz ODR
+        imuW(0x03, 0x23);    // CTRL2: ±8g (4096 LSB/g), aODR=3 -> 6-DOF 896.8 Hz (was 0x24 = 448.4 Hz; 500 Hz poll hit repeats)
+        imuW(0x04, 0x53);    // CTRL3: ±512dps (64 LSB/dps), gODR=3 -> 6-DOF 896.8 Hz (CTRL5=0x11 LPF 2.66% ODR -> ~24 Hz)
         imuW(0x06, 0x11);    // CTRL5: LPF enable
         imuW(0x08, 0x03);    // CTRL7: enable accel + gyro
         delay(50);
@@ -325,7 +430,7 @@ static bool imuInit() {
     for (int k = 0; k < 6; k++) {
       imuW(0x02, 0xC0);
       if (imuR(0x00, &who, 1) && who == 0x05) {
-        imuW(0x03, 0x24); imuW(0x04, 0x54); imuW(0x06, 0x77); imuW(0x08, 0x03);
+        imuW(0x03, 0x23); imuW(0x04, 0x53); imuW(0x06, 0x77); imuW(0x08, 0x03);
         delay(120);
         Serial.println("#IMU,bus=SPI");
         return true;
@@ -338,12 +443,22 @@ static bool imuInit() {
 }
 
 // 读一帧原始数据，换算成 g / dps
+static bool accCal=false;
 static bool imuRead(float a[3], float g[3]) {
   uint8_t b[12];
   if (!imuR(0x35, b, 12)) return false;
+  uint8_t ored=0, anded=255;
+  for (uint8_t v : b) { ored|=v; anded&=v; }
+  if (!ored || anded==255) return false;
   a[0] = -(float)(int16_t)(b[1]  << 8 | b[0])  / 4096.0f;   // 底面装：x 取反
   a[1] = (float)(int16_t)(b[3]  << 8 | b[2])  / 4096.0f;
   a[2] = -(float)(int16_t)(b[5]  << 8 | b[4])  / 4096.0f;   // 底面装：z 取反
+  // Six-face calibration after mounting signs, before filter and body rotation.
+  if(accCal){
+    a[0]=(a[0]-(0.02916667f))/0.99916667f;
+    a[1]=(a[1]-(-0.03000000f))/1.00000000f;
+    a[2]=(a[2]-(0.12000000f))/1.00000000f;
+  }
   g[0] = -(float)(int16_t)(b[7]  << 8 | b[6])  / 64.0f;
   g[1] = (float)(int16_t)(b[9]  << 8 | b[8])  / 64.0f;
   g[2] = -(float)(int16_t)(b[11] << 8 | b[10]) / 64.0f;
@@ -370,10 +485,10 @@ static volatile uint32_t g_tlmMiss[4] = {0, 0, 0, 0};
 static volatile uint8_t  g_tlmRR = 0;
 static constexpr uint32_t MOTOR_POLE_PAIRS = 6u; // YSIDO 1104 8600KV = 9N12P (12 poles = 6 pole pairs)
 
-static inline void IRAM_ATTR dsSpinCyc(uint32_t start, uint32_t cyc) {
+static __attribute__((always_inline)) inline void IRAM_ATTR dsSpinCyc(uint32_t start, uint32_t cyc) {
   while ((uint32_t)(esp_cpu_get_cycle_count() - start) < cyc) {}
 }
-static inline uint16_t IRAM_ATTR dshotFrameInv(uint16_t v11, bool tlm) {
+static __attribute__((always_inline)) inline uint16_t IRAM_ATTR dshotFrameInv(uint16_t v11, bool tlm) {
   uint16_t p = (uint16_t)((v11 << 1) | (tlm ? 1u : 0u));
   uint16_t crc = (~(p ^ (p >> 4) ^ (p >> 8))) & 0x0Fu; // Bidirectional DShot uses inverted CRC!
   return (uint16_t)((p << 4) | crc);
@@ -418,7 +533,7 @@ static bool decodeBidirGcr(const uint32_t *edges, int nEdges, uint32_t &outRpm) 
   outRpm = erpm / MOTOR_POLE_PAIRS;
   return true;
 }
-static void IRAM_ATTR dshotSend(int i, uint16_t v11, bool tlm = false, bool readRpm = false) {
+static void __attribute__((noinline)) IRAM_ATTR dshotSend(int i, uint16_t v11, bool tlm = false, bool readRpm = false) {
   if (i < 0 || i > 3 || !dsOK[i]) return;
   const int pin = PIN_DSHOT[i];
   const uint32_t mask = (1u << pin);
@@ -462,16 +577,30 @@ static void IRAM_ATTR dshotSend(int i, uint16_t v11, bool tlm = false, bool read
     uint32_t rpm = 0;
     if (decodeBidirGcr(edges, nEdges, rpm)) {
       g_rpm[i] = rpm;
-      g_tlmOk[i]++;
+      g_tlmOk[i]++; lastEscAt[i]=millis();
     } else {
       g_tlmMiss[i]++;
     }
   }
 }
-static void writeMotors(int o[4]) {
+static void __attribute__((noinline)) IRAM_ATTR writeMotors(int o[4]) {
   if (g_dshotHold) return;
+  if (escQuiet && !g_armed && g_mode==M_IDLE && !lease) {
+    // Hold the four signal lines at a static low level. No DShot frames,
+    // no commands and no writes to the ESCs. Only the control task drives GPIO.
+    for (int i=0;i<4;i++) {
+      g_out[i]=0;
+#ifndef R7I_TEST_HTTP
+      GPIO.out_w1tc = (1u<<PIN_DSHOT[i]);
+      GPIO.enable_w1ts = (1u<<PIN_DSHOT[i]);
+#endif
+    }
+    return;
+  }
   for (int i = 0; i < 4; i++) {
     int v = o[i];
+    const bool bumpOk = (!g_armed && g_mode==M_IDLE && !stopPending && !otaOpen && g_bumpCh==i && v>0 && v<=260);
+    if (!bumpOk && (!g_armed || g_mode!=M_FLY || stopPending || !lease)) v=0;
     if (v < 0) v = 0; if (v > DUTY_MAX) v = DUTY_MAX;
     g_out[i] = v;
     dshotSend(i, v == 0 ? 0 : (uint16_t)(48 + (uint32_t)v * 1999u / 1000u), false, (i == (int)g_tlmRR));
@@ -525,6 +654,7 @@ static void servoInit() {                // 小板没插就跳过，不影响飞
   for (int ch = 0; ch < 8; ch++) servoWrite(ch, 0);
   servoPower(false);                     // 上电 5 V 关：舵机不乱动
 }
+static volatile uint32_t probeSnapshot = 0;
 static uint32_t periph = 0;              // 位：1 舵机小板，2 气压计，4 测距，8 光流，16 GPS
 static uint8_t flowSpiR(uint8_t reg) {
   digitalWrite(PIN_FLOW_CS, LOW); delayMicroseconds(1);
@@ -544,41 +674,172 @@ static void periphProbe() {
   SPI.endTransaction();
   Wire.beginTransmission(GPS_ADDR); Wire.write(0xFD);                      // u-blox DDC：0xFD/0xFE = 待读字节数，应答即在
   if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)GPS_ADDR, 2) == 2) { Wire.read(); Wire.read(); periph |= 16; }
+  probeSnapshot = 0x100u | periph;
   Serial.printf("#PERIPH,servo=%d,baro=%d,tof=%d,flow=%d,gps=%d\n", periph & 1 ? 1 : 0, periph & 2 ? 1 : 0, periph & 4 ? 1 : 0, periph & 8 ? 1 : 0, periph & 16 ? 1 : 0);
+}
+
+// Read-only for flight control. Neither sensor is allowed to drive a motor.
+static VL53L1X ranger;
+static Bitcraze_PMW3901 optical(PIN_FLOW_CS);
+static bool hasRanger=false, hasFlow=false, hasBaro=false;
+static volatile int16_t tofMm=-1,flowX=0,flowY=0;
+static volatile uint8_t tofStatus=255,flowQuality=0;
+// Safety interlocks only. Never stop motors on flow quality loss.
+static volatile uint32_t flowSampleMs=0;
+static volatile float flowEvidence=0.0f;
+static void observeFlow(uint32_t sampleMs, uint8_t quality){
+  const uint32_t previous=flowSampleMs;
+  const uint32_t elapsed=sampleMs-previous;
+  const float q=float(quality);
+  const float credible=q*q/(q*q+8.0f*8.0f);
+  // Exponential history decays over a gap. One frame gets at most 20 ms credit.
+  const float decay=expf(-0.001f*float(elapsed)/0.2f);
+  const float credit=1.0f-expf(-0.001f*fminf(20.0f,float(elapsed))/0.2f);
+  flowEvidence=flowEvidence*decay+credit*credible;
+  flowSampleMs=sampleMs;
+}
+static bool flowVerified(){
+  const uint32_t last=flowSampleMs;
+  return hasFlow && last!=0 && uint32_t(millis()-last)<=100u &&
+         flowQuality>=8 && flowEvidence>=0.5f;
+}
+static volatile uint32_t tofAt=0,tofSeq=0,flowSeq=0,baroSeq=0,baroAt=0;
+static volatile float baroPa=101325.0f, baroZeroPa=101325.0f, baroAltMm=0.0f;
+static int32_t bC0=0,bC1=0,bC00=0,bC10=0,bC01=0,bC11=0,bC20=0,bC21=0,bC30=0;
+static int32_t signExt(uint32_t v, int bits) {
+  const uint32_t m = 1u << (bits - 1);
+  return (int32_t)((v ^ m) - m);
+}
+static bool i2cReadBlock(uint8_t addr, uint8_t reg, uint8_t* dst, uint8_t n) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)addr, (int)n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) dst[i] = Wire.read();
+  return true;
+}
+static bool i2cWrite8(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg); Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+static bool baroInit() {
+  uint8_t c[18];
+  if (!i2cReadBlock(BARO_ADDR, 0x10, c, 18)) return false;
+  bC0  = signExt(((uint32_t)c[0] << 4) | (c[1] >> 4), 12);
+  bC1  = signExt((((uint32_t)c[1] & 0x0Fu) << 8) | c[2], 12);
+  bC00 = signExt(((uint32_t)c[3] << 12) | ((uint32_t)c[4] << 4) | (c[5] >> 4), 20);
+  bC10 = signExt((((uint32_t)c[5] & 0x0Fu) << 16) | ((uint32_t)c[6] << 8) | c[7], 20);
+  bC01 = signExt(((uint32_t)c[8] << 8) | c[9], 16);
+  bC11 = signExt(((uint32_t)c[10] << 8) | c[11], 16);
+  bC20 = signExt(((uint32_t)c[12] << 8) | c[13], 16);
+  bC21 = signExt(((uint32_t)c[14] << 8) | c[15], 16);
+  bC30 = signExt(((uint32_t)c[16] << 8) | c[17], 16);
+  // 16 Hz, 16x oversampling pressure (kP=253952), external temp 16 Hz 1x (kT=524288)
+  if (!i2cWrite8(BARO_ADDR, 0x06, 0x44)) return false;
+  if (!i2cWrite8(BARO_ADDR, 0x07, 0xC0)) return false;
+  if (!i2cWrite8(BARO_ADDR, 0x09, 0x04)) return false;
+  if (!i2cWrite8(BARO_ADDR, 0x08, 0x07)) return false;
+  return true;
+}
+static void baroRead(uint32_t now) {
+  uint8_t d[6];
+  if (!i2cReadBlock(BARO_ADDR, 0x00, d, 6)) return;
+  const int32_t pRaw = signExt(((uint32_t)d[0] << 16) | ((uint32_t)d[1] << 8) | d[2], 24);
+  const int32_t tRaw = signExt(((uint32_t)d[3] << 16) | ((uint32_t)d[4] << 8) | d[5], 24);
+  const float pSc = (float)pRaw / 253952.0f;
+  const float tSc = (float)tRaw / 524288.0f;
+  const float pa = (float)bC00 + pSc * ((float)bC10 + pSc * ((float)bC20 + pSc * (float)bC30))
+                 + tSc * (float)bC01 + tSc * pSc * ((float)bC11 + pSc * (float)bC21);
+  if (!isfinite(pa) || pa < 70000.0f || pa > 120000.0f) return;
+  if (baroSeq == 0) baroZeroPa = pa;
+  else if (!g_armed) baroZeroPa += (pa - baroZeroPa) * 0.05f;
+  baroPa = pa;
+  baroAltMm = (baroZeroPa - pa) * 84.3f;
+  baroAt = now;
+  ++baroSeq;
+}
+static int rangeValue(uint32_t now) {
+  return (tofStatus==0 && now-tofAt<250 && tofMm>=15 && tofMm<=1300) ? tofMm : -1;   // Short mode 0-1.3 m; above that the altitude KF carries on IMU+baro
+}
+static void initMeasurements(){
+  if(periph&2) hasBaro=baroInit();
+  if(periph&4){
+    ranger.setTimeout(100);
+    hasRanger=ranger.init() && ranger.setDistanceMode(VL53L1X::Short) &&
+              ranger.setMeasurementTimingBudget(30000);
+    if(hasRanger) ranger.startContinuous(40);
+  }
+  if(periph&8) hasFlow=optical.begin();
+}
+static void pollMeasurements(){
+  static uint32_t nextRange=0,nextFlow=0,nextBaro=0;
+  const uint32_t now=millis();
+  if(g_dshotHold || otaOpen) return;
+  if(hasBaro && (int32_t)(now-nextBaro)>=0){
+    nextBaro=now+40;
+    baroRead(now);
+  }
+  if(hasRanger && (int32_t)(now-nextRange)>=0){
+    nextRange=now+10;
+    if(ranger.dataReady() && !ranger.last_status){
+      const int mm=ranger.read(false);
+      tofStatus=ranger.last_status ? 255 : (uint8_t)ranger.ranging_data.range_status;
+      tofMm=mm; tofAt=now; ++tofSeq;
+    }
+  }
+  if(hasFlow && (int32_t)(now-nextFlow)>=0){
+    nextFlow=now+20;
+    int16_t dx=0,dy=0;
+    optical.readMotionCount(&dx,&dy);
+    SPI.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE3));
+    flowQuality=flowSpiR(0x07);
+    SPI.endTransaction();
+    flowX=dx; flowY=dy; observeFlow(millis(),flowQuality); ++flowSeq;
+  }
 }
 
 // ---------------------------------------------------------------- 混控
 // 机体轴定义：pitch+ = 抬头，roll+ = 右滚，yaw+ = 机头右转
-//   M1 前左： thr -pitch +roll +yaw
-//   M2 前右： thr -pitch -roll -yaw
-//   M3 后左： thr +pitch +roll -yaw
-//   M4 后右： thr +pitch -roll +yaw
-// 依据：抬头要让后侧推力大；右滚要让左侧推力大；机头右转要让逆时针桨（M1 M4）加速。
+//   M1 前左： thr +pitch +roll -yaw
+//   M2 前右： thr +pitch -roll +yaw
+//   M3 后左： thr -pitch +roll +yaw
+//   M4 后右： thr -pitch -roll -yaw
+// 依据：抬头要让前侧推力大；右滚要让左侧推力大；机头右转要让逆时针桨（M2 M3）加速。
 static void mixOutput(int thr, float oR, float oP, float oY, int o[4]) {
-  float c[4];
-  c[0] = -oP + oR + oY;
-  c[1] = -oP - oR - oY;
-  c[2] =  oP + oR - oY;
-  c[3] =  oP - oR + oY;
-
-  // 饱和缩放：顶到上下限时按比例缩小控制量，而不是丢掉控制权
-  float mx = 0;
-  for (int i = 0; i < 4; i++) if (fabsf(c[i]) > mx) mx = fabsf(c[i]);
-  if (mx > 1.0f) {
-    const float roomUp   = (float)(P.mthr - thr);
-    const float roomDown = (float)thr;
-    float room = roomUp < roomDown ? roomUp : roomDown;
-    if (room < 1.0f) room = 1.0f;
-    float sc = room / mx;
-    if (sc > 1.0f) sc = 1.0f;
-    if (sc < 0.12f) sc = 0.12f;              // 保留最低控制权，宁可短暂饱和
-    for (int i = 0; i < 4; i++) c[i] *= sc;
+  // v12.13 yaw-reserve mixer (replaces the v12.6 roll/pitch-first priority that starved yaw under low battery /
+  // a persistent yaw torque): the REQUESTED yaw torque is reserved first. Roll/pitch differential is scaled down
+  // if needed to keep room for yaw on both sides, and the collective centre may move a little so yaw always gets
+  // its full authority (capped only by the throttle-dependent physical limit yMax = min(125, 0.24*thr)).
+  if (thr<=0 || !isfinite(oR) || !isfinite(oP) || !isfinite(oY)) {
+    for(int i=0;i<4;i++) o[i]=0;
+    return;
   }
-  for (int i = 0; i < 4; i++) {
-    int v = thr + (int)lrintf(c[i]);
-    if (v < 0) v = 0;
-    if (v > P.mthr) v = P.mthr;
-    o[i] = v;
+  const float cap=P.mthr;
+  const float floor=thr>=180 ? 55.f : 0.f;
+  const float usable=fmaxf(0.f, cap-floor);
+  float yDes=fminf(roundf(fabsf(oY)), floorf(fminf(125.f, 0.24f*(float)thr)));
+  yDes=fminf(yDes, 0.5f*usable);
+  float r=roundf(oR), p=roundf(oP);
+  float c[4]={r+p,-r+p,r-p,-r-p};
+  float cmin=1e9f, cmax=-1e9f;
+  for(int i=0;i<4;i++){ if(c[i]<cmin)cmin=c[i]; if(c[i]>cmax)cmax=c[i]; }
+  if ((cmax-cmin) + 2.0f*yDes > usable) {          // scale roll/pitch so both yaw sides keep yDes room
+    const float room=fmaxf(0.f, usable - 2.0f*yDes);
+    const float sc=(cmax-cmin)>1e-6f ? room/(cmax-cmin) : 0.f;
+    r=roundf(r*sc); p=roundf(p*sc);
+    c[0]=r+p; c[1]=-r+p; c[2]=r-p; c[3]=-r-p;
+    cmin=1e9f; cmax=-1e9f;
+    for(int i=0;i<4;i++){ if(c[i]<cmin)cmin=c[i]; if(c[i]>cmax)cmax=c[i]; }
+  }
+  const float lo=floor - cmin + yDes;
+  const float hi=cap - cmax - yDes;
+  const float center=constrain((float)thr, lo, fmaxf(lo, hi));
+  const int sign[4]={-1,1,1,-1};
+  const float y=copysignf(yDes, oY);
+  for(int i=0;i<4;i++){
+    const int v=(int)lrintf(center+c[i]+sign[i]*y);
+    o[i]=v<0 ? 0 : (v>P.mthr ? P.mthr : v);
   }
 }
 
@@ -612,25 +873,68 @@ static inline float lpfStep(float y, float x, float dt, float fc) {
 }
 
 // ---------------------------------------------------------------- 控制核心
-struct BBRec { uint32_t ms; int16_t thr, roll, pitch, gr, gp, gy, spR, spP, oR, oP, o1, o2, o3, o4, itR, itP, stR, stP, oY, az, yaw; };
-static const int BBN = 1200;
-static BBRec* bb = nullptr;
-static volatile int bbHead = 0, bbCount = 0;
-static volatile uint32_t bbReason = 0, bbSeq = 0;
+// Diagnostic only. 65535 = no sample since reset, 65534 = saturated age.
+static inline uint16_t escAgeMs(uint32_t now, uint32_t last) {
+  if (last == 0u) return 65535u;
+  const uint32_t dt = now - last;
+  return dt >= 65534u ? 65534u : (uint16_t)dt;
+}
+struct BBRec { uint32_t ms, logTick; int16_t thr, roll, pitch, gr, gp, gy, spR, spP, oR, oP, o1, o2, o3, o4, itR, itP, stR, stP, stY, oY, az, yaw, spY, itY, rangeMm, dx, dy, baroMm, altEst, px, py, terrOff, fq;
+  uint16_t vb, cmd, age, seq, rpm[4], rangeSeq, flowSeq, dtUs, flags, escAge[4];
+  uint16_t flight;
+  int16_t chirpR, chirpP;   // v12.25: chirp actually added to the tilt target this tick (centi-deg); 0 when not injecting
+  uint16_t identInfo;       // v12.25: bits0-1 identState, bits2-5 abort/completion reason, bit6 done
+};
+#include "bb164.h"
+#include <atomic>
+static QueueHandle_t bbQ;
+static SemaphoreHandle_t bbLock;
+static Ring164 ring164;
+static std::atomic<uint32_t> attempts164{0}, lost164{0}, pending164{0}, peak164{0}, cost164{0};
+static std::atomic<int> bbCount{0};
+static bool bbReady=false;
+static void pack164(void*){
+  BBRec row;
+  for(;;){
+    if(xQueueReceive(bbQ,&row,portMAX_DELAY)!=pdTRUE)continue;
+    xSemaphoreTake(bbLock,portMAX_DELAY);
+    ring164.append(row);
+    bbCount.store(ring164.count);
+    xSemaphoreGive(bbLock);
+    pending164.fetch_sub(1);
+  }
+}
+static volatile uint32_t bbReason = 0, bbSeq = 0, bbFlights = 0;
+static volatile uint16_t bbCurFlight = 0;
 static volatile bool bbFrozen = true;
-static int g_iThr = 250;
+static int g_iThr = 490;
 static int g_vcomp = 1;
-static float g_angI = 1.5f;   // 角度积分（°/s 每 °·s），只在空中积，地上清零      // 电压补偿开关
-static int g_yawProbe = 1;   // 没开防自转时：离地 1.5 s 后轻推一下偏航（+60‰ 0.25 s、-60‰ 0.25 s），黑匣子里看方向
-static bool g_probeDone = false;
-static volatile bool g_needSave = false;
-static float g_probeD = 0;
+static float g_angI = 0.0f;   // 角度积分（°/s 每 °·s），只在空中积，地上清零      // 电压补偿开关
+static int dirPending=-1;
 static float g_oY = 0;   // 输出油门低于这个（‰）时不积分：还在地上时积分会越攒越歪，一离地就猛地一歪
-static void bbStart() { bbHead = 0; bbCount = 0; bbReason = 0; bbFrozen = false; g_probeDone = false; yawF = 0; }
+static volatile int g_lowBatSt = 0, g_autoLandSt = 0;   // v12.7: telemetry flags for console banner (low-battery cap / auto low-voltage landing)
+static bool autoLowLand = false;   // v12.7: latched when loaded vb < 3.30 V for 2 s in flight -> open-loop L ramp, then disarm(F_BATT)
+static uint32_t autoLowMs = 0;
+static float spYSlew = 0.0f;       // v12.7: yaw rate setpoint slew limiter
+static Params bbParams;
+static int bbIThr;
+static float bbYi, bbAngI;
+static void bbStart() {
+  bbParams = P; bbIThr = g_iThr; bbYi = g_yi; bbAngI = g_angI;
+  // v12.1: multi-flight blackbox - never wipe the ring on arm; every row is tagged with a flight number (ring shared)
+  bbFlights++; bbCurFlight = (uint16_t)(bbFlights & 0xFFFFu);
+  bbReason = 0; bbFrozen = false;  yawF = 0; }
 
 static void disarm(uint32_t fault) {
+  lease=0; armChallenge=esp_random()|1u;
+  g_stkRoll=0; g_stkPitch=0; g_stkYaw=0;
+  slewThr=angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
+  for(int i=0;i<4;i++) stallAt[i]=0;
+  for(int i=0;i<4;i++) g_jogPm[i]=0;
   if (g_armed && !bbFrozen) { bbFrozen = true; bbReason = fault; bbSeq++; }
   g_armed = false;
+  ident168=Id170{};  // v12.29: request (g_identEn) persists across disarm so a re-arm retries; cleared by reboot or ident=0
+  g_altActive = false; g_posActive = false; sampleConf169=posConf=0.0f; softLanding = false; hKfReset(); evxS = evyS = 0; altInt = 0; altZInt = 0; altRefV = 0; posIntR = 0; posIntP = 0; posEstX = 0; posEstY = 0; posRefX = 0; posRefY = 0; flowTrimR = 0; flowTrimP = 0; prevFxRaw = 0; prevFyRaw = 0; velWx = 0; velWy = 0; distWx = 0; distWy = 0; flowAx = 0; flowAy = 0; terrOffMm = 0; softLandPrev = false; landThr = 0; mahIR = 0; mahIP = 0; flowPrevMs = 0; altKfReady = false; touchOk = false; touchProb = 0.0f; g_thrOutPrev = 0;
   g_mode = M_IDLE;
   g_thr = 0;
   g_spin = 0;
@@ -640,37 +944,201 @@ static void disarm(uint32_t fault) {
   motorsOff();
 }
 
-// 陀螺零偏标定：先等传感器稳定，丢掉前 40% 样本，再对剩下取平均。
-// 结果超出 ±60 dps 说明机身当时在动，判定失败 —— 用坏偏置比不飞更危险。
+// 保守的台架候选阈值。拒绝异常窗口，全部合格后一次性提交。
 static bool calibBias(uint32_t ms, uint32_t settleMs) {
-  if (settleMs) delay(settleMs);
-  float s[3] = {0, 0, 0};
-  int n = 0;
-  float aa[3], gg[3];
-  const int64_t t0 = esp_timer_get_time();
-  const int64_t dur = (int64_t)ms * 1000;
-  while (esp_timer_get_time() - t0 < dur) {
-    const bool ok = imuRead(aa, gg);
-    const int64_t el = esp_timer_get_time() - t0;
-    if (ok && el > dur * 2 / 5) { s[0] += gg[0]; s[1] += gg[1]; s[2] += gg[2]; n++; }
+  delay(settleMs);
+  float sum[3]={}, lo[6]={}, hi[6]={};
+  int n=0;
+  const uint32_t start=millis();
+  while (millis()-start < ms) {
+    float a[3],g[3];
+    if (!imuRead(a,g)) return false;
+    float norm2=0;
+    for (int i=0;i<3;i++) norm2+=a[i]*a[i];
+    if (!(norm2>=0.9025f && norm2<=1.1025f)) return false;
+    for (int i=0;i<6;i++) {
+      const float x=i<3 ? g[i] : a[i-3];
+      if (!isfinite(x)) return false;
+      if (!n) lo[i]=hi[i]=x;
+      lo[i]=fminf(lo[i],x); hi[i]=fmaxf(hi[i],x);
+      if (hi[i]-lo[i] > (i<3 ? 2.0f : 0.05f)) return false;
+      if (i<3) {
+        if (fabsf(x)>5.0f) return false;
+        sum[i]+=x;
+      }
+    }
+    n++;
     delay(3);
   }
-  if (n < 30) return false;
-  float b[3];
-  for (int i = 0; i < 3; i++) {
-    b[i] = s[i] / (float)n;
-    if (fabsf(b[i]) > 60.0f) return false;
-  }
-  for (int i = 0; i < 3; i++) gb[i] = b[i];
-  g_zeroMs = millis();
+  if (n<100 || g_armed || g_mode!=M_IDLE) return false;
+  for (int i=0;i<3;i++) gb[i]=sum[i]/n;
+  g_zeroMs=millis();
   return true;
 }
 
+static volatile uint32_t lastUnsteadyMs=0, lastGoodImuMs=0;
+static bool retryBootZero=false;
+static uint32_t quietSince=0;
+static bool stationaryRates(float r, float p, float y) {
+  return fabsf(r)<2.0f && fabsf(p)<2.0f && fabsf(y)<2.0f;
+}
+static bool gyroReady(uint32_t now) {
+  return imuOK && !zeroReq && now-lastGoodImuMs<50 && now-lastUnsteadyMs>=1000 &&
+         stationaryRates(g_gr,g_gp,g_gy);
+}
+// ---------------------------------------------------------------- v12.8 altitude / terrain KF (5 states)
+// x = [z_world, vz, aB, bB, t]  (mm, mm/s, mm/s^2, mm, mm = surface height under vehicle)
+// Continuous innovation-driven weights only - no hard thresholds:
+//   baro : y = z - tau*vz + bB + ff(thr),  ff = 0.536*thr^2/1000 (prop-wash suction), Huber-quadratic robust weight
+//   ToF  : y = z - t, Huber-quadratic robust weight; terrain evidence = normalized ToF innovation
+//          gated (continuously) by barometer consistency and accelerometer-bias certainty, smoothed,
+//          then raises the process noise of t so the residual is routed into terrain instead of z.
+//   The terrain state t persists over an obstacle and is re-absorbed when ToF returns to the floor.
+struct AltKF { float x[5]; float P[25]; float ev; float db; bool haveDb; };
+static AltKF altKf;
+static const float KF_FF = 0.536f, KF_TAU = 0.10f;
+static void altKfUpdate(const float H[5], float inn, float R){
+  float *x=altKf.x, *P=altKf.P;
+  float PH[5];
+  for(int i=0;i<5;i++){ float s=0; for(int k=0;k<5;k++) s+=P[i*5+k]*H[k]; PH[i]=s; }
+  float S=R; for(int k=0;k<5;k++) S+=H[k]*PH[k];
+  if(!(S>1e-6f)) return;
+  for(int i=0;i<5;i++) x[i]+=PH[i]*inn/S;
+  for(int i=0;i<5;i++) for(int j=0;j<5;j++) P[i*5+j]-=PH[i]*PH[j]/S;
+  for(int i=0;i<5;i++) for(int j=i+1;j<5;j++){ float m=0.5f*(P[i*5+j]+P[j*5+i]); P[i*5+j]=m; P[j*5+i]=m; }
+  // v12.8 float32 guardrails (long 30-min hover, ~0.9M control ticks): covariance diagonal floor + wide physical clamps
+  for(int i=0;i<5;i++){ if(P[i*5+i]<1e-3f) P[i*5+i]=1e-3f; }
+  x[1]=constrain(x[1],-2500.0f,2500.0f);   // vz mm/s
+  x[2]=constrain(x[2],-2500.0f,2500.0f);   // aB mm/s^2
+  x[3]=constrain(x[3],-1500.0f,1500.0f);   // bB mm
+}
+static void altKfReset(float tofMm, float baroMm, int thr){
+  const float ff=KF_FF*(float)thr*(float)thr/1000.0f;
+  float bb=(baroMm>-9998.0f)?(baroMm-ff-tofMm):0.0f;
+  bb=constrain(bb,-800.0f,800.0f);
+  altKf.x[0]=tofMm; altKf.x[1]=0; altKf.x[2]=0; altKf.x[3]=bb; altKf.x[4]=0;
+  for(int i=0;i<25;i++) altKf.P[i]=0;
+  altKf.P[0]=50.0f; altKf.P[6]=200.0f; altKf.P[12]=4000.0f; altKf.P[18]=2500.0f; altKf.P[24]=1.0f;
+  altKf.ev=0; altKf.db=0; altKf.haveDb=false;
+  altFiltMm=tofMm; vzMmS=0; terrOffMm=0; altAzBias=0;
+}
+static void altKfPredict(float azw, float dt){
+  float *x=altKf.x, *P=altKf.P;
+  const float a=azw-x[2];
+  x[0]+=x[1]*dt+0.5f*a*dt*dt;
+  x[1]+=a*dt;
+  if(x[0]<0.0f) x[0]=0.0f;
+  x[1]=constrain(x[1],-2500.0f,2500.0f); x[2]=constrain(x[2],-2500.0f,2500.0f); x[3]=constrain(x[3],-1500.0f,1500.0f);
+  float F[25], FP[25], Pn[25];
+  for(int i=0;i<25;i++){ F[i]=0; }
+  for(int i=0;i<5;i++) F[i*5+i]=1;
+  F[1]=dt; F[2]=-0.5f*dt*dt; F[7]=-dt;
+  for(int i=0;i<5;i++) for(int j=0;j<5;j++){ float s=0; for(int k=0;k<5;k++) s+=F[i*5+k]*P[k*5+j]; FP[i*5+j]=s; }
+  for(int i=0;i<5;i++) for(int j=0;j<5;j++){ float s=0; for(int k=0;k<5;k++) s+=FP[i*5+k]*F[j*5+k]; Pn[i*5+j]=s; }
+  Pn[0]+=200.0f*200.0f*dt*dt*dt*dt*0.25f;
+  Pn[1]+=200.0f*200.0f*dt*dt*dt*0.5f; Pn[5]=Pn[1];
+  Pn[6]+=200.0f*200.0f*dt*dt;
+  Pn[12]+=100.0f*dt; Pn[18]+=4.0f*dt; Pn[24]+=0.2f*dt;
+  for(int i=0;i<25;i++) P[i]=Pn[i];
+}
+static void altKfBaroUpdate(float baroMm, int thr, uint32_t nowMs){
+  (void)nowMs;
+  const float y=baroMm-KF_FF*(float)thr*(float)thr/1000.0f;
+  const float H[5]={1.0f,-KF_TAU,0.0f,1.0f,0.0f};      // delayed measurement model: y = z - tau*vz + bB
+  const float pred=altKf.x[0]-KF_TAU*altKf.x[1]+altKf.x[3];
+  const float inn=y-pred;
+  float PH[5]; for(int i=0;i<5;i++){ float s=0; for(int k=0;k<5;k++) s+=altKf.P[i*5+k]*H[k]; PH[i]=s; }
+  float S=85.0f*85.0f; for(int k=0;k<5;k++) S+=H[k]*PH[k];
+  altKf.db=fabsf(inn)/sqrtf(fmaxf(S,1e-6f)); altKf.haveDb=true;
+  const float R=85.0f*85.0f*(1.0f+(inn/250.0f)*(inn/250.0f));
+  altKfUpdate(H,inn,R);
+}
+static void altKfTofUpdate(float tofMmH, uint32_t nowMs){
+  (void)nowMs;
+  const float H[5]={1.0f,0.0f,0.0f,0.0f,-1.0f};
+  const float inn=tofMmH-(altKf.x[0]-altKf.x[4]);
+  float PH[5]; for(int i=0;i<5;i++){ float s=0; for(int k=0;k<5;k++) s+=altKf.P[i*5+k]*H[k]; PH[i]=s; }
+  float S=100.0f; for(int k=0;k<5;k++) S+=H[k]*PH[k];
+  const float dtn=fabsf(inn)/sqrtf(fmaxf(S,1e-6f));
+  const float cB=altKf.haveDb?(1.0f/(1.0f+(altKf.db/1.5f)*(altKf.db/1.5f))):1.0f;
+  const float d2=dtn*dtn, d4=d2*d2, kdt2=2.5f*2.5f, kd4=kdt2*kdt2;
+  const float gT=d4/(d4+kd4);
+  const float gA=400.0f/(altKf.P[12]+400.0f);
+  altKf.ev+=0.35f*(inn*cB*gT*gA-altKf.ev);
+  const float e2=altKf.ev*altKf.ev, e4=e2*e2, s4=40.0f*40.0f*40.0f*40.0f;
+  const float w=e4/(e4+s4);
+  altKf.P[24]+=5.0e4f*w*0.04f;
+  const float R=100.0f*(1.0f+(inn/150.0f)*(inn/150.0f));
+  altKfUpdate(H,inn,R);
+  altKf.x[4]=constrain(altKf.x[4],-900.0f,900.0f);
+}
+
+#define DIAG_STAGE(n) do { if (g_diagStage == 0 && esp_timer_get_time() - g_csT0 > 4000) { g_diagStage = (uint8_t)(n); g_longStage = (uint8_t)(n); g_longCnt++; } } while (0)
+// ---------------------------------------------------------------- v12.11 horizontal velocity KF (world frame)
+// Two independent 2-state filters (X and Y): [v_w, a_bias_w]  (m/s, m/s^2). Same family as the altitude KF.
+//   500 Hz prediction: world-frame horizontal acceleration implied by the thrust tilt
+//       aBodyX = +g*sin(roll), aBodyY = +g*sin(pitch)  (rotated by yawRel to world), minus the online bias a_bias_w
+//   50 Hz flow update: the gyro-compensated optical-flow velocity of the CURRENT sample (NO 4.5 Hz low-pass in the
+//       measurement path), with noise R adapted by the continuous position confidence posConf + quadratic Huber.
+//   a_bias_w (clamped +-1.5 m/s^2) absorbs model error inside the velocity estimator ONLY - it is NOT fed back to
+//   the tilt target (v12.11 did so and turned into unit positive feedback). Steady trim is the negative-feedback
+//   posInt integrator of the velocity error (v12.12, gain 5.5).
+struct HVelKF { float v[2]; float b[2]; float Pv[2]; float Pvb[2]; float Pbb[2]; bool ready; };
+static HVelKF hKf;
+static float hVelX = 0.0f, hVelY = 0.0f;   // KF velocity estimate used by the position loop
+static void hKfReset(){
+  for (int k = 0; k < 2; k++) { hKf.v[k] = 0.0f; hKf.b[k] = 0.0f; hKf.Pv[k] = 0.09f; hKf.Pvb[k] = 0.0f; hKf.Pbb[k] = 0.25f; }
+  hKf.ready = false; hVelX = 0.0f; hVelY = 0.0f;
+}
+static void hKfPredict(float aWx, float aWy, float dt){
+  const float a[2] = {aWx, aWy};
+  for (int k = 0; k < 2; k++) {
+    hKf.v[k] += (a[k] - hKf.b[k]) * dt;
+    const float pv = hKf.Pv[k], pvb = hKf.Pvb[k], pb = hKf.Pbb[k];
+    // F = [[1,-dt],[0,1]] -> P' = F P F^T + Q
+    hKf.Pv[k]  = pv - 2.0f*dt*pvb + dt*dt*pb + 0.35f*0.35f*dt;
+    hKf.Pvb[k] = pvb - dt*pb;
+    hKf.Pbb[k] = pb + 0.08f*0.08f*dt;
+    if (hKf.Pv[k] < 1e-6f) hKf.Pv[k] = 1e-6f;
+    if (hKf.Pbb[k] < 1e-6f) hKf.Pbb[k] = 1e-6f;
+    hKf.v[k] = constrain(hKf.v[k], -3.0f, 3.0f);
+    hKf.b[k] = constrain(hKf.b[k], -1.5f, 1.5f);
+  }
+  hKf.ready = true;
+}
+static void hKfUpdateAxis(int k, float meas, float R,float weight){
+  const float inn = meas - hKf.v[k];
+  const float Rh = R * (1.0f + (inn / 0.30f) * (inn / 0.30f));   // quadratic Huber on the innovation (0.30 m/s)
+  const float S = Rh + weight*hKf.Pv[k]; if (!(S > 1e-9f)) return;
+  const float K0 = weight*hKf.Pv[k] / S, K1 = weight*hKf.Pvb[k] / S;
+  hKf.v[k] += K0 * inn; hKf.b[k] += K1 * inn;
+  const float pv = hKf.Pv[k], pvb = hKf.Pvb[k], pb = hKf.Pbb[k];
+  hKf.Pv[k]  = pv - K0 * pv; if (hKf.Pv[k]  < 1e-6f) hKf.Pv[k]  = 1e-6f;
+  hKf.Pvb[k] = pvb - K0 * pvb;
+  hKf.Pbb[k] = pb - K1 * pvb; if (hKf.Pbb[k] < 1e-6f) hKf.Pbb[k] = 1e-6f;
+  hKf.v[k] = constrain(hKf.v[k], -3.0f, 3.0f);
+  hKf.b[k] = constrain(hKf.b[k], -1.5f, 1.5f);
+}
+
 static void controlStep(float dt) {
+  g_csT0 = esp_timer_get_time(); g_diagStage = 0;
   float a[3], gr[3];
   const bool ok = imuRead(a, gr);
-  if (!ok) { i2cFail++; g_fault |= F_IMU; }
+  DIAG_STAGE(1);
+  if (!ok) {
+    i2cFail++; missedSamples++;
+    const uint32_t now=millis();
+    lastUnsteadyMs=now; quietSince=0;
+    if (missedSamples>=3 || now-lastGoodImuMs>=8) {
+      imuOK=false; attSeeded=false; retryBootZero=imuPresent;
+      if (g_armed || g_mode!=M_IDLE || g_jogPm[0] || g_jogPm[1] || g_jogPm[2] || g_jogPm[3])
+        disarm(F_IMU);
+      else { g_fault|=F_IMU; motorsOff(); }
+    }
+    return;  // Never integrate stale measurements or feed a stale control frame.
+  }
   else {
+    missedSamples=0;
     // 低通（振动抑制，60 Hz 足够，再低会吃掉相位裕度）
     for (int i = 0; i < 3; i++) { fa[i] = lpfStep(fa[i], a[i], dt, 60.0f); fg[i] = lpfStep(fg[i], gr[i], dt, 60.0f); }
     g_ax = fa[0]; g_ay = fa[1]; g_az = fa[2];
@@ -700,35 +1168,85 @@ static void controlStep(float dt) {
     } else {
       // 卡尔曼融合：地上加计可信（R 小）；空中加计主要感到推力、量不准倾斜（R 大 100 倍）；
       // 加速度模长偏离 1 g 太多（碰撞、急加速）时几乎不信加计
-      const int outAvg = (g_out[0] + g_out[1] + g_out[2] + g_out[3]) / 4;
-      float R = (g_armed && outAvg > g_iThr) ? 3.0f : 0.03f;
+      float R = 0.03f;   // v12.10: only used by the unarmed/ground Kalman branch (armed always uses Mahony + gAcc)
       if (fabsf(amag - 1.0f) > 0.15f) R = 30.0f;
-      rollF  = kR.step(rollA,  br, dt, R);
-      pitchF = kP.step(pitchA, bp, dt, R);
+      // Transform body rates to Euler angle rates while the aircraft is near level.
+      const float phi=rollF/R2D, theta=constrain(pitchF,-70.f,70.f)/R2D;
+      const float sr=sinf(phi), cr=cosf(phi);
+      const float dotR=br + (bp*sr + by*cr)*tanf(theta);
+      const float dotP=bp*cr - by*sr;
+      if (amag<0.4f || amag>1.8f) R=1.e8f;
+      if (g_armed) {
+        // v12.9 Mahony PI attitude filter: the old hard gate (|a|-1g<0.08 && flow-accel<0.40) is replaced by a
+        // CONTINUOUS gravity-confidence weight gAcc (quartic roll-off, 1 when quiet, ->0 during maneuvers):
+        //   gAcc = 1 / (1 + dA^4 + (aFlow/0.40)^4),  dA = max(0, | |a|-1g | - 0.02) / 0.06
+        // Kp (0.30/s) and the gyro-bias integral Ki (0.08/s) are both scaled by gAcc; the learned integral
+        // mahIR/mahIP is ALWAYS applied. Same physics as v12.5, no threshold cliff.
+        float eR = rollA - rollF; while (eR > 180.0f) eR -= 360.0f; while (eR < -180.0f) eR += 360.0f;
+        float eP = pitchA - pitchF;
+        const float aFlowMag = sqrtf(flowAx * flowAx + flowAy * flowAy);
+        const float dA = fmaxf(0.0f, fabsf(amag - 1.0f) - 0.02f) / 0.06f;
+        const float qA = dA*dA*dA*dA, qF = (aFlowMag/0.40f)*(aFlowMag/0.40f)*(aFlowMag/0.40f)*(aFlowMag/0.40f);
+        const float gAcc = 1.0f / (1.0f + qA + qF);
+        float corrR = mahIR, corrP = mahIP;
+        eR = constrain(eR, -30.0f, 30.0f); eP = constrain(eP, -30.0f, 30.0f);
+        corrR += 0.30f * gAcc * eR;
+        corrP += 0.30f * gAcc * eP;
+        mahIR = constrain(mahIR + 0.08f * gAcc * eR * dt, -1.5f, 1.5f);
+        mahIP = constrain(mahIP + 0.08f * gAcc * eP * dt, -1.5f, 1.5f);
+        rollF += (dotR + corrR) * dt;
+        pitchF += (dotP + corrP) * dt;
+        kR.seed(rollF); kP.seed(pitchF);
+      } else {
+        mahIR = 0.0f; mahIP = 0.0f;
+        rollF  = kR.step(rollA,  dotR, dt, R);
+        pitchF = kP.step(pitchA, dotP, dt, R);
+      }
     }
+    DIAG_STAGE(2);
     // 偏航补偿：地上、没解锁、机身静止时，慢慢更新陀螺零偏（三轴），减少偏航角漂移
-    if (!g_armed && g_mode == M_IDLE && fabsf(gx0) < 2.0f && fabsf(gy0) < 2.0f && fabsf(gz) < 2.0f && fabsf(amag - 1.0f) < 0.05f) {
+    if (imuOK && !g_armed && g_mode == M_IDLE && fabsf(gx0) < 2.0f && fabsf(gy0) < 2.0f && fabsf(gz) < 2.0f && fabsf(amag - 1.0f) < 0.05f) {
       for (int i = 0; i < 3; i++) gb[i] += 0.002f * ((fg[i]) - gb[i]);
     }
-    yawF += by * dt;
+    yawF += (bp*sinf(rollF/R2D)+by*cosf(rollF/R2D))*
+        dt/cosf(constrain(pitchF,-70.f,70.f)/R2D);
     if (yawF >  180.0f) yawF -= 360.0f;
     if (yawF < -180.0f) yawF += 360.0f;
-
-    // 加计失效（摔了/剧烈加速）时不要用错误角度污染姿态
-    if (amag < 0.4f || amag > 1.8f) { /* 只信陀螺，这帧不融合 —— 上面已做过 */ }
 
     g_roll = rollF; g_pitch = pitchF; g_yaw = yawF;
   }
 
   // ---- 零偏标定（控制任务里做，避免 I2C 跨任务竞争）----
+  const uint32_t sampleMs=millis();
+  if (!ok || !imuOK || zeroReq || sampleMs-lastGoodImuMs>=50 || !stationaryRates(g_gr,g_gp,g_gy))
+    lastUnsteadyMs=sampleMs;
+  if (retryBootZero && !imuOK) {
+    if (!ok || sampleMs-lastGoodImuMs>=50 || g_armed || g_mode!=M_IDLE ||
+        g_thr || g_spin || (g_fault&~F_IMU) || g_dshotHold ||
+        !(fabsf(gr[0])<=5 && fabsf(gr[1])<=5 && fabsf(gr[2])<=5))
+      quietSince=0;
+    else if (!quietSince) quietSince=sampleMs;
+    else if (sampleMs-quietSince>=1200) {
+      quietSince=0;
+      zeroReq=true;
+    }
+  }
+  if (ok) lastGoodImuMs=sampleMs;
   if (zeroReq) {
     zeroReq = false;
     if (!g_armed && g_mode != M_SPIN) {
-      if (calibBias(700, 60)) {
+      imuOK=false; calibrating=true; ++calTries;
+      if (imuPresent && calibBias(1000, 250)) {
+        retryBootZero=false;
+        attSeeded=false; g_fault&=~F_IMU;
+        for(int i=0;i<3;i++){fg[i]=gb[i]; fa[i]=0;}
+        yawF=0;
+        lastUnsteadyMs=millis(); lastGoodImuMs=lastUnsteadyMs;
         imuOK = true;
         Serial.printf("#ACK,ZERO,%.2f,%.2f,%.2f\n", gb[0], gb[1], gb[2]);
       }
-      else Serial.println("#ERR,ZERO_FAIL,机身当时在动");
+      else { imuOK=false; retryBootZero=imuPresent; Serial.println("#ERR,ZERO_FAIL,样本不稳定或超出范围"); }
+      calibrating=false;
     } else Serial.println("#ERR,ARMED");
   }
 
@@ -740,6 +1258,7 @@ static void controlStep(float dt) {
       P.trimR += rollF;
       P.trimP += pitchF;
       rollF = 0; pitchF = 0; attSeeded = true;
+      kR.seed(0); kP.seed(0);
       pidR.reset(0); pidP.reset(0);
       Serial.printf("#ACK,LEVEL,trimR=%.2f,trimP=%.2f\n", (double)P.trimR, (double)P.trimP);
     }
@@ -748,99 +1267,465 @@ static void controlStep(float dt) {
   // ---- 运行模式判定 ----
   const uint32_t nowMs = millis();
 
-  // 单路点动：只要有一路还在计时就只跑这一路，姿态环完全不介入
-  // （这是接线/桨向检查，不是飞行，所以不走混控）
-  {
-    if (!g_armed && !g_jogForce && digitalRead(PIN_PGOOD)) {
-      for (int k = 0; k < 4; k++) g_jogPm[k] = 0;
-      g_spin = 0; if (g_mode == M_SPIN) g_mode = M_IDLE;
-      motorsOff(); return;
+  // v12.9: arming request coming from the HTTP task is executed HERE on the control task only, so core 0 never
+  // writes the multi-variable flight state while the 500 Hz loop is reading it (cross-core race fix).
+  if (armReq) {
+    const uint32_t nl = armReqLease;
+    // v12.9: armReq is cleared LAST (after armDoneLease is published) so the HTTP task waiting on
+    // `while (armReq...)` can never wake up before the reset + ack are complete (KingKing review).
+    if (!g_armed && !stopPending && imuOK && !calibrating && !otaOpen && flowVerified() && (uint32_t)(nowMs - armReqMs) < ARM_REQ_TIMEOUT_MS) {
+      escQuiet=false; escWaking=false; idleStart=0;
+      g_thr=0; g_stkRoll=0; g_stkPitch=0; g_stkYaw=0;
+      g_fault=0; armRamp=0; slewThr=0;
+      angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
+      altFiltMm=0; vzMmS=0; altInt=0; altThrSlew=0; altAzBias=0; altZInt=0; altRefZ=0; altRefV=0; altKfReady=false; touchOk=false; touchProb=0.0f; g_thrOutPrev=0;
+      baroZeroPa=baroPa; baroAltMm=0;
+      flowVxF=0; flowVyF=0; flowTrimR=0; flowTrimP=0; posIntR=0; posIntP=0; prevFxRaw=0; prevFyRaw=0; velWx=0; velWy=0; distWx=0; distWy=0; flowAx=0; flowAy=0; terrOffMm=0; softLandPrev=false; landThr=0; mahIR=0; mahIP=0; flowPrevMs=0;
+      stkRollF=0; stkPitchF=0; stkYawF=0; yawHoldDeg=g_yaw;
+      posEstX=0; posEstY=0; posRefX=0; posRefY=0; prevVRefX=0; prevVRefY=0;
+      g_altActive=false; g_posActive=false; sampleConf169=posConf=0.0f; hKfReset(); evxS = evyS = 0;
+      pidR.reset(g_gr); pidP.reset(g_gp); pidY.reset(g_gy);
+      bbStart();
+      yaw0 = 0.0f; g_yaw = 0.0f;   // takeoff heading is defined as 0
+      g_lastStick=nowMs; g_armMs=nowMs; lastSeq=0; lease=nl;
+      ident168=Id170{};
+      g_mode=M_FLY; g_armed=true;
+      armDoneLease=nl;
     }
-    int jo[4] = {0, 0, 0, 0};
-    bool any = false;
-    for (int i = 0; i < 4; i++) {
-      if (g_jogPm[i] > 0 && (int32_t)(nowMs - g_jogEnd[i]) < 0) { jo[i] = g_jogPm[i]; any = true; }
-      else if (g_jogPm[i] > 0) { g_jogPm[i] = 0; }      // 到时归零
-    }
-    if (any) {
-      if (g_armed) disarm(0);
-      if (g_mode == M_SPIN) { g_spin = 0; g_mode = M_IDLE; }
-      writeMotors(jo);
+    armReq = false;   // published last: reset + lease + armDoneLease all visible before HTTP wakes up
+  }
+
+  // v12.10 CONTINUOUS link-confidence failsafe (KingKing 12-17, replaces the discrete "age>1200ms -> cut throttle"
+  // switch AND fixes the old (int) truncation that doubled the ramp rate):
+  //   linkConf = 1 / (1 + (linkAge/2.0s)^4)   : 1 fresh -> 0.5 @2.0 s -> ~0.06 @3.0 s -> ~0.01 @4 s
+  //   (command 547*linkConf crosses 420 at ~1.48 s; short 1.5 s hiccups are ridden through without descending)
+  //   - pilot sticks are scaled by linkConf (smooth self-centering, jump-free hand-back when packets return);
+  //   - the throttle command requested = lastCmd * linkConf fades continuously: the altitude reference glides down
+  //     and, once below 420, the existing open-loop soft-landing ramp (no extra closed-loop) finishes the landing;
+  //   - once landed with the link still gone (linkConf < 0.02) -> disarm(F_LINK).
+  const int32_t linkAge = g_armed ? (int32_t)(nowMs - g_lastStick) : 0;
+  const float lx = (float)linkAge / 2000.0f;
+  const float lx2 = lx * lx;
+  const float linkConf = 1.0f / (1.0f + lx2 * lx2);
+  if (stopPending || g_armed || g_mode != M_IDLE || otaOpen) { g_bumpCh = -1; g_bumpThr = 0; }
+  if (!g_armed && g_mode == M_IDLE && !otaOpen && !stopPending && g_bumpCh >= 0) {
+    if ((int32_t)(g_bumpUntil - nowMs) > 0) {
+      escQuiet = false; escWaking = false; idleStart = 0;
+      int bo[4] = {0, 0, 0, 0};
+      if ((int32_t)(nowMs - g_bumpStart) >= 0) {
+        int t = g_bumpThr; if (t < 80) t = 80; if (t > 260) t = 260;
+        bo[g_bumpCh] = t;
+      }
+      writeMotors(bo);
       return;
     }
+    g_bumpCh = -1; g_bumpThr = 0;
   }
-
-  if (g_mode == M_SPIN) {
-    if ((int32_t)(nowMs - g_lastStick) > 1000) { disarm(0); }
-  } else if (g_armed) {
-    if ((int32_t)(nowMs - g_lastStick) > 900) disarm(F_LINK);
-  }
-
-  // ---- 输出 ----
-  if (g_mode == M_SPIN) {
-    int o[4] = {g_spin, g_spin, g_spin, g_spin};
-    writeMotors(o);
-    return;
-  }
-  if (!g_armed) { motorsOff(); return; }
+  if (!g_armed || g_mode!=M_FLY || !lease || stopPending) { motorsOff(); return; }
 
   // 姿态保护
   const float tilt = sqrtf(rollF * rollF + pitchF * pitchF);
-  static uint32_t tiltMs = 0;
-  if (tilt > 55.0f) {
-    if (!tiltMs) tiltMs = nowMs;
-    if (nowMs - tiltMs > 400) { disarm(F_TILT); return; }
-  } else tiltMs = 0;
+  if (!imuOK || !attSeeded || !isfinite(tilt) || !isfinite(g_gr) || !isfinite(g_gp) || !isfinite(g_gy)) {
+    disarm(F_IMU); return;
+  }
+  if (tilt>38.0f) {
+    if (!tiltMs) tiltMs=nowMs;
+    if (tilt>60 || nowMs-tiltMs>120) { disarm(F_TILT); return; }
+  } else tiltMs=0;
+  if (fabsf(g_gy)>360.0f) {   // v12.6: 230deg/s*160ms -> 360deg/s*300ms (kicks/impact must not disarm mid-air; gyro range +-512dps)
+    if (!yawMs) yawMs=nowMs;
+    if (nowMs-yawMs>300) { disarm(F_YAW); return; }
+  } else yawMs=0;
+  if (vbatMv<=1000 || (int32_t)(nowMs-batteryAt)>1000) { disarm(F_BATT); return; }
+  // v10.4: Cleanly reset flight integrators when on ground (requested<100) + 650ms ESC spin-up grace on re-takeoff
+  static uint32_t takeoffGraceUntil = 0;
+  static int prevReq = 0;
+  if (g_thr < 100) {
+    if (prevReq >= 100) {
+      // v12.10 (极简/鲁棒): landing only resets NAVIGATION references (height/position/terrain), which belong to one
+      // flight; it no longer wipes the attitude rate integrators, the angle integrator or the learned gyro bias
+      // (mahIR/mahIP) - those are the CG/offset trim that v12.9 made persistent for the whole armed session.
+      altInt = 0; altZInt = 0; altAzBias = 0; altRefV = 0; terrOffMm = 0; velWx = 0; velWy = 0; flowAx = 0; flowAy = 0; flowPrevMs = 0; yaw0 = 0.0f;
+      posEstX = 0; posEstY = 0; posRefX = 0; posRefY = 0; prevVRefX = 0; prevVRefY = 0;
+      flowTrimR = 0; flowTrimP = 0; posIntR = 0; posIntP = 0; prevFxRaw = 0; prevFyRaw = 0; evxS = 0; evyS = 0;
+      hKfReset();
+      yawHoldDeg = g_yaw;
+      slewThr = 0; armRamp = 0;
+      for (int i = 0; i < 4; i++) stallAt[i] = 0;
+    }
+  } else if (prevReq < 100 && g_thr >= 100) {
+    takeoffGraceUntil = nowMs + 650;
+    for (int i = 0; i < 4; i++) stallAt[i] = 0;
+  }
+  prevReq = g_thr;
+
+  // Require corroboration by fresh ESC replies before declaring a stopped rotor (skip during 650ms spin-up grace).
+  if ((int32_t)(nowMs - takeoffGraceUntil) >= 0) {
+    for(int i=0;i<4;i++){
+      if(g_out[i]>=230 && g_rpm[i]==0 && (int32_t)(nowMs-lastEscAt[i])<40) {
+        if(!stallAt[i]) {stallAt[i]=nowMs; stallGood[i]=g_tlmOk[i];}
+        if(nowMs-stallAt[i]>=180 && g_tlmOk[i]-stallGood[i]>=8){disarm(F_ESC);return;}
+      } else stallAt[i]=0;
+    }
+  } else {
+    for (int i = 0; i < 4; i++) stallAt[i] = 0;
+  }
 
   static uint32_t lowMs = 0, critMs = 0, lastArm = 0; static bool lowBat = false; static int lowCap = 0; static float thrAvg = 0;
-  if (g_armMs != lastArm) { lastArm = g_armMs; lowMs = critMs = 0; lowBat = false; thrAvg = 0; }   // 每次解锁清零
-  if (vbatMv > 1000 && vbatMv < 3000) { if (!critMs) critMs = nowMs; if (nowMs - critMs > 500) { disarm(F_BATT); return; } } else critMs = 0;
-  if (vbatMv > 1000 && vbatMv < 3250) {
+  if (g_armMs != lastArm) { lastArm = g_armMs; lowMs = critMs = 0; lowBat = false; thrAvg = 0; autoLowMs = 0; autoLowLand = false; spYSlew = 0.0f; }   // 每次解锁清零
+  if (vbatMv > 1000 && vbatMv < 2850) { if (!critMs) critMs = nowMs; if (nowMs - critMs > 500) { disarm(F_BATT); return; } } else critMs = 0;   // v12.15 hard under-voltage floor 2.85 V
+  if (vbatMv > 1000 && vbatMv < 3050) {   // v12.15 loaded low-battery cap 3.05 V
     if (!lowMs) lowMs = nowMs;
     if (!lowBat && nowMs - lowMs > 2000) { lowBat = true; lowCap = (int)(thrAvg * 0.94f); g_fault |= F_BATT; Serial.println("#WARN,LOWBAT"); }
   } else lowMs = 0;
+  // v12.7 low-voltage power management: loaded vb < 3.30 V for 2 s while actually flying (thr>=420, mode FLY,
+  // not already landing) latches autoLowLand -> reuses the exact L-key open-loop landing ramp (landThr -320/s);
+  // attitude loops are untouched. Cleared on next arm or after touchdown disarm(F_BATT).
+  if (g_autoLandEn && g_armed && g_mode == M_FLY && g_thr >= 420 && vbatMv > 1000 && vbatMv < 3000) {   // v12.15 auto low-voltage landing 3.00 V
+    if (!autoLowMs) autoLowMs = nowMs;
+    if (!autoLowLand && (uint32_t)(nowMs - autoLowMs) >= 2000u) { autoLowLand = true; Serial.println("#WARN,AUTOLAND"); }
+  } else if (!autoLowLand) autoLowMs = 0;
+  g_lowBatSt = lowBat ? 1 : 0;
+  g_autoLandSt = autoLowLand ? 1 : 0;
 
-  // ---- 油门与权限（先算，积分项要按权限缩放）----
-  // 油门：0 指令 = 怠速，满指令 = 最大油门
-  int thr = P.idle + (int)((float)g_thr * (float)(P.mthr - P.idle) / 1000.0f);
-  if (thr < 0) thr = 0; if (thr > P.mthr) thr = P.mthr;
-  thrAvg += (thr - thrAvg) * (1.0f / CTRL_HZ); if (lowBat && thr > lowCap) thr = lowCap;      // 低压缓降，推杆推不上去
-  if (g_vcomp && vbatMv > 3000 && thr > 0) {
-    float vc = 3950.0f / (float)vbatMv;
-    if (vc < 0.92f) vc = 0.92f; if (vc > 1.2f) vc = 1.2f;
-    thr = (int)(thr * vc); if (thr > P.mthr) thr = P.mthr;
+  DIAG_STAGE(3);
+  // ---- v12.8: 5-state continuous KF altitude/terrain observer (IMU + barometer + ToF) ----
+  const int cmdRaw = g_thr;
+  const int requested = g_armed ? (int)lrintf((float)cmdRaw * linkConf) : cmdRaw;   // v12.10 link fade
+  slewThr=fminf((float)requested, slewThr+dt*480.f);
+  int thr = requested<=0 ? 0 : P.idle + (int)(slewThr * (float)(P.mthr - P.idle) / 1000.0f);
+  const int rngNow = rangeValue(nowMs);
+  const float rCos = cosf(constrain(rollF,-35.f,35.f)/R2D) * cosf(constrain(pitchF,-35.f,35.f)/R2D);
+  const float azWorld = (g_az * fmaxf(0.75f, rCos) - 1.0f) * 9810.0f;
+  const float yawRel = g_yaw - yaw0;   // heading relative to takeoff heading
+  const float yawRad = yawRel * 0.017453292f;
+  const float cyaw = cosf(yawRad), syaw = sinf(yawRad);
+  // v12.11: horizontal acceleration implied by the thrust tilt (+roll -> +x, +pitch -> +y in body frame), rotated to world
+  const float aBxG = 9.81f * sinf(constrain(rollF, -30.0f, 30.0f) / R2D);
+  const float aByG = 9.81f * sinf(constrain(pitchF, -30.0f, 30.0f) / R2D);
+  const float aWxW = aBxG * cyaw - aByG * syaw;
+  const float aWyW = aBxG * syaw + aByG * cyaw;
+  // v12.17: while disarmed the altitude estimator is idle (shows 0); after landing with ToF invalid (tof=-1) the
+  // KF used to drift to 270-410 mm on the baro touchdown transient. Armed flight resumes fresh init below.
+  if (!g_armed) { altKfReady = false; altFiltMm = 0.0f; vzMmS = 0.0f; terrOffMm = 0.0f; }
+  // Ground / (re)initialisation: on the ground (low throttle + short ToF) the observer is reset every tick so
+  // z = measured height, bB = static offset, t = 0. The first valid ToF after boot in flight initialises too.
+  const bool kfGround = (thr < 120 && rngNow > 0 && rngNow < 90);
+  // v12.11 (KingKing review): the horizontal KF also stays reset on the ground, so sitting armed on a slightly tilted
+  // floor (posConf = 0, no flow updates) can never integrate fake velocity; prediction starts only once airborne.
+  if (kfGround) hKfReset(); else if (g_armed && g_mode == M_FLY) hKfPredict(aWxW, aWyW, dt);
+  hVelX = hKf.v[0]; hVelY = hKf.v[1];
+  if (rngNow > 0 && (kfGround || !altKfReady)) {
+    altKfReset((float)rngNow * fmaxf(0.75f, rCos), hasBaro ? baroAltMm : -9999.0f, thr);
+    altKfReady = true;
+    altLastSeq = tofSeq; baroLastSeq = baroSeq;
+  }
+  if (altKfReady && !kfGround) {
+    altKfPredict(azWorld, dt);
+    if (rngNow > 0 && tofSeq != altLastSeq) {
+      altKfTofUpdate((float)rngNow * fmaxf(0.75f, rCos), nowMs);
+      altLastSeq = tofSeq;
+    }
+    if (hasBaro && baroSeq != baroLastSeq) {
+      altKfBaroUpdate(baroAltMm, g_thrOutPrev, nowMs);   // v12.8: actual throttle (not stick-mapped thr)
+      baroLastSeq = baroSeq;
+    }
+  }
+  if (altKfReady) {
+    altFiltMm = fmaxf(0.0f, altKf.x[0]);
+    vzMmS = altKf.x[1];
+    terrOffMm = altKf.x[4];
+    altAzBias = altKf.x[2];
   }
 
+  // v10.9: closed-loop soft landing. While hovering (g_altActive), a throttle command in (0,420) no longer
+  // exits altitude hold at once; the reference descends at <=220 mm/s toward 0 until touchdown
+  // (altFiltMm<=55mm or ToF<=55mm), then altitude hold exits and throttle is capped at 180.
+  // Emergency stop (requested<=0) still cuts thr=0 with zero delay (top of loop + guard below).
+  // v12.8: touchdown = fused world altitude below 40 mm with non-positive vertical speed (held 60 ms);
+  // raw ToF <= 55 mm is no longer a landing criterion (a low obstacle must not cut throttle mid-air).
+  // v12.9 continuous touchdown confidence: cZ -> 1 as altitude -> 0, cV -> 1 as vertical speed -> <= 0;
+  // the confidence tracks with tau = 26 ms, so a full-confidence touchdown is confirmed in ~60 ms (old 60 ms timer).
+  {
+    const float zr = altFiltMm / 40.0f; const float zr4 = zr*zr*zr*zr;
+    const float vr = fmaxf(0.0f, vzMmS) / 40.0f; const float vr4 = vr*vr*vr*vr;
+    const float touchConf = (1.0f / (1.0f + zr4)) * (1.0f / (1.0f + vr4));
+    touchProb += (touchConf - touchProb) * (dt / (0.026f + dt));   // tau 0.026 s -> ~60 ms from full confidence to 0.90
+  }
+  touchOk = touchProb > 0.90f;
+  const bool touchedDown = touchOk;
+  if (requested >= 420 || requested <= 0) softLanding = false;   // latch released only by hover/takeoff command or stop
+  if (g_altHold && g_altActive && requested > 0 && requested < 420 && !touchedDown) softLanding = true;
+  // v12.7 auto low-voltage landing: force the same soft-landing latch while airborne; on touchdown (or if the ramp
+  // reaches zero) disarm with F_BATT so it can never climb again until a fresh battery (v12.15: canArm only rejects <=3.0 V).
+  if (autoLowLand && !touchedDown && g_altActive && requested > 0) softLanding = true;
+  if (autoLowLand && (touchedDown || (softLandPrev && landThr <= 0.0f))) { disarm(F_BATT); return; }
+  // v12.8: altitude hold no longer depends on ToF availability - the KF (IMU + barometer, ToF when present) sustains it indefinitely.
+  // v12.19: landing from height uses the closed-loop altitude controller with the S-curve reference rate-limited to
+  // -220 mm/s (was a fixed -320/s throttle ramp: from 1.24 m it hit the ground in 1.2 s -> F_TILT). The open-loop throttle
+  // ramp is kept only as the fallback when the altitude KF is unavailable and as the touchdown finish (cuts at once).
+  const bool softLandCL = softLanding && g_altActive && requested > 0 && altKfReady && altFiltMm > 1.0f && !touchedDown;
+  const bool altHoldRun = g_altHold && (requested >= 420 || softLandCL) && altKfReady && altFiltMm > 1.0f;
+  const bool softLandRun = softLanding && g_altActive && requested > 0 && !softLandCL;
+  if (softLandRun) {
+    // v12.0 open-loop slow landing finish (L / 平稳降落): ramp throttle down linearly from current hover throttle to 0;
+    // v12.19: if already touched down (closed-loop descent reached the ground) throttle goes to 0 at once.
+    if (!softLandPrev) landThr = touchedDown ? 0.0f : constrain(altThrSlew, 0.0f, 930.0f);
+    softLandPrev = true;
+    landThr = fmaxf(0.0f, landThr - 320.0f * dt);   // ~2.2 s from hover throttle (~700) to 0
+    thr = (int)lrintf(landThr);
+    altThrSlew = landThr;
+    if (landThr <= 0.0f) g_altActive = false;
+  } else if (altHoldRun) {
+    softLandPrev = false;
+    if (!g_altActive) {
+      altRefZ = altFiltMm;
+      altRefV = 0.0f;
+      altZInt = 0.0f;
+      altInt = 0.0f;
+      altThrSlew = 120.0f;
+    }
+    g_altActive = true;
+    // 120..2000 mm. Web takeoff cmd=489 targets ~352 mm.
+    const float goalMm = softLandCL ? 0.0f : constrain(120.0f + (requested - 420.0f) * ((2000.0f - 120.0f) / (980.0f - 420.0f)), 120.0f, 2000.0f);   // v12.13: up to 2.0 m
+    g_altTargetMm = goalMm;
+    // Critically damped 2nd-order S-curve reference trajectory (wn=3.2 rad/s, zero jerk!)
+    const float wn = 3.2f;
+    const float accRef = constrain(wn * wn * (goalMm - altRefZ) - 2.0f * wn * altRefV, -900.0f, 900.0f);
+    altRefV = constrain(altRefV + accRef * dt, softLandCL ? -220.0f : -380.0f, softLandCL ? 220.0f : 380.0f);
+    altRefZ = fmaxf(0.0f, altRefZ + altRefV * dt);
+
+    // Outer Z PI -> Target Vz (trained v8-Pro: kp_z=2.63, ki_z=1.11)
+    const float zErr = altRefZ - altFiltMm;
+    altZInt = constrain(altZInt + zErr * 1.11f * dt, -180.0f, 180.0f);
+    const float vzCmd = constrain(altRefV + 2.63f * zErr + altZInt, -500.0f, 500.0f);
+
+    // Inner Vz PI + acceleration feedforward & az damping (trained v8-Pro: kp_v=0.55, ki_v=0.23, kd_a=0.0075, ff_v=0.044)
+    const float vErr = vzCmd - vzMmS;
+    altInt = constrain(altInt + vErr * 0.23f * dt, -140.0f, 180.0f);
+    // v12.9 hover-thrust online adaptation: the fast integral trims, the feed-forward slowly learns from it
+    // (transfer 0.22/s, sum altHoverBase+altInt preserved). Added weight / CG / battery sag are absorbed
+    // without retuning; no threshold. altHoverBase survives across flights (reset only at boot).
+    {
+      const float tr = 0.22f * altInt * dt;
+      const float nb = constrain(altHoverBase + tr, 420.0f, 900.0f);
+      altInt -= (nb - altHoverBase);
+      altHoverBase = nb;
+    }
+    const float altThr = constrain(altHoverBase + 0.55f * vErr + altInt + 0.044f * accRef - 0.0075f * constrain(azWorld - altAzBias, -12000.0f, 12000.0f), 460.0f, 930.0f);   // v12.8: azCorr inline (KF bias aB)
+    // 0.6s soft spin-up from 0 -> 560 prevents 1S inrush brownout reset; zero lag once >= 560!
+    if (altThrSlew < 560.0f) {
+      altThrSlew = fminf(altThr, altThrSlew + 950.0f * dt);
+    } else {
+      altThrSlew = altThr;
+    }
+    thr = (int)constrain(lrintf(altThrSlew), 0L, 930L);
+  } else {
+    softLandPrev = false;
+    const bool landed = softLanding;
+    g_altActive = false;
+    altInt = 0.0f;
+    altZInt = 0.0f;
+    altRefZ = altFiltMm;
+    altRefV = 0.0f;
+    altThrSlew = (float)requested;
+    if (landed) {
+      if (landThr <= 0.0f) thr = 0;                     // v12.0: ramp finished -> motors off, stay off while requested in (0,420)
+      else if (thr > 180) thr = 180;                    // touchdown latch: capped low throttle until requested>=420 or <=0
+      if (landThr <= 0.0f && linkConf < 0.02f) { disarm(F_LINK); return; }   // v12.10: landed while link still gone -> lock
+    }
+  }
+  if (requested <= 0) thr = 0;                          // v10.9 iron rule: e-stop/stop always cuts thr=0 immediately
+  if (thr < 0) thr = 0; if (thr > P.mthr) thr = P.mthr;
+  thrAvg += (thr - thrAvg) * (1.0f / CTRL_HZ); if (lowBat && thr > lowCap) thr = lowCap;      // 低压缓降，推杆推不上去
+  if (g_vcomp && vbatMv > 2850 && thr > 0) {   // v12.16: align with crit floor 2.85 V (Noah nit)
+    // v12.17: Betaflight-style battery sag compensation: scale thrust by 3.85 V / vbat (0.90..1.25 -> headroom down to 3.08 V)
+    float vc = 3.85f / ((float)vbatMv * 0.001f);
+    if (vc < 0.90f) vc = 0.90f; if (vc > 1.25f) vc = 1.25f;
+    thr = (int)(thr * vc); if (thr > 930) thr = 930;
+  }
+  g_thrOutPrev = thr;   // v12.8: final throttle for next tick's baro feed-forward (= blackbox thr column)
+
+  DIAG_STAGE(4);
+  // ---- 大疆 N 档敏捷 + 空间坐标追踪（v9.3：72 cm/s 敏捷跟手 + 加速度前馈 + 零回弹）----
+  stkRollF  = lpfStep(stkRollF,  g_stkRoll  * linkConf, dt, 7.5f);   // v12.10: stick authority scaled by linkConf
+  stkPitchF = lpfStep(stkPitchF, g_stkPitch * linkConf, dt, 7.5f);
+  stkYawF   = lpfStep(stkYawF,   g_stkYaw   * linkConf, dt, 7.5f);
+
+  // Align the filtered gyro to each displacement sample. One state per flow frame.
+  static float previousR=0, previousP=0;
+  const uint32_t seq169=flowSeq;
+  const uint32_t last169=flowSampleMs;
+  const uint32_t age169=uint32_t(millis()-last169);
+  if (seq169 != flowLastSeq) {
+    flowLastSeq = seq169;
+    // v10.6: single-frame spike clamp (+-20 & +-12 slew/20ms) to block obstacle-edge false flow spikes (e.g. dx=+46)
+    const float fxRaw = constrain((float)flowX, prevFxRaw - 12.0f, prevFxRaw + 12.0f);
+    const float fyRaw = constrain((float)flowY, prevFyRaw - 12.0f, prevFyRaw + 12.0f);
+    prevFxRaw = constrain(fxRaw, -20.0f, 20.0f);
+    prevFyRaw = constrain(fyRaw, -20.0f, 20.0f);
+    // v12.17: rigid-body height-aware optical-flow derotation (k_rot + lever_arm / hM):
+    // verified across v12.16 1.0m (-0.19..-0.21), 0.41m (-0.27), 0.24m (-0.34) vs old fixed 0.35 (+65% over-comp).
+    const float hDerot = constrain((altFiltMm - terrOffMm) * 0.001f, 0.12f, 2.2f);
+    const float kDerot = constrain(0.15f + 0.046f / hDerot, 0.16f, 0.38f);
+    const float elapsed=flowPrevMs ? float(nowMs-flowPrevMs)*.001f : 0.0f;
+    const float flowDt=flowPrevMs ? constrain(elapsed,.008f,.050f) : .020f;
+    flowPrevMs=nowMs;
+    // Regularized slope. 5 ms effective lead at nominal 20 ms sample spacing.
+    // A missing frame or first measurement loses predictive weight continuously.
+    const float lead=.010f*elapsed/(elapsed*elapsed+.020f*.020f);
+    const float rateR=g_gr, rateP=g_gp;
+    const float alignedR=rateR+lead*(rateR-previousR);
+    const float alignedP=rateP+lead*(rateP-previousP);
+    previousR=rateR; previousP=rateP;
+    const float fxComp=constrain(prevFxRaw+kDerot*alignedR,-22.0f,22.0f);
+    const float fyComp=constrain(prevFyRaw+kDerot*alignedP,-22.0f,22.0f);
+    flowVxF = lpfStep(flowVxF, fxComp, flowDt, 4.5f);
+    flowVyF = lpfStep(flowVyF, fyComp, flowDt, 4.5f);
+    // v12.9 continuous position-hold confidence (replaces the 5-way hard gate thr>=420 && alt>=50 &&
+    // fq>=25 && |roll|,|pitch|<15): every factor is a smooth weight in [0,1], product wPos is used everywhere.
+    const float wThrP  = smooth01(((float)thr - 0.30f * (float)P.mthr) / (0.20f * (float)P.mthr));   // 0 below 30% thr -> 1 at 50%
+    const float wAltP  = altFiltMm / (altFiltMm + 40.0f);                                             // 0 at ground -> 1 high up
+    const float fqF    = (float)flowQuality * (float)flowQuality;
+    const float wFlowP = fqF / (fqF + 25.0f * 25.0f);                                                 // 0.5 at quality 25
+    const float tiltD  = sqrtf(rollF * rollF + pitchF * pitchF);
+    const float tq4    = (tiltD / 12.0f) * (tiltD / 12.0f) * (tiltD / 12.0f) * (tiltD / 12.0f);
+    const float wTiltP = 1.0f / (1.0f + tq4);
+    sampleConf169 = wThrP * fminf(1.f,fmaxf(0.f,wAltP)) * wFlowP * wTiltP;
+    posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
+    {
+      const float hM = constrain((altFiltMm - terrOffMm) * 0.001f, 0.12f, 2.2f);   // v12.13: flow height scale up to 2.2 m
+      // v12.4 clean world-frame optical-flow velocity (LPF + spike clamp above); flight-verified axes:
+      // +roll -> +dx (right = +x), +pitch -> +dy (v12.2 convention, reconfirmed by v12.3 data)
+      const float vxB = (flowVxF * hM) / 18.0f;
+      const float vyB = (flowVyF * hM) / 18.0f;
+      const float vWx = vxB * cyaw - vyB * syaw;   // standard body->Earth rotation [[c,-s],[s,c]]
+      const float vWy = vxB * syaw + vyB * cyaw;
+      // v12.11: horizontal KF measurement = this sample's RAW flow velocity (fxComp/fyComp, no 4.5 Hz low-pass),
+      // only weighted by the continuous position confidence so a poor flow reading cannot corrupt the estimate.
+      if (hKf.ready) {
+        const float vxBm = (fxComp * hM) / 18.0f;
+        const float vyBm = (fyComp * hM) / 18.0f;
+        const float vWxm = vxBm * cyaw - vyBm * syaw;
+        const float vWym = vxBm * syaw + vyBm * cyaw;
+        // v12.13: flow velocity quantum grows with height (1 px ~ hM/18 m/s) -> measurement variance ~ hM^2
+        const float hSc = hM / 0.35f;
+        const float Rm = 0.0080f * hSc * hSc + 0.0040f * (1.0f - posConf);   // v12.19: flow velocity variance scales with hM^2 (1 px quantum = hM/18 m/s); hSc^3 made the KF ignore flow above 1 m -> 1.5 m drift
+        hKfUpdateAxis(0, vWxm, Rm,blend169(posConf));
+        hKfUpdateAxis(1, vWym, Rm,blend169(posConf));
+        hVelX = hKf.v[0]; hVelY = hKf.v[1];
+      }
+      // flow acceleration (m/s^2): derivative of world flow velocity, LPF 1.5 Hz, clamped
+      const float rawAx = constrain((vWx - velWx) / flowDt, -8.0f, 8.0f);
+      const float rawAy = constrain((vWy - velWy) / flowDt, -8.0f, 8.0f);
+      flowAx = lpfStep(flowAx, rawAx, flowDt, 1.5f);
+      flowAy = lpfStep(flowAy, rawAy, flowDt, 1.5f);
+      velWx = vWx; velWy = vWy;
+    }
+  }
+  posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
+  const float wPosBlend=blend169(posConf);
+  if (hKf.ready) {
+    posEstX = constrain(posEstX + hVelX * dt * posConf, -30.0f, 30.0f);   // v12.19: was +-3 m, saturated and froze the position loop
+    posEstY = constrain(posEstY + hVelY * dt * posConf, -30.0f, 30.0f);
+  }
+  {
+    g_posActive = posConf > 0.02f; // telemetry and test safety only
+    // v12.0 Earth-frame position/velocity hold: stick velocity (body) -> Earth frame, errors in Earth frame,
+    // desired world tilt rotated back to body frame by yaw (heading-independent; yaw no longer rotates position ref)
+    const float vRefBx = g_stkHoriz ? (stkRollF  * 0.72f) : 0.0f;
+    const float vRefBy = g_stkHoriz ? (stkPitchF * 0.72f) : 0.0f;
+    const float vRefX = vRefBx * cyaw - vRefBy * syaw;   // v12.1 standard body->Earth rotation
+    const float vRefY = vRefBx * syaw + vRefBy * cyaw;
+    prevVRefX = vRefX; prevVRefY = vRefY;
+    // The reference follows the vehicle over the stick filter time scale.
+    // No step in position error or integral action across the old 0.02 m/s boundary.
+    const float speed2=vRefX*vRefX+vRefY*vRefY;
+    const float pilotWeight=speed2/(speed2+.020f*.020f);
+    const float follow=wPosBlend*pilotWeight*(1.0f-expf(-2.0f*PI_F*7.5f*dt));
+    posRefX+=follow*(posEstX-posRefX);
+    posRefY+=follow*(posEstY-posRefY);
+    // v12.18 analytic horizontal state feedback (replaces the v12.9-v12.17 cascade P + smoothed-velocity PI + hGain patches).
+    // Physics: horizontal acceleration a = g*tan(theta) ~ KU*theta (theta = tilt command, deg), double integrator p'' = KU*theta.
+    // State feedback u = -(kp*e_p + kv*e_v) with e_p = posRef - pos, e_v = vRef - v, plus a slow integral trim (CG / thrust
+    // asymmetry / wind). Closed-loop characteristic: s^3 + KU*kv s^2 + KU*kp s + KU*ki = (s+c)(s^2 + 2*zeta*wn*s + wn^2)
+    // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
+    // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
+    // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
+    const float KU_H = 9.81f * PI_F / 180.0f;             // (m/s^2) per deg of tilt
+    const float WN_H = 0.7f, ZETA_H = 1.0f, CH_H = 0.7f;
+    const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
+    const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
+    const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
+    const float exX = posRefX - posEstX, exY = posRefY - posEstY;
+    const float evX = vRefX - hVelX,     evY = vRefY - hVelY;
+    const float integrate=(1.0f-pilotWeight)*posConf*dt;
+    posIntR=constrain(posIntR+g_flowSignR*KI_H*exX*integrate,-8.5f,8.5f);
+    posIntP=constrain(posIntP+g_flowSignP*KI_H*exY*integrate,-8.5f,8.5f);
+    const float tWx = constrain(g_flowSignR * (KP_H * exX + KV_H * evX) + posIntR, -11.0f, 11.0f);
+    const float tWy = constrain(g_flowSignP * (KP_H * exY + KV_H * evY) + posIntP, -11.0f, 11.0f);
+    const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
+    const float trP = -tWx * syaw + tWy * cyaw;
+    flowTrimR=trim169(flowTrimR,trR,posConf,dt);
+    flowTrimP=trim169(flowTrimP,trP,posConf,dt);
+  }
+
+  DIAG_STAGE(5);
   // 控制权限随油门渐入：台面上（油门≈0）姿态环不介入，四路同速、不抖；
   // 推到 6% 行程开始给权限，25% 行程给满。
   const int range = P.mthr - P.idle;
   float auth = 1.0f;
   if (range > 20) {
     const float x = (float)(thr - P.idle) / (float)range;
-    const float X0 = 0.06f, X1 = 0.25f;
-    auth = (x - X0) / (X1 - X0);
-    if (auth < 0) auth = 0; if (auth > 1) auth = 1;
+    auth = smooth01((x - 0.06f) / (0.25f - 0.06f));   // v12.9 smoothstep authority ramp (continuous slope, no corner)
   }
   armRamp += dt * 2.0f;
   if (armRamp > 1.0f) armRamp = 1.0f;
-  const float k = armRamp * auth;
+  // v12.37 (Noah): voltage gain schedule for the ROTATION channels (same principle as the v12.17 collective vc,
+  // extended to the differential path). At hover a duty step yields a thrust differential proportional to V, so as
+  // the battery sags the loop's effective gain falls with voltage (measured: hands-off roll sd 1.33 deg at 3.58 V
+  // -> 1.88 deg at 3.34 V). Scale rotation commands (and rate-loop ki via kI) by 3.58 V / vbat, clamped
+  // 0.85..1.25, anchored at the v12.31 baseline mean 3.578 V (factor 1.00 there). Continuous weight, no switch;
+  // vbatMv is the 8-sample mean, guarded for the unpowered/unread case.
+  const float vrot = (vbatMv > 1000u) ? constrain(3.58f / ((float)vbatMv * 0.001f), 0.85f, 1.25f) : 1.0f;
+  const float k = armRamp * auth * vrot;
 
   // 参数同步。I 项的累加也乘权限：油门没推起来时不积累积分，避免一起飞就满舵。
-  const float kI = (thr >= g_iThr) ? k : 0.0f;
-  if (thr < g_iThr) { pidR.it = 0; pidP.it = 0; }
+  // Let a saturated axis unwind. Only reject increments that deepen saturation.
+  // v12.9: the old hard integrator wipe at low throttle (below the g_iThr gate) is removed. Integrals are weighted by the
+  // same continuous authority k (0 on the ground, ramping smoothly in the air) and are cleared only on arm/disarm,
+  // so a constant CG-offset / added-weight torque stays trimmed at every throttle instead of being forgotten.
+  const float kI = k;
   pidR.kp = P.rp; pidR.ki = P.ri * kI; pidR.kd = P.rd;
   pidP.kp = P.pp; pidP.ki = P.pi * kI; pidP.kd = P.pd;
-  pidY.kp = P.yp; pidY.ki = g_yi * kI; pidY.kd = 0;
-  if (thr < g_iThr) pidY.it = 0;
+  pidY.kp = fmaxf(P.yp, 1.05f); pidY.ki = g_yi * kI; pidY.kd = 0;   // v12.4: effective yaw rate kp >= 1.05 (NVS P.yp=0.40 cannot weaken it)
 
-  // 角度外环 → 角速度设定
-  const float tRoll  = g_stkRoll  * P.mang;
-  const float tPitch = g_stkPitch * P.mang;
+  // 角度外环 → 角速度设定（v9.2：光流启用时走大疆级位置-速度串级；无光流时回退柔和 ±6.5° 姿态平移）
+  const float stickR = (g_stkHoriz ? stkRollF  * fminf(P.mang, 6.5f) : 0.0f);
+  const float stickP = (g_stkHoriz ? stkPitchF * fminf(P.mang, 6.5f) : 0.0f);
+  // Review build: live output locked to zero. Same generator tested on host.
+  const uint32_t ts168=millis();
+  // v12.29: excitation is armed only by a deliberate /api/params?ident=1&axis=1|2 request (cleared on disarm),
+  // and only runs while airborne with every guard satisfied. Any guard failure latches until disarm.
+  const bool rec169 = bbReady && !bbFrozen && lost164.load()==0;
+  const int req169 = (g_identEn && g_identAxis && rec169) ? g_identAxis : 0;
+  const int rng169 = rangeValue(ts168);
+  Guard168 guard={flowVerified(),bool(g_altActive),bool(g_posActive),
+    bool(softLanding||autoLowLand||touchedDown),bool(g_fault||!imuOK),bool(stopPending),
+    linkAge>=0 && linkAge<=500,g_thr>=420,
+    fabsf(stkRollF)<.03f && fabsf(stkPitchF)<.03f && fabsf(stkYawF)<.03f &&
+    fabsf(g_stkRoll)<.03f && fabsf(g_stkPitch)<.03f && fabsf(g_stkYaw)<.03f,
+    lowBat,mixLimited,fabsf(g_roll)<10 && fabsf(g_pitch)<10,
+    tofAt!=0 && uint32_t(ts168-tofAt)<=100u && rng169>=150 && rng169<=1100,dt>0 && dt<=.010f};
+  ident168.tick(ts168,g_armed,req169,guard);
+  const float identRoll=ident168.r*.01f,identPitch=ident168.p*.01f;
+  const float tRoll  = wPosBlend * flowTrimR + (1.0f - wPosBlend) * (stickR + flowTrimR) + identRoll;
+  const float tPitch = wPosBlend * flowTrimP + (1.0f - wPosBlend) * (stickP + flowTrimP) + identPitch;
   float spR = P.angP * (tRoll  - rollF);
   float spP = P.angP * (tPitch - pitchF);
   {
-    static float aiR = 0, aiP = 0;
-    if (thr >= g_iThr && g_angI > 0.001f) {
+    float &aiR=angleItR, &aiP=angleItP;
+    if (k > 0.001f && g_angI > 0.001f) {
       aiR += (tRoll - rollF) * dt; aiP += (tPitch - pitchF) * dt;
       const float lim = 30.0f / g_angI;
       if (aiR > lim) aiR = lim; if (aiR < -lim) aiR = -lim;
@@ -848,37 +1733,45 @@ static void controlStep(float dt) {
     } else { aiR = 0; aiP = 0; }
     spR += g_angI * aiR; spP += g_angI * aiP;
   }
-  float spY = g_stkYaw * 120.0f;
+  // 偏航直接目标角追踪（v9.2：Q/E 或 ←/→ 直接更新 yawHoldDeg，转多少停多少，0° 回弹！）
+  // v12.9 continuous yaw-heading weight: 0 below 30% throttle, 1 above 46% (was a hard latch at thr>=400).
+  // While the weight is low, the heading reference follows the actual heading so takeoff has no jump.
+  float spY = 0.0f;
+  const float wYaw = smooth01(((float)thr / (float)P.mthr - 0.30f) / 0.16f);
+  if (wYaw < 0.98f) {
+    float dY = g_yaw - yawHoldDeg;
+    while (dY >  180.0f) dY -= 360.0f;
+    while (dY < -180.0f) dY += 360.0f;
+    yawHoldDeg += (1.0f - wYaw) * dY;
+    while (yawHoldDeg >  180.0f) yawHoldDeg -= 360.0f;
+    while (yawHoldDeg < -180.0f) yawHoldDeg += 360.0f;
+  }
+  if (fabsf(stkYawF) > 0.02f) {
+    yawHoldDeg += wYaw * stkYawF * 65.0f * dt;
+    while (yawHoldDeg >  180.0f) yawHoldDeg -= 360.0f;
+    while (yawHoldDeg < -180.0f) yawHoldDeg += 360.0f;
+  }
+  {
+    float eYaw = yawHoldDeg - g_yaw;
+    while (eYaw >  180.0f) eYaw -= 360.0f;
+    while (eYaw < -180.0f) eYaw += 360.0f;
+    // v10.4/v12.4: damped yaw heading lock (P 2.0 deg/s per deg), weighted smoothly by wYaw
+    spY = wYaw * constrain(2.0f * eYaw + stkYawF * 65.0f, -70.0f, 70.0f);
+  }
+  // v12.7: slew-limit the yaw rate setpoint (400 deg/s per s) so a large heading error cannot slam the yaw mixer
+  // into saturation in one tick; ground state (spY=0) lets the limiter decay to zero before takeoff.
+  spYSlew += constrain(spY - spYSlew, -400.0f * dt, 400.0f * dt);
+  spY = spYSlew;
   if (spR >  P.trMax) spR =  P.trMax; if (spR < -P.trMax) spR = -P.trMax;
   if (spP >  P.trMax) spP =  P.trMax; if (spP < -P.trMax) spP = -P.trMax;
 
-  // 角速度内环
-  const float oR = pidR.step(spR, g_gr, dt, IMAX, DFC);
-  const float oP = pidP.step(spP, g_gp, dt, IMAX, DFC);
-  float oY = (P.yp > 0.001f) ? pidY.step(spY, g_gy, dt, IMAX, DFC) : 0.0f;
-  {
-    static uint32_t airMs = 0;
-    if (thr >= g_iThr + 60) { if (!airMs) airMs = nowMs; } else airMs = 0;
-    if (g_yawProbe && P.yp < 0.001f && !g_probeDone && airMs) {
-      const uint32_t ta = nowMs - airMs;
-      static float gy0p = 0, gy1p = 0;
-      if (ta <= 1500) gy0p = g_gy;
-      if (ta > 1500 && ta <= 1800) { oY = 90; gy1p = g_gy; }
-      else if (ta > 1800 && ta <= 2100) oY = -90;
-      else if (ta > 2100) {
-        g_probeDone = true;
-        // 推 +60 时偏航角速度应上升、推 -60 时应下降；本身的自转加速度两段一样，相减抵掉
-        const float d = (gy1p - gy0p) - (g_gy - gy1p);
-        g_probeD = d;
-        if (fabsf(d) > 8.0f) {
-          if (d < 0) P.sgY = -P.sgY;
-          P.yp = 0.8f; g_yi = 0.5f;
-          pidY.reset(0);
-          g_needSave = true;
-        }
-      }
-    }
-  }
+  // 角速度内环（v9.1：加机头重前馈预补偿 +9.24，离地瞬间零低头、零前漂）
+  const float ffScale = constrain((float)(thr - 420) / 220.0f, 0.0f, 1.0f);
+  const float oR = pidR.step(spR, g_gr, dt, IMAX, DFC);   // v12.15: gains are the locked wide-margin baseline (rp/ri/rd)
+  const float oP = pidP.step(spP, g_gp, dt, IMAX, DFC) + 9.24f * ffScale;
+  // v10.9: yaw integral clamp +-35 -> +-65, oY authority +-65 -> +-95 (mixer still caps by motor headroom)
+  float oY = (P.yp > 0.001f) ? pidY.step(spY, g_gy, dt, 65.0f, DFC) : 0.0f;
+  oY = constrain(oY, -120.0f, 120.0f);        // v12.6: yaw authority 95 -> 120
   g_oY = oY;
 
   // X 型混控 + 饱和缩放（控制端与自检共用同一个函数，避免"测的不是跑的那套"）
@@ -887,23 +1780,68 @@ static void controlStep(float dt) {
 
   int o[4];
   mixOutput(thr, oR * k, oP * k, oY * k, o);
+  const float actR=(o[0]-o[1]+o[2]-o[3])*0.25f;
+  const float actP=(o[0]+o[1]-o[2]-o[3])*0.25f;
+  const float actY=(-o[0]+o[1]+o[2]-o[3])*0.25f;
+  mixLimited=fabsf(actR-oR*k)>1 || fabsf(actP-oP*k)>1 || fabsf(actY-oY*k)>1;
+  // v12.13 continuous back-calculation anti-windup (KingKing, no thresholds): each integrator is pulled back in
+  // proportion to the output the mixer actually failed to deliver this tick (zero difference when unsaturated),
+  // plus a very gentle leak so a stale trim slowly forgets. No freeze/reset thresholds anywhere.
+  pidR.it = constrain(pidR.it + 2.5f * (actR - oR * k) * dt, -IMAX, IMAX);
+  pidP.it = constrain(pidP.it + 2.5f * (actP - oP * k) * dt, -IMAX, IMAX);
+  pidY.it = constrain(pidY.it + 2.5f * (actY - oY * k) * dt, -65.0f, 65.0f);
+  pidR.it *= expf(-dt * 0.02f); pidP.it *= expf(-dt * 0.02f); pidY.it *= expf(-dt * 0.02f);
+  // heading reference eases toward the actual heading continuously with the fractional yaw authority lost
+  {
+    const float yCmd = oY * k;
+    const float loss = fabsf(yCmd) > 1e-3f ? constrain(fabsf(yCmd - actY) / fabsf(yCmd), 0.0f, 1.0f) : 0.0f;
+    float dY = g_yaw - yawHoldDeg; while (dY > 180.0f) dY -= 360.0f; while (dY < -180.0f) dY += 360.0f;
+    yawHoldDeg += loss * 1.2f * dY * dt;
+    while (yawHoldDeg > 180.0f) yawHoldDeg -= 360.0f; while (yawHoldDeg < -180.0f) yawHoldDeg += 360.0f;
+  }
+  if (!g_armed || g_mode!=M_FLY) { motorsOff(); return; }
+  DIAG_STAGE(6);
   writeMotors(o);
-  if (bb && !bbFrozen) {
-    BBRec& r = bb[bbHead];
+  DIAG_STAGE(7);
+  if(bbReady && !bbFrozen){
+    const uint32_t began=micros();
+    BBRec r{};
+    r.logTick=attempts164.fetch_add(1)+1;
     r.ms = millis(); r.thr = thr;
     r.roll = (int16_t)(rollF * 10); r.pitch = (int16_t)(pitchF * 10);
     r.gr = (int16_t)(g_gr * 10); r.gp = (int16_t)(g_gp * 10); r.gy = (int16_t)(g_gy * 10);
     r.spR = (int16_t)spR; r.spP = (int16_t)spP; r.oR = (int16_t)(oR * k); r.oP = (int16_t)(oP * k);
     r.o1 = o[0]; r.o2 = o[1]; r.o3 = o[2]; r.o4 = o[3];
     r.itR = (int16_t)pidR.it; r.itP = (int16_t)pidP.it;
-    r.stR = (int16_t)(g_stkRoll * 100); r.stP = (int16_t)(g_stkPitch * 100);
-    r.oY = (int16_t)(oY * k); r.az = (int16_t)(g_az * 1000); r.yaw = (int16_t)(yawF * 10);
-    bbHead = (bbHead + 1) % BBN;
-    if (bbCount < BBN) bbCount++;
+    r.stR = (int16_t)(g_stkRoll * 100); r.stP = (int16_t)(g_stkPitch * 100); r.stY = (int16_t)(g_stkYaw * 100);
+    r.oY = (int16_t)(oY * k); r.az = (int16_t)(g_az * 1000); r.yaw = (int16_t)(yawF * 10); r.spY = (int16_t)lrintf(spY * 10);
+    r.itY=lrintf(pidY.it*10); r.vb=vbatMv; r.cmd=requested;
+    r.age=(uint16_t)(millis()-g_lastStick); r.seq=lastSeq;
+    r.rangeMm=rangeValue(nowMs); r.rangeSeq=tofSeq;
+    r.dx=flowX; r.dy=flowY; r.flowSeq=flowSeq;
+    for(int i=0;i<4;i++) {
+      r.rpm[i]=(uint16_t)g_rpm[i];
+      r.escAge[i]=escAgeMs(r.ms,lastEscAt[i]);
+    }
+    r.baroMm = hasBaro ? (int16_t)constrain(lrintf(baroAltMm), -30000L, 30000L) : -9999;
+    r.altEst = (int16_t)constrain(lrintf(altFiltMm), -30000L, 30000L);
+    r.px = (int16_t)constrain(lrintf(posEstX * 1000.0f), -30000L, 30000L);
+    r.py = (int16_t)constrain(lrintf(posEstY * 1000.0f), -30000L, 30000L);
+    r.terrOff = (int16_t)constrain(lrintf(terrOffMm), -30000L, 30000L);
+    r.fq = (int16_t)flowQuality;
+    r.flight = bbCurFlight;
+    r.chirpR = (int16_t)lrintf(identRoll * 100.0f); r.chirpP = (int16_t)lrintf(identPitch * 100.0f);
+    r.identInfo = ident168.info();
+    r.dtUs=lrintf(dt*1.e6f); r.flags=(mixLimited?1:0)|(lowBat?2:0);
+    uint32_t depth=pending164.fetch_add(1)+1;
+    if(xQueueSend(bbQ,&r,0)!=pdTRUE){lost164.fetch_add(1);pending164.fetch_sub(1);}
+    else if(depth>peak164.load())peak164.store(depth);
+    uint32_t elapsed=micros()-began;
+    if(elapsed>cost164.load())cost164.store(elapsed);
   }
 }
 
-// 控制任务：core 1，250 Hz。WiFi 在 core 0，互不抢时间。
+// 控制任务：core 1，500 Hz。WiFi 在 core 0，互不抢时间。
 static void ctrlTask(void*) {
   int64_t prev = esp_timer_get_time();
   TickType_t last = xTaskGetTickCount();
@@ -918,6 +1856,14 @@ static void ctrlTask(void*) {
     if (dt < 0.0008f) dt = 0.0008f;
     if (dt > 0.0200f) dt = 0.0200f;
 
+    if(stopPending) { disarm(0); stopPending=false; }
+    const uint32_t us=lrintf(dt*1.e6f);
+    if(imuOK && !calibrating && !zeroReq && millis()-g_zeroMs>100) {
+      if(us>maxPeriod) maxPeriod=us;
+      if(us>5000) longPeriods++;
+      if(us>4000) g_wakeLongCnt++;   // v12.10: gap BETWEEN ticks (wake latency / blocking outside controlStep)
+    }
+    if (g_armed && dt>=0.0200f) disarm(F_SENSOR_TIME);
     controlStep(dt);
 
     hzAcc++;
@@ -926,1058 +1872,777 @@ static void ctrlTask(void*) {
       hzAcc = 0;
       hzT0 = now;
     }
+    // Skip missed deadlines after calibration instead of replaying hundreds of frames.
+    if (xTaskGetTickCount()-last > period*2) last=xTaskGetTickCount();
     vTaskDelayUntil(&last, period);
   }
 }
 
 // ---------------------------------------------------------------- 页面
 static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
-<html lang="zh-CN"><head>
+<html lang="zh-CN">
+<head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<meta name="theme-color" content="#080f17">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="飞控调试">
-<meta name="format-detection" content="telephone=no,email=no,address=no">
-<title>飞控调试台</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>R7i · 飞行台</title>
 <style>
-:root{
-  --bg:#080f17;--card:#0f1a26;--card2:#0a131d;--line:#1a2a3b;--line2:#26405a;
-  --tx:#e4edf9;--dim:#8ba0b8;--dim2:#617d99;
-  --acc:#2fd3c0;--red:#ff5a5f;--amber:#f5b544;--grn:#35e07f;
+*{box-sizing:border-box}body{margin:0;background:#edf1f5;color:#132b40;font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;font-size:14px;--line:#d7e1e8;--blue:#08649c;--green:#08785e;--red:#c43337;--muted:#52687b}
+main,.top{max-width:1200px;margin:auto;padding:0 22px}header{background:#10293e;color:white}.top,.flex,.status,.row,.pills,.badge,.commands{display:flex;align-items:center;gap:12px}.top{min-height:68px;justify-content:space-between}.brand{font:bold 25px Arial;letter-spacing:-.8px}.brand span{color:#68dfc3}.brand i{font-size:12px;letter-spacing:1px;font-style:normal;color:#a0bccf;margin-left:8px}.top .name{font-weight:600;border-left:1px solid #43617a;padding-left:16px}.pills{flex-wrap:wrap;gap:8px}.badge{font-size:13px;padding:7px 12px;border:1px solid #36516b;border-radius:30px;gap:7px}.dot{height:8px;width:8px;background:#ffb756;border-radius:50%}.ok .dot{background:#49e2ae}.bad .dot{background:#ff8982}.status{margin:16px 0;background:#fff;border-radius:14px;border:1px solid var(--line);padding:14px 18px;justify-content:space-between}
+.status strong{font-size:18px}.sub{font-size:13px;color:var(--muted);line-height:1.65}.status .sub{margin-top:4px}.status .lamp{height:38px;width:5px;background:#e3a63b;border-radius:5px;flex-shrink:0}.status.ok .lamp{background:#009975}.status.bad .lamp{background:var(--red)}.status.practice{background:#fff3ce;border-color:#c89b2b}.status.flying{background:#e4f7f1;border-color:#6dcbb0}
+button{font:inherit;font-weight:600;border:1px solid var(--line);background:white;color:#213f58;border-radius:10px;padding:11px 15px;cursor:pointer;touch-action:none;user-select:none;appearance:none;-webkit-tap-highlight-color:transparent}button:disabled{opacity:.48;cursor:default}button:enabled:hover{border-color:#7295af}button:focus-visible{outline:3px solid #51acd7;outline-offset:2px}button.down,button:enabled:active{background:#d5eafa;color:var(--blue);box-shadow:inset 0 0 0 2px var(--blue)}
+#stop,#stop:active{font-size:17px;flex-shrink:0;padding:14px 24px;min-width:184px;color:white;background:#c83139;border-color:transparent}#stop:enabled:hover{background:#ad1a28}kbd{font:600 13px Consolas,monospace;border:1px solid #bdd0dc;border-bottom-width:2px;border-radius:5px;padding:3px 6px;display:inline-block;min-width:25px;color:#415f76;background:#f7fafe}#stop kbd{font-size:12px;background:#a8242e;color:white;border-color:#df737e;margin-left:10px}
+.grid{display:grid;grid-template-columns:1.16fr 1fr .83fr;gap:14px}.card{background:white;border:1px solid var(--line);border-radius:16px;min-width:0;overflow:hidden;padding:18px;box-shadow:0 4px 10px #10293e04}h2{font-size:16px;margin:0;letter-spacing:.3px}.row{justify-content:space-between}.mono,.num,.motor b{font-family:Consolas,"SFMono-Regular",monospace;font-variant-numeric:tabular-nums}.tiny{font-size:12px;color:#607688}.pill{font-size:12px;background:#ecf3f7;color:#395a71;border-radius:6px;padding:5px 8px}.instruments{display:flex;flex-direction:column;justify-content:space-between}.sky{margin:14px 0 10px;border-radius:12px;background:#122c41;position:relative;overflow:hidden}.sky svg{display:block;width:100%;max-height:235px}.sky .axis{position:absolute;top:12px;color:#bed3e1;font:12px Consolas;left:12px}.sky .axis.r{left:auto;right:12px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.stats>div{border-right:1px solid var(--line);padding-left:6px}.stats>div:last-child{border:0}.num{font-size:23px;font-weight:bold;letter-spacing:-1px;margin-top:5px}.num small{font-size:12px;margin-left:3px;color:#73899b}
+.motors{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:14px}.motor{padding:9px 11px;background:#f2f6f9;border-radius:9px;position:relative;overflow:hidden;font-size:12px}.motor b{font-size:16px}.motor i{display:block;position:absolute;bottom:0;left:0;height:3px;background:#108e84;width:0}.motor span{color:#486379}.commands{flex-direction:column;gap:10px;align-items:stretch}.commands .row{margin-bottom:3px}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.pad button{padding:10px 0;font-size:14px;line-height:1.6}.pad button kbd{margin-bottom:4px}.pad .center{display:flex;align-items:center;justify-content:center;background:#f0f5f8;border:1px solid #e7eef2;border-radius:12px;color:#678196;font-size:11px;flex-direction:column}.center svg{width:36px;height:42px;margin-bottom:3px}.hint{padding:10px 12px;background:#f3f7fa;border-radius:9px;font-size:12px;color:#4b667c;line-height:1.65}.commands .hint{margin-top:auto}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}.pair button{font-size:13px;padding:10px 4px}.unlock{margin-top:2px;background:#08649c;color:white;border:0;position:relative;overflow:hidden;font-size:16px;min-height:50px}.unlock:disabled{background:#dfe7ed;color:#6a7f91;opacity:1}.unlock:enabled:active{background:#0a5789;color:#fff}.unlock::after{content:"";position:absolute;bottom:0;left:0;background:#68e3bd;height:5px;width:var(--hold,0%)}
+.power{display:flex;flex-direction:column;gap:15px}.gauge{display:flex;align-items:stretch;gap:15px;flex:1;min-height:225px}.track{position:relative;flex:0 0 28px;border-radius:8px;background:#e6eef3;overflow:hidden;margin-left:4px}.track i{position:absolute;background:#1483b5;bottom:0;width:100%;left:0}.track span{position:absolute;inset:0;background:repeating-linear-gradient(0deg,transparent 0 calc(10% - 2px),white calc(10% - 2px) 10%)}.track b{position:absolute;left:0;right:0;height:4px;bottom:0;background:#00ba82}.gkeys{flex:1;display:flex;flex-direction:column;gap:9px}.gkeys button{flex:1;background:#f6f9fb;min-height:58px}.gkeys button.down{background:#dbf0ff}.gkeys kbd{margin-right:6px}.gkeys .read{font:bold 44px/1.15 Consolas;text-align:center;letter-spacing:-3px}.read small{font-size:22px}.gkeys .sub{text-align:center;font-size:12px}.gkeys .sub span{color:#008465;font-weight:bold}.power .hint{margin-top:auto}.foot{margin:14px 0;display:grid;grid-template-columns:repeat(5,1fr);gap:8px}.foot b{display:block;font-size:15px;margin-top:5px}.fine{margin-bottom:16px;color:#51697b;line-height:1.65;font-size:12px}.fine a{color:var(--blue)}#fault{font-weight:600;color:#b1172b}#fault:empty{display:none}
+@media(max-width:950px){.grid{grid-template-columns:1fr .85fr}.instruments{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:12px}.instruments>.row{grid-column:1/-1}.sky{grid-row:2/4;margin:0}.sky svg{height:200px}.stats,.motors{align-self:center;margin:0}.foot{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:650px){.top,main{padding:0 10px}.name,.brand i,.badge:nth-child(2){display:none}.top{min-height:54px}.top .badge{padding:6px 8px}.status{padding:10px;position:sticky;top:4px;z-index:4;margin:8px 0;gap:6px;box-shadow:0 2px 8px #10293e15}.status .lamp{display:none}.status strong{font-size:14px}.status .sub{font-size:11px}.status #stop{min-width:78px;padding:14px 8px}.status kbd{display:none}.grid{grid-template-columns:1.35fr 1fr;gap:7px}.card{padding:10px;border-radius:12px}.grid h2{font-size:14px}.pill{font-size:10px;padding:3px 4px}.instruments{gap:8px;grid-template-columns:1fr 1.15fr}.sky{grid-row:2}.sky svg{height:98px}.sky .axis{display:none}.motors{grid-column:1/-1;grid-template-columns:repeat(4,1fr);gap:4px}.motor{padding:6px}.motor .row{flex-direction:column;align-items:start;gap:2px}.motor b{font-size:13px}.motor span{font-size:10px}.num{font-size:15px}.stats{display:flex;flex-direction:column;gap:5px}.stats>div{display:flex;justify-content:space-between;border:0;align-items:center}.stats .num{margin:0}.pad{gap:5px}.pad button,.pair button{font-size:12px}.pad button kbd,.gkeys button kbd{display:none}.pad button{padding:15px 0}.pad .center svg{width:23px;height:26px}.hint{font-size:11px;padding:6px}.gauge{gap:6px;min-height:156px}.track{flex-basis:14px;margin-left:0}.gkeys .read{font-size:30px}.gkeys button{font-size:12px;padding:8px 2px}.power{gap:8px}.power .row,.commands .row{gap:4px}.commands{gap:8px}.unlock{font-size:13px;padding:12px 2px}.foot{grid-template-columns:repeat(2,1fr);margin:8px 0}.foot b{font-size:13px}.tiny{font-size:11px}.pair{gap:4px}.pills{gap:4px}.gkeys .sub{font-size:10px}}
+
+@media(min-width:951px){
+  body{font-size:13px}
+  main,.top{max-width:1680px;padding:0 14px}
+  .top{min-height:48px}
+  .brand{font-size:21px}
+  .badge{font-size:12px;padding:4px 10px}
+  .status{margin:8px 0;padding:8px 14px;border-radius:11px}
+  .status strong{font-size:15px}
+  .status .lamp{height:28px}
+  #stop,#stop:active{font-size:15px;padding:9px 18px;min-width:140px}
+  .grid{grid-template-columns:1.25fr 1fr .95fr .82fr;gap:10px;align-items:stretch}
+  .card{padding:12px;border-radius:12px}
+  h2{font-size:14px}
+  .sky{margin:8px 0 6px}
+  .sky svg{max-height:165px}
+  .num{font-size:19px;margin-top:2px}
+  .motors{margin-top:8px;gap:6px}
+  .motor{padding:6px 8px}
+  .motor b{font-size:14px}
+  .pad{gap:6px}
+  .pad button{padding:7px 0;font-size:13px;line-height:1.35}
+  .pad button kbd{margin-bottom:2px;font-size:11px;padding:2px 5px}
+  .center svg{width:28px;height:32px}
+  .hint{padding:7px 9px;font-size:11px;line-height:1.45}
+  .pair button{padding:7px 4px;font-size:12px}
+  .unlock{min-height:40px;font-size:14px;padding:8px 10px}
+  .power{gap:8px}
+  .gauge{min-height:150px;gap:10px}
+  .gkeys button{min-height:40px;padding:6px}
+  .gkeys .read{font-size:34px}
+  .foot{margin:8px 0;padding:8px 14px}
+  .foot b{font-size:13px;margin-top:2px}
+  .fine{margin:4px 0 6px;font-size:11px;line-height:1.4}
+  #fpvCard{display:flex;flex-direction:column;margin-top:0!important}
+  #fpvWrap{flex:1;min-height:220px!important}
+  #fpvImg{max-height:360px!important;width:100%;height:100%}
 }
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;padding:0;height:100%;overflow:hidden;overscroll-behavior:none;background:var(--bg);color:var(--tx)}
-body{font:15px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
- -webkit-font-smoothing:antialiased;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
-#app{display:flex;flex-direction:column;height:100vh;height:100dvh;max-width:560px;margin:0 auto;position:relative}
-
-/* ---------- 顶栏 ---------- */
-header{flex:none;display:flex;align-items:center;gap:7px;min-height:50px;
- padding:calc(env(safe-area-inset-top) + 6px) 12px 6px;background:#0a131d;border-bottom:1px solid var(--line)}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--grn);box-shadow:0 0 8px var(--grn);flex:none;transition:background .2s}
-.dot.off{background:var(--red);box-shadow:0 0 8px var(--red)}
-#vb{font:600 14px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:-.02em}
-.pill{font-size:11px;font-weight:600;padding:3px 9px;border-radius:20px;background:#16232f;color:var(--dim);white-space:nowrap}
-.pill.ok{background:rgba(53,224,127,.16);color:#6ef0a8}
-.pill.warn{background:rgba(245,181,68,.16);color:#ffcd75}
-.pill.err{background:rgba(255,90,95,.16);color:#ff9aa0}
-.grow{flex:1}
-#hz{font:11px ui-monospace,Menlo,monospace;color:var(--dim2)}
-.stopbtn{flex:none;height:38px;min-width:66px;padding:0 12px;border-radius:10px;border:1px solid #ff8f94;
- background:linear-gradient(180deg,#e8545b,#c0333a);color:#fff;font:800 14px/1 inherit;letter-spacing:.06em}
-.stopbtn:active{transform:scale(.96)}
-.linkbtn{flex:none;height:38px;padding:0 12px;border-radius:10px;border:1px solid var(--line2);
- background:#16232f;color:var(--acc);font:700 12.5px/1 inherit}
-
-.banner{flex:none;padding:8px 13px;font-size:12.5px;font-weight:600;
- background:rgba(255,90,95,.14);color:#ff9aa0;border-bottom:1px solid rgba(255,90,95,.25);text-align:center}
-.banner[hidden]{display:none}
-.banner.warn{background:rgba(245,181,68,.13);color:#ffcd75;border-bottom-color:rgba(245,181,68,.25)}
-
-/* ---------- 内容 ---------- */
-main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:10px 12px 18px;scrollbar-width:none}
-main::-webkit-scrollbar{display:none}
-.pane{display:none}
-.pane.on{display:block}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:9px}
-.ctitle{display:flex;align-items:center;gap:8px;font-size:11.5px;font-weight:700;color:var(--dim2);letter-spacing:.05em;margin-bottom:9px}
-.ctitle .tag{margin-left:auto;font-weight:600;color:var(--dim);letter-spacing:0;font-size:11px}
-.hint{font-size:11.5px;line-height:1.75;color:var(--dim2);margin-top:9px}
-.hint b{color:#b9cde0;font-weight:600}
-.hint i{color:var(--amber);font-style:normal}
-
-/* 姿态球 */
-.att{display:flex;gap:13px;align-items:center}
-.ahi{position:relative;width:124px;height:124px;flex:none;border-radius:50%;overflow:hidden;
- border:1px solid #2a4258;background:#0c1622;box-shadow:inset 0 0 18px rgba(0,0,0,.55)}
-.band{position:absolute;left:-70%;top:-70%;width:240%;height:240%;
- background:linear-gradient(180deg,#1d4062 0%,#183450 49.55%,#e9f4f3 49.55%,#e9f4f3 50.45%,#6d4a2b 50.45%,#553920 100%);
- will-change:transform}
-.ahi::before,.ahi::after{content:'';position:absolute;left:50%;top:50%;background:var(--amber);border-radius:2px;z-index:2}
-.ahi::before{width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%}
-.ahi::after{width:68px;height:2px;margin:-1px 0 0 -34px;opacity:.85}
-.attn{flex:1;min-width:0}
-.arow{display:flex;align-items:baseline;gap:6px;padding:2px 0}
-.arow span{font-size:11.5px;color:var(--dim2);width:46px;flex:none}
-.arow b{font:600 22px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:-.03em}
-.arow i{font-style:normal;font-size:11px;color:var(--dim2)}
-
-/* 电机输出条 */
-.mrow{display:flex;align-items:center;gap:9px;height:30px}
-.mrow .nm{width:58px;flex:none;font-size:11.5px;color:var(--dim)}
-.mrow .bar{flex:1;height:10px;border-radius:6px;background:#16232f;overflow:hidden}
-.mrow .bar i{display:block;height:100%;width:0;border-radius:6px;
- background:linear-gradient(90deg,#1c8f84,#2fd3c0);transition:width .1s linear}
-.mrow.hot .bar i{background:linear-gradient(90deg,#c98b1e,#f5b544)}
-.mrow .vv{width:42px;flex:none;text-align:right;font:600 12.5px ui-monospace,Menlo,monospace;color:#cfe3f5}
-
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:9px}
-.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
-.mini{display:flex;flex-direction:column;gap:2px;margin:0;padding:10px 12px}
-.mini span{font-size:10.5px;color:var(--dim2)}
-.mini b{font:600 19px/1.2 ui-monospace,Menlo,monospace;letter-spacing:-.02em}
-.cell{background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:6px 8px;display:flex;flex-direction:column;gap:1px}
-.cell span{font-size:10px;color:var(--dim2)}
-.cell b{font:600 13px ui-monospace,Menlo,monospace;color:#cfe3f5}
-
-.log{height:108px;overflow-y:auto;font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:#7d95ad;
- background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:7px 9px;word-break:break-all}
-.log div{margin-bottom:2px}
-.log div.w{color:var(--amber)}
-.log div.e{color:#ff8b90}
-
-/* 通用按钮 */
-button{font:inherit;border:0;background:none;color:inherit;cursor:pointer;touch-action:manipulation}
-.btn{display:flex;align-items:center;justify-content:center;width:100%;min-height:46px;border-radius:11px;
- border:1px solid var(--line2);background:#16232f;color:#d5e2f2;font-size:14px;font-weight:700;
- transition:background .12s,border-color .12s,transform .06s}
-.btn:active{transform:scale(.98)}
-.btn:disabled{opacity:.38}
-.btn.ghost{background:#111c28;color:#9fb2c9}
-.btn.acc{border-color:#2fd3c0;background:#0f3238;color:#d6fffa}
-.btn.red{border-color:#ff8f94;background:linear-gradient(180deg,#e8545b,#c0333a);color:#fff}
-.btn.warn{border-color:#f7c76a;background:linear-gradient(180deg,#f2b544,#d99521);color:#20160a}
-.btn.wide{margin-bottom:9px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.three{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
-
-/* 电机测试卡 */
-.mgrid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:9px}
-.mcard{position:relative;overflow:hidden;height:76px;border-radius:14px;border:1px solid var(--line);
- background:var(--card);display:flex;flex-direction:column;align-items:flex-start;justify-content:center;
- gap:2px;padding:0 14px;transition:border-color .12s}
-.mcard b{font:800 19px/1 ui-monospace,Menlo,monospace;color:var(--tx)}
-.mcard span{font-size:11.5px;color:var(--dim2)}
-.mcard em{position:absolute;right:13px;bottom:10px;font:600 13px/1 ui-monospace,Menlo,monospace;
- font-style:normal;color:var(--dim2)}
-.mcard .pp{position:absolute;left:0;bottom:0;height:3px;width:0;background:var(--acc);transition:none}
-.mcard:active{border-color:var(--acc)}
-.mcard:disabled{opacity:.4}
-.mcard.dis{border-style:dashed}
-
-/* 力度 chip */
-.chips{display:flex;gap:7px}
-.chips button{flex:1;min-height:42px;border-radius:10px;border:1px solid var(--line2);
- background:#111c28;color:var(--dim);font:700 13px/1 inherit}
-.chips button.on{border-color:var(--acc);background:rgba(47,211,192,.13);color:#a8f7ee}
-
-/* 滑杆 */
-input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:44px;background:transparent;
- margin:0;touch-action:none;display:block}
-input[type=range]::-webkit-slider-runnable-track{height:12px;border-radius:7px;background:#1b2a3b}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:34px;height:34px;margin-top:-11px;
- border-radius:50%;background:var(--acc);border:3px solid #08121b;box-shadow:0 0 0 1px var(--acc),0 2px 8px rgba(0,0,0,.5)}
-input[type=range]::-moz-range-track{height:12px;border-radius:7px;background:#1b2a3b}
-input[type=range]::-moz-range-thumb{width:30px;height:30px;border:3px solid #08121b;border-radius:50%;background:var(--acc)}
-input[type=range]:disabled::-webkit-slider-thumb{background:#3b4c5e;box-shadow:none}
-input[type=range]:disabled{opacity:.5}
-
-.big{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
-.big b{font:700 34px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--acc);letter-spacing:-.04em}
-.big span{font-size:12px;color:var(--dim2)}
-
-/* 解锁键 */
-.armbtn{position:relative;overflow:hidden;width:100%;height:64px;margin-bottom:9px;border-radius:16px;
- border:1px solid #2c7f56;background:linear-gradient(180deg,#2bbd74,#17925a);color:#04180e;
- font-size:16.5px;font-weight:800;letter-spacing:.02em}
-.armbtn span{position:relative;z-index:2}
-.armbtn .fill{position:absolute;left:0;top:0;bottom:0;width:0;background:rgba(255,255,255,.3)}
-.armbtn.hold .fill{width:100%;transition:width .8s linear}
-.armbtn.on{border-color:#ff8f94;background:linear-gradient(180deg,#e8545b,#c0333a);color:#fff}
-.armbtn:disabled{opacity:.45}
-
-/* 摇杆 */
-.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;touch-action:none}
-.pad button{height:58px;border-radius:13px;border:1px solid var(--line2);background:#16232f;
- color:#d5e2f2;font-size:19px;font-weight:700;touch-action:none}
-.pad button.on{border-color:var(--amber);background:rgba(245,181,68,.22);color:#ffd48a}
-.pad .mid{font-size:12px;font-weight:600;color:var(--dim);border-style:dashed}
-.pad .sp{visibility:hidden}
-
-/* 参数行 */
-.pr{display:flex;align-items:center;gap:8px;height:46px}
-.pr>span{flex:1;font-size:13px;color:var(--dim);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pr .stp{width:44px;height:44px;flex:none;border-radius:11px;border:1px solid var(--line2);
- background:#16232f;color:var(--tx);font:700 20px/1 system-ui}
-.pr .stp:active{background:#1d3346;border-color:var(--acc)}
-.pr input{width:78px;height:38px;flex:none;text-align:center;background:var(--card2);color:#dff0ff;
- border:1px solid var(--line2);border-radius:9px;font:700 16px ui-monospace,Menlo,monospace;
- -moz-appearance:textfield}
-.pr input::-webkit-outer-spin-button,.pr input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-.pr input:focus{outline:none;border-color:var(--acc)}
-.sgrow{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
-.sg{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;height:58px;
- border-radius:11px;border:1px solid var(--line2);background:#111c28;color:var(--dim2);font-size:11px}
-.sg b{font:700 13px/1 inherit;color:#cfe3f5}
-.sg.neg{border-color:var(--amber);background:rgba(245,181,68,.12)}
-.sg.neg b{color:#ffd48a}
-
-details{margin-top:2px}
-summary{list-style:none;cursor:pointer;font-size:12px;color:var(--dim2);padding:4px 0}
-summary::-webkit-details-marker{display:none}
-summary::before{content:"▸ ";color:var(--acc)}
-details[open] summary::before{content:"▾ "}
-.mono{font:11px/1.8 ui-monospace,Menlo,monospace;color:#8ba0b8;white-space:pre-wrap}
-
-/* ---------- 底部导航 ---------- */
-nav{flex:none;display:flex;gap:5px;padding:6px 8px calc(env(safe-area-inset-bottom) + 6px);
- background:#0a131d;border-top:1px solid var(--line)}
-.tab{flex:1;height:50px;border-radius:12px;display:flex;flex-direction:column;align-items:center;
- justify-content:center;gap:3px;color:var(--dim2);font-size:10.5px;font-weight:600;position:relative}
-.tab svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.7;
- stroke-linecap:round;stroke-linejoin:round}
-.tab.on{color:var(--acc);background:rgba(47,211,192,.1)}
-.tab.on::before{content:'';position:absolute;top:0;left:50%;width:22px;height:2px;margin-left:-11px;
- border-radius:2px;background:var(--acc)}
-
-/* ---------- 提示 ---------- */
-.toast{position:absolute;left:50%;bottom:calc(76px + env(safe-area-inset-bottom));transform:translate(-50%,10px);
- max-width:88%;padding:11px 18px;border-radius:12px;background:#1d3346;border:1px solid var(--line2);
- color:#e4edf9;font-size:13.5px;font-weight:600;text-align:center;opacity:0;pointer-events:none;
- transition:opacity .18s,transform .18s;z-index:50}
-.toast.on{opacity:1;transform:translate(-50%,0)}
-.toast.warn{background:#3a2a14;border-color:#7c5a1f;color:#ffd48a}
-.toast.err{background:#3a1a20;border-color:#6b2b34;color:#ff9aa0}
-</style></head><body>
-<div id="app">
-
-<header>
-  <span class="dot off" id="dot"></span>
-  <b id="vb">--</b>
-  <span class="pill" id="md">待机</span>
-  <span class="grow"></span>
-  <span id="hz">--</span>
-  <button class="linkbtn" id="link" hidden>连接</button>
-  <button class="stopbtn" id="stop">停止</button>
-</header>
-<div id="r7iCamBox" style="background:#0d1624;border-bottom:1px solid #1e2d45;padding:6px 10px;text-align:center">
-  <div style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;font-size:12px">
-    <b style="color:#38bdf8">OV2640 图传</b>
-    <button type="button" id="fpvToggle" onclick="r7iFpvToggle()" style="padding:2px 8px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">暂停</button>
-    <button type="button" onclick="r7iFpvCfg('qvga',15)" style="padding:2px 6px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">QVGA</button>
-    <button type="button" onclick="r7iFpvCfg('cif',15)" style="padding:2px 6px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">CIF</button>
-    <button type="button" onclick="r7iFpvCfg('vga',18)" style="padding:2px 6px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">VGA</button>
-    <button type="button" onclick="window.open('/api/cam/jpg')" style="padding:2px 6px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">抓拍</button>
-  </div>
-  <img id="r7iFpv" style="max-width:100%;max-height:34vh;border-radius:6px;background:#000;display:block;margin:0 auto">
+/* v11.0 sensor deck */
+.deck{margin:10px 0;display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;font:11px/1.35 Consolas,monospace}
+.deck div{background:#f2f6f9;border-radius:8px;padding:6px 8px;min-width:0;overflow:hidden}
+.deck b{display:block;font-size:13px;color:#10293e;margin-top:3px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:950px){.deck{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:650px){.deck{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* v11.1 charts */
+.charts canvas{box-shadow:inset 0 0 0 1px #e3edf3}
+/* v12.0 one-page compact console (single viewport, no scroll) */
+html,body{height:100%}
+body{overflow:hidden}
+.backdrop,body::before{display:none!important}
+main{height:calc(100vh - 54px);max-width:1600px;margin:0 auto;padding:4px 10px 6px;display:flex;flex-direction:column;gap:6px;overflow:hidden}
+.status{margin:0;padding:6px 10px;min-height:0;border-radius:10px}
+.status strong{font-size:14px}.status .sub{font-size:11px}
+.grid{flex:1 1 46%;min-height:0;display:grid;grid-template-columns:1.05fr 1.05fr .95fr .95fr;grid-template-rows:minmax(0,1fr);gap:6px}
+.grid>*{min-height:0;min-width:0;overflow:hidden}
+.card{padding:6px 8px;border-radius:10px}
+.card h2{font-size:12px;margin:0}
+#fpvCard{display:flex;flex-direction:column}
+#fpvWrap{min-height:0!important;height:100%;flex:1;margin-top:2px!important}
+#fpvImg{max-height:100%!important;max-width:100%;height:auto}
+.instruments{gap:4px}
+.sky{margin:0;flex:1;min-height:0}.sky svg{height:100%;max-height:120px}
+.stats{margin:0;gap:2px}.stats .num{font-size:14px}
+.motors{margin-top:4px;gap:4px}.motor{padding:3px 4px}.motor b{font-size:11px}
+.commands{gap:4px}
+.commands .row{margin:0}
+.commands .pad{gap:3px}
+.commands .pad button{padding:3px 0;font-size:10px;line-height:1.15;min-height:0}
+.commands .pad button kbd,.commands .pad .center svg{display:none}
+.commands .center{font-size:9px}
+.commands .hint,.power .hint{display:none}
+.power{gap:4px}
+.gauge{min-height:0!important;gap:6px;flex:1}
+.gkeys{gap:3px}.gkeys button{min-height:0!important;padding:3px;font-size:10px}.gkeys button kbd{display:none}
+.gkeys .read{font-size:22px}.gkeys .sub{font-size:9px}
+.pair button{padding:3px 4px;font-size:10px}.unlock{min-height:0!important;padding:4px;font-size:11px}
+.foot,.fine{display:none!important}
+.deck{margin:0;gap:4px;grid-template-columns:repeat(8,minmax(0,1fr));font-size:9px;flex:0 0 auto}
+.deck div{padding:2px 4px;border-radius:6px}.deck b{font-size:10px;margin-top:0}
+.charts{flex:1 1 40%;min-height:0;display:grid;grid-template-columns:1.35fr 1fr;grid-template-rows:auto 14px 1fr;gap:2px 8px;padding:6px 8px}
+.charts .row{margin:0;grid-row:1}
+.charts .row:nth-of-type(2){grid-column:2;grid-row:1;margin-left:0}
+#trend{grid-column:1;grid-row:2/4;width:100%!important;height:100%!important;min-height:0}
+#trail{grid-column:2;grid-row:2/4;width:100%!important;height:100%!important;max-width:none!important;min-height:0}
+#charts{overflow:hidden}
+#banner{position:fixed;top:54px;left:0;right:0;z-index:99;display:none;background:#c81e1e;color:#fff;font:700 20px/1.4 "Microsoft YaHei UI","Microsoft YaHei",sans-serif;text-align:center;padding:10px 14px;box-shadow:0 4px 16px rgba(0,0,0,.4);letter-spacing:.5px}
+#hud{position:absolute;inset:0;pointer-events:none;font:700 12px Consolas,monospace;color:#eaffff;text-shadow:0 1px 2px #000,0 0 6px rgba(0,0,0,.85)}
+#hud .hudCross{position:absolute;left:50%;top:50%;width:28px;height:28px;margin:-14px 0 0 -14px;border:1px solid rgba(120,255,190,.9);border-radius:50%}
+#hud .hudCross:before,#hud .hudCross:after{content:"";position:absolute;background:rgba(120,255,190,.9)}
+#hud .hudCross:before{left:50%;top:-8px;width:1px;height:44px;margin-left:-.5px}
+#hud .hudCross:after{top:50%;left:-8px;height:1px;width:44px;margin-top:-.5px}
+#hud .hudAlt{position:absolute;left:8px;top:6px;font-size:15px}
+#hud .hudBat{position:absolute;right:8px;top:6px;font-size:15px}
+#hud .hudWarn{position:absolute;left:50%;bottom:8px;transform:translateX(-50%);background:rgba(200,30,30,.88);padding:2px 8px;border-radius:6px;display:none;font-size:13px;white-space:nowrap}
+.arch{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:8px;min-height:0}
+.arch .tiny{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arch select{font-size:11px;padding:2px 4px;max-width:260px;border-radius:6px;border:1px solid #b9cad6;background:#fff;color:#1f3a52}
+.arch button{font-size:11px;padding:3px 8px}
+@media(max-width:950px){.grid{grid-template-columns:1.2fr 1fr;grid-template-rows:1fr 1fr}.deck{grid-template-columns:repeat(4,minmax(0,1fr))}.charts{grid-template-columns:1fr}.charts .row:nth-of-type(2){grid-column:1;grid-row:1}}
+</style></head>
+<body><div id="idban" style="display:none;position:fixed;top:0;left:0;right:0;z-index:9999;background:#6d28d9;color:#fff;font:700 20px system-ui;text-align:center;padding:8px 4px"></div>
+<header><div class="top"><div class="flex"><div class="brand">R7<span>i</span><i>G6</i></div><div class="name">飞行控制台</div></div>
+<div class="pills"><div class="badge" id="link"><i class="dot"></i><span id="linkText">连接中</span></div><div class="badge mono" id="hz">— Hz</div><div class="badge mono" id="vb">— V</div></div></div></header>
+<div id="banner" role="alert" aria-live="assertive"></div>
+<main>
+<section class="status" id="status"><div class="flex"><i class="lamp"></i><div aria-live="polite"><strong id="headline">正在读取飞控</strong><div class="sub" id="info">未解锁，等待实时回传</div><div id="fault"></div></div></div><button id="stop">■ 急停 <kbd>空格</kbd></button></section>
+<div class="grid">
+<section class="card" id="fpvCard">
+<div class="row"><h2>实时图传 · FPV</h2><div class="row" style="gap:6px"><span class="tiny" id="fpvSt">图传连接中</span><button id="fpvToggle" style="font-size:12px;padding:4px 9px">关闭</button><button onclick="window.open('/cam')" style="font-size:12px;padding:4px 9px">全屏</button></div></div>
+<div id="fpvWrap" style="margin-top:8px;background:#09111d;border-radius:10px;overflow:hidden;min-height:140px;display:flex;align-items:center;justify-content:center;position:relative"><img id="fpvImg" style="max-width:100%;max-height:260px;object-fit:contain;display:block" alt="R7i FPV"><div id="hud" aria-hidden="true"><div class="hudCross"></div><div class="hudAlt" id="hudAlt">—</div><div class="hudBat" id="hudBat">— V</div><div class="hudWarn" id="hudWarn"></div></div></div>
+</section>
+<section class="card instruments">
+<div class="row"><h2>实时姿态</h2><span class="pill" id="imu">等待 IMU</span></div>
+<div class="sky">
+<svg viewBox="0 0 330 224" role="img" aria-label="姿态仪">
+<defs><clipPath id="scope"><circle cx="165" cy="112" r="93"/></clipPath></defs>
+<circle cx="165" cy="112" r="101" stroke="#49657a" fill="#0c2334"/><g clip-path="url(#scope)"><g id="horizon">
+<rect x="-110" y="-230" width="550" height="342" fill="#237ca3"/><rect x="-110" y="112" width="550" height="342" fill="#725d50"/>
+<path d="M-100 112H430" stroke="#e2f2fb" stroke-width="2"/><g stroke="#e2f2fb" stroke-width="1.3"><path d="M138 82h54m-41 15h28m-41 45h54m-41 -15h28m-41 -75h54m-41 15h28m-41 105h54m-41 -15h28"/></g>
+<g fill="#edf8ff" font-family="Consolas" font-size="10" text-anchor="end"><text x="133" y="85">10</text><text x="133" y="55">20</text><text x="133" y="145">10</text><text x="133" y="175">20</text></g>
+</g></g>
+<path d="M165 23l-6 10h12Z" fill="#fff"/><path d="M85 112h44l10 9m106-9h-44l-10 9m-40-9h9l5-5 5 5h9" fill="none" stroke="#ffdf6f" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+</svg><span class="axis">ROLL</span><span class="axis r">PITCH</span></div>
+<div class="stats"><div><span class="tiny">横滚</span><div class="num" id="roll">—</div></div><div><span class="tiny">俯仰</span><div class="num" id="pitch">—</div></div><div><span class="tiny">偏航速率</span><div class="num" id="yaw">—</div></div></div>
+<div><div class="motors" id="motors"></div>
+<div class="row" style="margin-top:10px"><span class="tiny" id="sleepInfo">停稳 45 秒后静默待机</span><button id="sleep" style="font-size:13px;padding:7px 10px" disabled>立即静默</button></div></div>
+</section>
+<section class="card commands">
+<div class="row"><h2>方向控制</h2><span class="pill">松开回正</span></div>
+<div class="pad">
+<button data-key="KeyQ"><kbd>Q</kbd><br>左转</button><button data-key="KeyW"><kbd>W</kbd><br>前进</button><button data-key="KeyE"><kbd>E</kbd><br>右转</button>
+<button data-key="KeyA"><kbd>A</kbd><br>向左</button><div class="center"><svg viewBox="0 0 40 44"><path d="M20 2L36 39 20 31 4 39Z" fill="#137a99"/><path d="M20 9v19" stroke="white" stroke-width="2"/></svg>机头</div><button data-key="KeyD"><kbd>D</kbd><br>向右</button>
+<span></span><button data-key="KeyS"><kbd>S</kbd><br>后退</button>
 </div>
-<script>
-(function(){
-  var on=true, img=document.getElementById('r7iFpv'), btn=document.getElementById('fpvToggle');
-  function url(){return 'http://'+location.hostname+':81/stream?t='+Date.now();}
-  function start(){if(!on)return; img.style.display='block'; img.src=url();}
-  img.onerror=function(){if(on)setTimeout(start,600);};
-  window.r7iFpvToggle=function(){on=!on; btn.textContent=on?'暂停':'开启'; if(on)start(); else{img.src='';img.style.display='none';}};
-  window.r7iFpvCfg=function(sz,q){fetch('/api/cam/config?size='+sz+'&q='+q);};
-  start();
-})();
-</script>
-
-<div class="banner" id="offline">连接中…</div>
-<div class="banner warn" id="fault" hidden></div>
-
-<main id="main">
-
-<!-- ================= 状态 ================= -->
-<section class="pane on" id="p-att">
-  <div class="card att">
-    <div class="ahi"><div class="band" id="band"></div></div>
-    <div class="attn">
-      <div class="arow"><span>横滚</span><b id="nR">0.0</b><i>°</i></div>
-      <div class="arow"><span>俯仰</span><b id="nP">0.0</b><i>°</i></div>
-      <div class="arow"><span>偏航</span><b id="nY">0</b><i>°</i></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="ctitle">电机输出 <span class="tag" id="mtag">‰</span></div>
-    <div id="mots"></div>
-  </div>
-
-  <div class="grid2">
-    <div class="card mini"><span>电池</span><b id="vbb">--</b></div>
-    <div class="card mini"><span>环频</span><b id="hzb">--</b></div>
-  </div>
-
-  <div class="card">
-    <div class="ctitle">IMU 原始</div>
-    <div class="grid3">
-      <div class="cell"><span>陀螺 X</span><b id="gx">0.0</b></div>
-      <div class="cell"><span>陀螺 Y</span><b id="gy">0.0</b></div>
-      <div class="cell"><span>陀螺 Z</span><b id="gz">0.0</b></div>
-      <div class="cell"><span>加计 X</span><b id="ax">0.00</b></div>
-      <div class="cell"><span>加计 Y</span><b id="ay">0.00</b></div>
-      <div class="cell"><span>加计 Z</span><b id="az">0.00</b></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="ctitle">日志 <span class="tag" id="clr" style="color:#2fd3c0">清空</span></div>
-    <div class="log" id="log"></div>
-  </div>
+<div class="hint" id="directions">方向以机头为准。横滚、俯仰自动回平，偏航控制转速。松键后仍可能漂移。</div>
+<div class="pair"><button id="practice">练习按键</button><button id="zero" disabled>重校零偏</button></div>
+<button id="arm" class="unlock" disabled>长按 Enter（或本按钮）1 秒解锁</button>
 </section>
-
-<!-- ================= 电机 ================= -->
-<section class="pane" id="p-mot">
-  <div class="card">
-    <div class="ctitle">测试力度 <span class="tag" id="pwrt">15% · 1.5 秒</span></div>
-    <div class="chips" id="pwr">
-      <button data-v="100">10%</button>
-      <button data-v="200" class="on">20%</button>
-      <button data-v="350">35%</button>
-      <button data-v="500">50%</button>
-      <button data-v="750">75%</button>
-      <button data-v="1000">100%</button>
-    </div>
-  </div>
-
-  <div class="mgrid">
-    <button class="mcard" data-i="0" data-need-disarm><b>M1</b><span>前左</span><em id="mo0">0</em><i class="pp"></i></button>
-    <button class="mcard" data-i="1" data-need-disarm><b>M2</b><span>前右</span><em id="mo1">0</em><i class="pp"></i></button>
-    <button class="mcard" data-i="2" data-need-disarm><b>M3</b><span>后左</span><em id="mo2">0</em><i class="pp"></i></button>
-    <button class="mcard" data-i="3" data-need-disarm><b>M4</b><span>后右</span><em id="mo3">0</em><i class="pp"></i></button>
-  </div>
-
-  <button class="btn acc wide" data-i="-1" data-need-disarm id="jall">四路同开 1.5 秒</button>
-
-  <div class="card">
-    <div class="ctitle">起转点测试 · 不锁 <span class="tag" id="sv">0 ‰</span></div>
-    <input type="range" id="spin" min="0" max="1000" step="10" value="0" data-need-disarm>
-    <div class="two">
-      <button class="btn ghost" id="spinStop" data-need-disarm>停</button>
-      <button class="btn ghost" id="spinSave" data-need-disarm>记为怠速</button>
-    </div>
-    <div class="hint">慢慢加，看到<b>四路都能稳定转起来</b>（不是离地）就把这一档记下来。
-    记为怠速后解锁瞬间四路同步慢转；<i>留 0 也完全能飞</i>。</div>
-  </div>
-
-  <div class="card">
-    <div class="ctitle">实时电机转速 (双向 DShot · 6 极对) <span class="tag" id="rpmTag" style="color:#4ade80">0 RPM</span></div>
-    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:6px 0 8px;text-align:center;font:700 13px/1.3 ui-monospace,Menlo,monospace">
-      <div style="background:#0d1624;border:1px solid #1e2d45;border-radius:8px;padding:6px 2px"><div style="font-size:10px;color:#94a3b8">M1</div><div id="rm0" style="color:#4ade80">0</div></div>
-      <div style="background:#0d1624;border:1px solid #1e2d45;border-radius:8px;padding:6px 2px"><div style="font-size:10px;color:#94a3b8">M2</div><div id="rm1" style="color:#38bdf8">0</div></div>
-      <div style="background:#0d1624;border:1px solid #1e2d45;border-radius:8px;padding:6px 2px"><div style="font-size:10px;color:#94a3b8">M3</div><div id="rm2" style="color:#fbbf24">0</div></div>
-      <div style="background:#0d1624;border:1px solid #1e2d45;border-radius:8px;padding:6px 2px"><div style="font-size:10px;color:#94a3b8">M4</div><div id="rm3" style="color:#f472b6">0</div></div>
-    </div>
-    <canvas id="rpmCv" width="320" height="120" style="width:100%;height:120px;background:#080f17;border:1px solid #1e2d45;border-radius:8px;display:block"></canvas>
-    <div class="hint" style="margin-top:6px">绿线 = M1 实时转速 (RPM)，蓝虚线 = 油门 (%)。拖动上方滑块同时轻触加阻力可实时观察转速变化。</div>
-  </div>
-  <script>
-  (function(){
-    var hist=[], maxN=120, cv=document.getElementById('rpmCv'), ctx=cv?cv.getContext('2d'):null;
-    function draw(){
-      if(!ctx)return;
-      var w=cv.width, h=cv.height;
-      ctx.fillStyle='#080f17'; ctx.fillRect(0,0,w,h);
-      var maxR=10000;
-      for(var i=0;i<hist.length;i++) if(hist[i].r>maxR) maxR=Math.ceil(hist[i].r/5000)*5000;
-      ctx.strokeStyle='#1e2d45'; ctx.lineWidth=1;
-      for(var g=1;g<=3;g++){ var y=h-h*g/4; ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(w,y); ctx.stroke(); }
-      ctx.fillStyle='#64748b'; ctx.font='10px monospace';
-      ctx.fillText(maxR+' RPM', 4, 11); ctx.fillText(Math.round(maxR/2)+' RPM', 4, h/2+3);
-      if(hist.length<2)return;
-      // Throttle dashed line (blue)
-      ctx.save(); ctx.setLineDash([3,3]); ctx.strokeStyle='#38bdf8'; ctx.lineWidth=1.2; ctx.beginPath();
-      for(var i=0;i<hist.length;i++){ var x=i*(w/(maxN-1)), y=h-4-(hist[i].t/1000)*(h-10); if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y); }
-      ctx.stroke(); ctx.restore();
-      // M1 RPM solid line (green)
-      ctx.strokeStyle='#4ade80'; ctx.lineWidth=2; ctx.beginPath();
-      for(var i=0;i<hist.length;i++){ var x=i*(w/(maxN-1)), y=h-4-(hist[i].r/maxR)*(h-10); if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y); }
-      ctx.stroke();
-    }
-    setInterval(function(){
-      if(!window._r7iRpmHooked && ctx) draw();
-    }, 500);
-    window._r7iRpmHooked = true;
-    window._r7iRpmUpdate = function(s){
-      if(!s||!s.rpm)return;
-      for(var k=0;k<4;k++){ var el=document.getElementById('rm'+k); if(el)el.textContent=s.rpm[k]; }
-      var maxRpm=Math.max(s.rpm[0]||0,s.rpm[1]||0,s.rpm[2]||0,s.rpm[3]||0);
-      var thr=Math.max((s.d&&s.d[0])||0,(s.d&&s.d[1])||0,(s.d&&s.d[2])||0,(s.d&&s.d[3])||0,s.sp||0);
-      var tg=document.getElementById('rpmTag'); if(tg)tg.textContent=maxRpm+' RPM ('+Math.round(thr/10)+'%)';
-      hist.push({r:maxRpm,t:thr}); if(hist.length>maxN)hist.shift();
-      draw();
-    };
-  })();
-  </script>
-  <div class="card hint" style="margin-bottom:0">
-    <b>接线检查</b><br>
-    ① 每个桨的风都<i>朝下吹</i>（推力向上）<br>
-    ② 对角同向、相邻反向（M1 M4 一组，M2 M3 一组）<br>
-    ③ 四路同开 1.5 秒，机身<i>不该自转</i>
-  </div>
+<section class="card power">
+<div class="row"><h2>高度控制</h2><span class="pill">一键起飞</span></div>
+<div class="gauge"><div class="track"><i id="fill"></i><span></span><b id="actual"></b></div><div class="gkeys">
+<button data-key="ArrowUp"><kbd>↑</kbd>升高</button>
+<div><div class="read"><span id="throttle">0</span><small>cm</small></div><div class="sub">实测高度 <span id="mean">—</span></div></div>
+<button data-key="ArrowDown"><kbd>↓</kbd>降低</button>
+</div></div>
+<div class="pair"><button id="takeoff" style="background:#0a7c5a;color:#fff;border:0" disabled><kbd style="background:#085f45;color:#fff;border-color:#26a67e">Enter</kbd> 一键起飞</button><button id="land" disabled><kbd>L</kbd> 平稳降落</button></div>
+<div class="hint">纯键盘操控：<b>长按 Enter 1 秒</b>解锁 → 再按 <b>Enter</b> 一键起飞 35 cm → <b>↑/↓</b> 调高度 → <b>L</b> 平稳降落 → <b>空格</b>急停。</div>
+<div class="sub" id="ack">等待操控回执</div>
 </section>
-
-<!-- ================= 飞行 ================= -->
-<section class="pane" id="p-fly">
-  <button class="armbtn" id="arm"><i class="fill"></i><span id="armlab">按住 0.8 秒解锁</span></button>
-  <div class="hint" id="armhint" style="margin:-2px 0 10px">油门必须为 0，机身放平（倾角 &lt; 20°）。</div>
-
-  <div class="card">
-    <div class="big"><span>油门</span><b id="tv">0%</b></div>
-    <input type="range" id="thr" min="0" max="100" step="1" value="0" disabled>
-    <div class="three">
-      <button class="btn ghost" id="tm" disabled>− 1%</button>
-      <button class="btn ghost" id="tz" disabled>归零</button>
-      <button class="btn ghost" id="tp" disabled>+ 1%</button>
-    </div>
-    <div class="hint">推过 <b>20%</b> 自稳才介入，低于 20% 四路同步、姿态环不参与。</div>
-  </div>
-
-  <div class="card">
-    <div class="ctitle">杆位 <span class="tag" id="stickt">0.00 / 0.00 / 0.00</span></div>
-    <div class="pad">
-      <button class="sp"></button>
-      <button id="up">▲</button>
-      <button class="sp"></button>
-      <button id="lf">◀</button>
-      <button class="mid" id="ctr">回中</button>
-      <button id="rt">▶</button>
-      <button class="sp"></button>
-      <button id="dn">▼</button>
-      <button class="sp"></button>
-    </div>
-    <div class="two" style="margin-top:8px">
-      <button class="btn ghost" id="yl">↺ 左转</button>
-      <button class="btn ghost" id="yr">↻ 右转</button>
-    </div>
-    <div class="hint">按住生效、松手自动回中。<b>手指滑出按钮也不会卡住</b>。</div>
-  </div>
-
-  <div class="card">
-    <details>
-      <summary>起飞前 5 步（点开看）</summary>
-      <div class="hint">
-        ① 电机检查：四路逐个点，风朝下、对角同向、四路同开不自转<br>
-        ② 端起机身：右滚 roll 变大、抬头 pitch 变大 —— 反了去「参数 · 方向修正」<br>
-        ③ 起转点：找到四路都能稳转的档位（可留 0）<br>
-        ④ 解锁 → 油门 12% 看四路是否一起加速、机身不偏<br>
-        ⑤ 每次加 3%，直到离地 —— 那一刻就是悬停油门<br>
-        <i>关页面 / 切后台 0.9 秒后自动上锁。倾角超 55° 持续 0.4 秒也会自动停。</i>
-      </div>
-    </details>
-  </div>
+</div>
+<section class="card foot">
+<div><span class="tiny">控制模式</span><b id="mode">自稳 · 手动油门</b></div>
+<div><span class="tiny">偏航角速度环</span><b id="yp">—</b></div>
+<div><span class="tiny">向下测距 · 仅监测</span><b id="tof">—</b></div>
+<div><span class="tiny">光流 · 仅监测</span><b id="flow">—</b></div>
+<div><span class="tiny">黑匣子 · 逐帧循环记录</span><b id="bb">等待记录</b></div>
 </section>
-
-<!-- ================= 参数 ================= -->
-<section class="pane" id="p-par">
-  <div id="pform"></div>
-
-  <div class="card">
-    <div class="ctitle">方向修正</div>
-    <div class="sgrow">
-      <button class="sg" data-k="sgR"><span>Roll</span><b>正向</b></button>
-      <button class="sg" data-k="sgP"><span>Pitch</span><b>正向</b></button>
-      <button class="sg" data-k="sgY"><span>Yaw</span><b>正向</b></button>
-    </div>
-    <div class="hint">右滚 roll 应变大、抬头 pitch 应变大、机头右转 yaw 应变大。反了就点成「反向」。</div>
-  </div>
-
-  <div class="card">
-    <div class="ctitle">校准</div>
-    <div class="two">
-      <button class="btn ghost" id="zero" data-need-disarm>陀螺零偏</button>
-      <button class="btn ghost" id="level" data-need-disarm>水平归零</button>
-    </div>
-    <div class="hint">零偏：机身完全静止约 1 秒。水平归零：把当前姿态记为 0°。</div>
-  </div>
-
-  <div class="card">
-    <div class="ctitle">存盘</div>
-    <div class="three">
-      <button class="btn ghost" id="save">保存</button>
-      <button class="btn ghost" id="load">重载</button>
-      <button class="btn ghost" id="defs">默认</button>
-    </div>
-    <div class="hint">改参数立即生效但只在内存里；<i>保存</i> 才写进 Flash，断电不丢。</div>
-  </div>
-
-  <div class="card" id="otacard">
-    <div class="ctitle">固件</div>
-    <a href="/update" style="display:flex;align-items:center;justify-content:center;min-height:46px;
-     border-radius:11px;border:1px solid var(--line2);background:#111c28;color:#9fb2c9;
-     text-decoration:none;font-size:14px;font-weight:700">上传 .bin 刷固件（OTA）</a>
-    <div class="hint">手机连 <b>DroneBench</b> 热点就能刷，不用电脑。刷完自动重启，热点会断一下。</div>
-  </div>
-
-  <div class="card">
-    <details>
-      <summary>混控表（X 型）</summary>
-      <div class="mono">
-M1 前左  thr −pitch +roll +yaw
-M2 前右  thr −pitch −roll −yaw
-M3 后左  thr +pitch +roll −yaw
-M4 后右  thr +pitch −roll +yaw
-
-抬头(+) → 后两路加速
-右滚(+) → 左侧两路加速
-机头右(+) → M1 M4 加速</div>
-    </details>
-  </div>
+<section class="card deck" id="deck">
+<div><span class="tiny">估高 / ToF</span><b id="dkAlt">—</b></div>
+<div><span class="tiny">光流 dx / dy / Q</span><b id="dkFlow">—</b></div>
+<div><span class="tiny">姿态 R / P / Y</span><b id="dkAtt">—</b></div>
+<div><span class="tiny">电压 / 油门</span><b id="dkPow">—</b></div>
+<div><span class="tiny">4 路 rpm</span><b id="dkRpm">—</b></div>
+<div><span class="tiny">电调 age(ms)</span><b id="dkEsc">—</b></div>
+<div><span class="tiny">链路 rtt/hz/drops/连接</span><b id="dkLink">—</b></div>
+<div><span class="tiny">保护 / 故障</span><b id="dkProt">—</b></div>
 </section>
-
+<section class="card charts" id="charts">
+<div class="row"><h2>实时趋势 · 近 12 秒</h2><span class="tiny" id="chartSt">高度 / 光流 / 姿态 / 油门</span></div>
+<canvas id="trend" width="820" height="180" style="width:100%;height:auto;display:block;background:#f6f9fb;border-radius:8px"></canvas>
+<div class="row" style="margin-top:10px"><h2>光流水平轨迹</h2><button id="trailClear" style="font-size:12px;padding:4px 9px">清空轨迹</button></div>
+<canvas id="trail" width="420" height="300" style="width:100%;max-width:420px;height:auto;display:block;background:#0c2334;border-radius:8px"></canvas>
+</section>
+<section class="card arch" id="arch">
+<span class="tiny" id="archSt">本地存档：准备中…</span>
+<select id="archSel" aria-label="选择飞行趟"><option value="all">全部趟（0）</option></select>
+<button id="archExp">导出黑匣子 CSV</button>
+<button id="archTele">导出长时遥测 CSV</button>
+<button id="alTog" title="续航实测时可关闭自动缓降">低电自动降落：开</button>
+</section>
+<div class="fine">首次带动力测试请用固定试验架，远离桨盘，勿手持。切换窗口、页面失焦或通信超时会触发停机。恢复连接后需重新解锁。<span id="logLink"></span></div>
 </main>
-
-<nav>
-  <button class="tab on" data-tab="att">
-    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="M12 12l4.2-4.2"/><path d="M12 3.8v1.6M12 18.6v1.6M3.8 12h1.6M18.6 12h1.6"/></svg>
-    <span>状态</span>
-  </button>
-  <button class="tab" data-tab="mot">
-    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.6"/><path d="M12 3v5M12 16v5M3 12h5M16 12h5"/></svg>
-    <span>电机</span>
-  </button>
-  <button class="tab" data-tab="fly">
-    <svg viewBox="0 0 24 24"><path d="M3.5 11.2 20.5 4l-7.2 17-2.4-6.6-7.4-3.2z"/></svg>
-    <span>飞行</span>
-  </button>
-  <button class="tab" data-tab="par">
-    <svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h3M13 17h7"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg>
-    <span>参数</span>
-  </button>
-</nav>
-
-<div class="toast" id="toast"></div>
-</div>
-
-
 <script>
 'use strict';
-var $=function(s,r){return (r||document).querySelector(s);};
-var $$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s));};
-var clamp=function(v,a,b){return v<a?a:(v>b?b:v);};
-
-/* ================= 传输层（WiFi 版：HTTP；USB 版由上方脚本替换） ================= */
-function httpNet(){
-  return {
-    req:async function(path){
-      var ac=new AbortController(), to=setTimeout(function(){ac.abort();},1500);
-      try{
-        var r=await fetch(path,{cache:'no-store',signal:ac.signal});
-        var t=await r.text();
-        if(!r.ok){
-          if(r.status===409) return {ok:0,why:'电机还在转，先停一下'};
-          return {ok:0,why:'HTTP '+r.status};
-        }
-        try{ return JSON.parse(t); }catch(e){ return null; }
-      }catch(e){ return undefined; }
-      finally{ clearTimeout(to); }
-    }
+const $=id=>document.getElementById(id),text=(id,v)=>{$(id).textContent=v};
+const local=true,token='';
+const keys=new Set(),fingers=new Map(),buttons=[...document.querySelectorAll('[data-key]')];
+const directions=buttons.map(b=>b.dataset.key);
+const motors=['M1 前左 ↻','M2 前右 ↺','M3 后左 ↺','M4 后右 ↻'];
+$('motors').innerHTML=motors.map((m,i)=>`<div class="motor"><div class="row"><span>${m}</span><b id="m${i}">—</b></div><i id="bar${i}"></i></div>`).join('');
+let state=null,at=-1e9,rtt=0,good=0,gen=0,owner=0,seq=0,armedAt=0,throttle=0,ackAt=0;
+let airborne=false,targetCm=35,landing=false;
+const cmToCmd=cm=>Math.round(420+(Math.max(12,Math.min(90,cm))*10-120)*560/1880);
+let arming=false,practice=false,holding=null,busy=false,polling=false,note='',noteUntil=0,confirmStop=false;
+let lastFrame=performance.now(),zeroAt=-1,zeroTime=0,stopBusy=false,readyAt=0;
+const has=k=>keys.has(k)||[...fingers.values()].includes(k);
+const fresh=()=>performance.now()-at<1500;
+const enabled=()=>practice||!!(owner&&seq>0&&fresh());
+const ready=()=>!practice&&!arming&&!owner&&!confirmStop&&zeroAt<0&&fresh()&&good>=4&&state&&state.guard===6&&!state.arm&&state.mode===0&&state.imu&&state.still&&!state.cal&&state.yp>0&&!state.block&&!state.saving&&!state.d.some(Boolean)&&!state.rpm.some(Boolean)&&state.thr===0;
+const zeroReady=()=>!practice&&!arming&&!owner&&!confirmStop&&fresh()&&state?.guard===6&&!state.arm&&!state.mode&&!state.cal&&!state.saving&&!state.d.some(Boolean)&&!state.rpm.some(Boolean)&&zeroAt<0;
+function message(msg,ms=4000){note=msg;noteUntil=performance.now()+ms}
+function clear(){keys.clear();fingers.clear();throttle=0;airborne=false;landing=false;buttons.forEach(b=>b.classList.remove('down'))}
+function faults(f){return ['IMU 异常','操控失联','倾角过大','低电压或电压数据失效','偏航过速','控制超时','电机停转'].filter((x,i)=>f&(1<<i)).join('、')}
+let ws=null,wsOk=false,wsQ=[],wsStateCb=null;
+function wsConnect(){
+  try{ws=new WebSocket('ws://'+location.hostname+':82/ws')}catch(e){wsOk=false;setTimeout(wsConnect,1500);return}
+  ws.onopen=()=>{wsOk=true};
+  ws.onmessage=ev=>{
+    let d;try{d=JSON.parse(ev.data)}catch(e){return}
+    if(d&&d.ver!==undefined){const cb=wsStateCb;wsStateCb=null;if(cb){clearTimeout(cb.t);cb.res(d)}return}
+    let q=null;
+    if(d&&d.seq!==undefined){const i=wsQ.findIndex(x=>x.seq===(d.req??d.seq));if(i<0)return;q=wsQ.splice(i,1)[0]}
+    else q=wsQ.shift();
+    if(q){clearTimeout(q.t);q.res(d)}
   };
+  ws.onclose=()=>{wsOk=false;if(wsStateCb){clearTimeout(wsStateCb.t);const c=wsStateCb;wsStateCb=null;c.rej(Error('WS断开'))}while(wsQ.length){const q=wsQ.shift();clearTimeout(q.t);q.rej(Error('WS断开'))}setTimeout(wsConnect,1500)};
+  ws.onerror=()=>{wsOk=false};
 }
-var SERIAL=!!window.__NET;
-var NET=window.__NET||httpNet();
-
-/* ================= 小工具 ================= */
-var toastEl=$('#toast'), toastT=0;
-function toast(msg,kind){
-  toastEl.textContent=msg;
-  toastEl.className='toast on'+(kind?' '+kind:'');
-  clearTimeout(toastT);
-  toastT=setTimeout(function(){ toastEl.className='toast'; },1900);
-}
-var logEl=$('#log');
-function pad2(n){ return n<10?'0'+n:''+n; }
-function log(msg,kind){
-  var d=document.createElement('div');
-  var t=new Date();
-  d.textContent='['+pad2(t.getHours())+':'+pad2(t.getMinutes())+':'+pad2(t.getSeconds())+'] '+msg;
-  if(kind) d.className=kind;
-  logEl.insertBefore(d,logEl.firstChild);
-  while(logEl.children.length>60) logEl.removeChild(logEl.lastChild);
-}
-function txt(node,v){ if(node&&node.__t!==v){ node.__t=v; node.textContent=v; } }
-function buzz(ms){ try{ if(navigator.vibrate) navigator.vibrate(ms); }catch(e){} }
-
-/* ================= 连接状态 ================= */
-var dotEl=$('#dot'), vbEl=$('#vb'), mdEl=$('#md'), hzEl=$('#hz'), offEl=$('#offline');
-var online=null, fails=0, everOn=false;
-
-function setOnline(on){
-  if(online===on) return;
-  online=on;
-  dotEl.classList.toggle('off',!on);
-  offEl.hidden=on;
-  if(on) everOn=true;
-  else {
-    txt(vbEl,'--'); txt(hzEl,'--');
-    offEl.textContent=everOn?'连接断开 · 正在重连…':'连接中…';
-  }
-}
-function setPill(node,cls,label){
-  var k=cls+'|'+label;
-  if(node.__k!==k){ node.__k=k; node.className=cls; node.textContent=label; }
-}
-
-/* ================= 本地界面状态 ================= */
-var armed=false, sgs={sgR:1,sgP:1,sgY:1};
-var thrEl=$('#thr'), tvEl=$('#tv'), armBtn=$('#arm'), armLab=$('#armlab');
-var stk={thr:0,r:0,p:0,y:0};
-var hold={up:0,dn:0,lf:0,rt:0,yl:0,yr:0};
-var dirty=false;
-
-/* ================= Tab ================= */
-function showTab(name){
-  $$('.tab').forEach(function(b){ b.classList.toggle('on',b.dataset.tab===name); });
-  $$('.pane').forEach(function(p){ p.classList.toggle('on',p.id==='p-'+name); });
-  $('#main').scrollTop=0;
-  try{ localStorage.setItem('dronetab',name); }catch(e){}
-}
-$$('.tab').forEach(function(b){ b.onclick=function(){ showTab(b.dataset.tab); }; });
-try{ var lt=localStorage.getItem('dronetab'); if(lt) showTab(lt); }catch(e){}
-
-/* ================= 状态刷新 ================= */
-var mrowEls=[];
-(function buildRows(){
-  var POS=['前左','前右','后左','后右'];
-  var box=$('#mots');
-  for(var i=0;i<4;i++){
-    var d=document.createElement('div');
-    d.className='mrow';
-    var nm=document.createElement('span'); nm.className='nm'; nm.textContent='M'+(i+1)+' '+POS[i];
-    var bar=document.createElement('span'); bar.className='bar';
-    var fill=document.createElement('i');
-    var v=document.createElement('span'); v.className='vv'; v.textContent='0';
-    bar.appendChild(fill); d.appendChild(nm); d.appendChild(bar); d.appendChild(v);
-    box.appendChild(d);
-    mrowEls.push({row:d,fill:fill,val:v});
-  }
-})();
-
-var FAULTS=[[1,'IMU 未就绪'],[2,'链路中断'],[4,'倾角保护'],[8,'低电压']];
-var faultEl=$('#fault');
-
-function applyState(s){
-  setOnline(true);
-
-  txt(vbEl, s.vb>800 ? (s.vb/1000).toFixed(2)+'V' : '--');
-  txt(hzEl, s.hz+'Hz');
-
-  var cls='pill', lab='待机';
-  if(!s.imu||(s.f&1)){ cls='pill err'; lab='IMU 异常'; }
-  else if(s.f&2){ cls='pill err'; lab='链路断开'; }
-  else if(s.f&4){ cls='pill err'; lab='倾角保护'; }
-  else if(s.f&8){ cls='pill err'; lab='低电压'; }
-  else if(s.arm){ cls='pill ok'; lab='飞行中'; }
-  else if(s.mode===2){ cls='pill warn'; lab='起转测试'; }
-  setPill(mdEl,cls,lab);
-
-  // 故障条
-  var f=[];
-  for(var i=0;i<FAULTS.length;i++) if(s.f&FAULTS[i][0]) f.push(FAULTS[i][1]);
-  if(f.length){ faultEl.hidden=false; txt(faultEl,'上次停机原因：'+f.join(' · ')+'（重新解锁后清除）'); }
-  else faultEl.hidden=true;
-
-  // 电机输出
-  for(var k=0;k<4;k++){
-    var d=s.d[k]|0, r=mrowEls[k];
-    txt(r.val,d);
-    var w=clamp(d/10,0,100);
-    r.fill.style.width=w+'%';
-    r.row.classList.toggle('hot',d>250);
-    var mo=$('#mo'+k); if(mo) txt(mo,d);
-    var mc=document.querySelector('.mcard[data-i="'+k+'"]');
-    if(mc) mc.classList.toggle('dis',!!s.arm);
-  }
-  if(window._r7iRpmUpdate) window._r7iRpmUpdate(s);
-
-  // 姿态
-  txt($('#nR'),(s.roll).toFixed(1));
-  txt($('#nP'),(s.pitch).toFixed(1));
-  txt($('#nY'),Math.round(s.yaw));
-  $('#band').style.transform='rotate('+(-s.roll).toFixed(1)+'deg) translateY('+clamp(s.pitch*1.15,-70,70).toFixed(1)+'px)';
-
-  // 遥测
-  txt($('#vbb'), s.vb>800?(s.vb/1000).toFixed(2)+' V':'--');
-  txt($('#hzb'), s.hz+' Hz');
-  txt($('#gx'),(s.gr).toFixed(1)); txt($('#gy'),(s.gp).toFixed(1)); txt($('#gz'),(s.gy).toFixed(1));
-  txt($('#ax'),(s.ax).toFixed(2)); txt($('#ay'),(s.ay).toFixed(2)); txt($('#az'),(s.az).toFixed(2));
-
-  // 解锁状态切换
-  if(!!s.arm!==armed){
-    armed=!!s.arm;
-    if(armed){ toast('已解锁'); log('已解锁',''); }
-    else{
-      toast('已上锁'); log('已上锁');
-      stk.thr=0; thrEl.value=0; txt(tvEl,'0%');
-      clearHolds();
-    }
-    paintArm(); syncLock();
-  }
-  // 上锁状态下油门必须显示 0
-  if(!armed && +thrEl.value!==0){ thrEl.value=0; stk.thr=0; txt(tvEl,'0%'); }
-}
-
-function clearHolds(){
-  for(var k in hold) hold[k]=0;
-  $$('.pad button').forEach(function(b){ b.classList.remove('on'); });
-  recompute();
-}
-
-/* ================= 轮询 ================= */
-var polling=false, paramsLoaded=false;
-async function loop(){
-  if(!document.hidden && !polling){
-    polling=true;
-    var s=await NET.req('/api/state');
-    polling=false;
-    if(s && typeof s.roll==='number'){
-      fails=0; applyState(s);
-      if(!paramsLoaded){ paramsLoaded=true; loadParams(); }
-    }
-    else if(++fails>=3) setOnline(false);
-  }
-  setTimeout(loop,180);
-}
-loop();
-document.addEventListener('visibilitychange',function(){ if(!document.hidden) fails=0; });
-
-/* ================= 停止 ================= */
-$('#stop').onclick=async function(){
-  var r=await NET.req('/api/stop');
-  buzz(30);
-  stk.thr=0; thrEl.value=0; txt(tvEl,'0%');
-  clearHolds();
-  if(!r){ toast('没连上，但已发停止','err'); }
-  else if(!r.ok){ toast('停止失败：'+(r.why||'?'),'err'); }
-  else { toast('已停止'); log('紧急停止'); }
-};
-
-/* ================= 摇杆 ================= */
-function recompute(){
-  stk.r=(hold.rt?1:0)-(hold.lf?1:0);
-  stk.p=(hold.up?1:0)-(hold.dn?1:0);
-  stk.y=(hold.yr?1:0)-(hold.yl?1:0);
-  txt($('#stickt'), 'R'+(stk.r>0?'+':'')+stk.r+'  P'+(stk.p>0?'+':'')+stk.p+'  Y'+(stk.y>0?'+':'')+stk.y);
-  dirty=true;
-}
-function bindHold(id,k){
-  var b=$('#'+id), act=false;
-  b.addEventListener('pointerdown',function(e){
-    e.preventDefault();
-    if(act) return;
-    act=true;
-    try{ b.setPointerCapture(e.pointerId); }catch(err){}
-    b.classList.add('on');
-    hold[k]=1; recompute();
+function wsCallState(limit){
+  return new Promise((res,rej)=>{
+    if(!wsOk||!ws||ws.readyState!==1)return rej(Error('WS未连接'));
+    if(wsStateCb)return rej(Error('WS忙'));
+    const q={res,rej,t:0};wsStateCb=q;
+    q.t=setTimeout(()=>{if(wsStateCb===q)wsStateCb=null;rej(Error('WS超时'))},limit||350);
+    try{ws.send('G')}catch(e){if(wsStateCb===q)wsStateCb=null;clearTimeout(q.t);rej(e)}
   });
-  function end(){
-    if(!act) return;
-    act=false;
-    b.classList.remove('on');
-    hold[k]=0; recompute();
+}
+function wsCall(payload,limit){
+  return new Promise((res,rej)=>{
+    if(!wsOk||!ws||ws.readyState!==1)return rej(Error('WS未连接'));
+    const q={res,rej,t:0,seq:-1};
+    const pp=payload.split(' ');if(pp.length>2&&pp[0]==='S')q.seq=Number(pp[2]);
+    q.t=setTimeout(()=>{const i=wsQ.indexOf(q);if(i>=0)wsQ.splice(i,1);rej(Error('WS超时'))},limit||350);
+    wsQ.push(q);try{ws.send(payload)}catch(e){const i=wsQ.indexOf(q);if(i>=0)wsQ.splice(i,1);clearTimeout(q.t);rej(e)}
+  });
+}
+wsConnect();
+async function api(path,data=null,limit=350,ctl=null){
+  if(wsOk&&path==='state')return wsCallState(limit||350);
+  if(wsOk&&path==='stick'&&data)return wsCall('S '+data.lease+' '+data.seq+' '+data.tick+' '+data.thr+' '+data.r+' '+data.p+' '+data.y,limit||900);
+  const controller=ctl||new AbortController(),timer=setTimeout(()=>controller.abort(),limit);
+  try{
+    const options={cache:'no-store',signal:controller.signal,redirect:'error',headers:{}};
+    if(local)options.headers['X-Console']=token;
+    if(data!==null){options.method='POST';options.body=new URLSearchParams(data)}
+    const res=await fetch('/api/'+path,options);
+    if(!res.ok)throw Error('HTTP '+res.status);
+    return await res.json();
+  }finally{clearTimeout(timer)}
+}
+function accept(s,start){
+  if(s.guard!==6||!Number.isInteger(s.tick)||!s.boot||!Array.isArray(s.d)||s.d.length!==4||!Array.isArray(s.rpm)||s.rpm.length!==4||![s.roll,s.pitch,s.gy,s.hz,s.vb].every(Number.isFinite))throw Error('固件或数据不匹配');
+  if(state&&s.boot!==state.boot){good=0;cancelHold();if(owner)throw Error('飞控已重启')}
+  if(state&&state.boot===s.boot&&(((s.tick-state.tick)>>>0)>2147483647||s.tick===state.tick))throw Error('回传过期');
+  const now=performance.now();rtt=Math.round(now-start);
+  if(rtt>1200)message('Wi-Fi 波动 '+rtt+'ms（不断桨继续飞）',600);
+  if(rtt<260&&now-at<900)good=Math.min(good+1,20); else if(rtt<600&&now-at<900)good=Math.max(good-1,0); else good=0;  // v12.36: one jittery sample costs 1 (not reset); >600ms or stale still drains
+  at=now;state=s;if(practice&&s.arm){clear();practice=false}
+  if(confirmStop&&!s.arm&&!s.mode&&!s.thr&&!s.d.some(Boolean)&&!s.rpm.some(Boolean)){confirmStop=false;message('已确认四路输出及转速归零')}
+  if(zeroAt>=0&&s.zeroAt!==zeroAt&&s.imu&&s.still){zeroAt=-1;message('零偏已重新校准')}
+  if(zeroAt>=0&&now-zeroTime>8000){zeroAt=-1;message('校准尚未通过，请检查振动和 IMU')}
+}
+function render(){
+  const s=state,live=fresh()&&s,control=enabled(),now=performance.now();
+  {const bn=$("idban");if(bn){let m="";if(live&&s&&s.idx!==undefined){const st=s.idx&3,rs=(s.idx>>2)&15,sec=s.idt|0;if(st==1)m="⏳ 测试准备中 "+sec+"s（保持悬停不动）";else if(st==2)m="▶ 测试激励中 "+sec+" / 34 s（保持不动）";else if(st==3&&rs==10)m="✅ 测试完成！可以降落";else if(st==3)m="⛔ 测试已中止（原因 "+rs+"）→ 落地、上锁、再解锁重来";}if(m){bn.style.display="block";bn.textContent=m}else bn.style.display="none";}}
+  $('link').className='badge '+(live?'ok':'bad');text('linkText',live?rtt+' ms':'等待连接');
+  text('hz',live?s.hz+' Hz':'— Hz');text('vb',live?(s.vb/1000).toFixed(2)+' V':'— V');
+  let h='正在连接无人机',detail='请确认已连接热点 R7i-Drone（免密码）',style='';
+  if(practice){h='按键练习 · 不发送操控';detail='仪表仍显示实机数据。退出练习后油门清零。';style='practice'}
+  else if(confirmStop){h='等待停转回传';detail='若电机仍在转，远离桨盘并安全断电';style='bad'}
+  else if(!live){style='bad';if(s)h='失去回传 · 控制已撤销'}
+  else if(owner){h=seq?'v9.0 已解锁 · 全功能就绪':'正在核对零油门';detail=s.sat?'输出受限，减小指令幅度':'点 Enter 起飞(35cm) · WASD 前后左右 · ↑↓ 调高 · Q/E或←→ 偏航 · L 降落 · 空格急停';style='flying'}
+  else if(arming){h='正在申请控制权';detail='保持零油门'}
+  else if(s.arm){h='其他页面正在操控';detail='本页只读，仍可急停';style='bad'}
+  else if(s.saving){h='正在保存黑匣子';detail='保持供电，保存完成后可继续'}
+  else if(zeroAt>=0||s.cal){h='正在重校陀螺仪';detail='请水平放稳，等待零偏更新'}
+  else if(s.block){h=s.block;detail='已锁定 · 条件满足后自动重新检查'}
+  else if(ready()){h=s.quiet?'已静音就绪 · 长按解锁':'自检通过 · 已锁定';detail='确认桨盘周围无人，直接长按解锁 1 秒（静音态自动唤醒）。';style='ok'}
+  else {h='正在检查通信';detail='等待连续低延迟回传 '+Math.min(good,4)+' / 4'}
+  if(noteUntil>now&&!practice&&!confirmStop&&!owner)detail=note;
+  text('headline',h);text('info',detail);$('status').className='status '+style;
+  text('fault',live&&s.f?(s.arm?'告警 · ':'上次保护 · ')+faults(s.f):'');
+  $('arm').disabled=!ready();$('practice').disabled=!!(owner||arming||confirmStop||s?.arm)&&!practice;
+  $('sleep').disabled=!zeroReady()||s?.waking||sleepBusy||s?.quiet===undefined;
+  text('sleep',live&&s.quiet?'唤醒电调':'立即静默');
+  text('sleepInfo',!live?'等待连接':s.quiet?'已静音待机（无滴滴声）':s.waking?'正在唤醒电调':s.arm?'已解锁，静默不可用':'闲置 20 秒自动静音');
+  text('practice',practice?'退出练习':'练习按键');$('zero').disabled=!zeroReady();
+  buttons.forEach(b=>{b.disabled=!control;b.classList.toggle('down',control&&has(b.dataset.key))});
+  $('takeoff').disabled=!control||airborne;
+  $('land').disabled=!control||!airborne||landing;
+  text('throttle',airborne?(landing?'降落':Math.round(targetCm)):'0');
+  $('fill').style.height=(airborne?Math.min(100,targetCm/90*100):0)+'%';
+  const curCm=live&&s.altEst>0?(s.altEst/10).toFixed(0)+' cm':(live&&s.tof>0?(s.tof/10).toFixed(0)+' cm':'—');
+  text('mean',curCm);$('actual').style.bottom=Math.min(98,live&&s.altEst>0?(s.altEst/900*100):0)+'%';
+  text('ack',practice?'模拟输入 · 不送出':owner?'回执 #'+seq+' · '+Math.round(now-ackAt)+' ms 前':live?'电机转速单位为 RPM':'回传中断');
+  text('imu',live?(s.imu?(s.still?'IMU 已静置':'IMU 在线'):'IMU 校准中'):'IMU 离线');
+  $('horizon').setAttribute('transform',live?`rotate(${-s.roll} 165 112) translate(0 ${3*s.pitch})`:'');
+  $('horizon').style.opacity=live?1:.2;
+  for(const [id,key,unit] of [['roll','roll','°'],['pitch','pitch','°'],['yaw','gy','°/s']])text(id,live?s[key].toFixed(1)+unit:'—');
+  motors.forEach((_,i)=>{text('m'+i,live&&!s.quiet&&!s.waking?s.rpm[i]:'—');$('bar'+i).style.width=live?s.d[i]/10+'%':'0'});
+  text('yp',!live?'—':s.yp>0?'已启用 · P '+s.yp.toFixed(2):'未启用');
+  text('tof',live?(s.altEst!==undefined?'融合 '+s.altEst+' mm · 测距 '+(s.tof>0?s.tof:'—')+' / 气压 '+(s.baroMm!==undefined?s.baroMm:'—'):(s.tof>0?s.tof+' mm':'无有效距离')):'—');
+  text('flow',live&&s.fn>0?'质量 '+s.fq+' · '+s.fx+' / '+s.fy:'等待数据');
+  text('bb',live?(s.saving?'保存中':s.frames?(s.saved?'已保存 ':'')+s.frames+' 帧':'等待记录'):'—');
+  text('mode',practice?'离线按键练习':(live&&s.altOn&&s.posOn?'光流定点 + 串级定高':live&&s.altOn?'纯水平悬停 · 串级定高':'自稳 · 手动油门'));
+  // v11.0 sensor deck (all values from /api/state; rtt measured locally by fetch round-trip)
+  text('dkAlt',live?((s.altEst!==undefined?s.altEst:'—')+' / '+(s.tof>0?s.tof:'—')+' mm'):'—');
+  text('dkFlow',live&&s.fn>0?(s.fx+' / '+s.fy+' / '+s.fq):'—');
+  text('dkAtt',live?(s.roll.toFixed(1)+' / '+s.pitch.toFixed(1)+' / '+s.yaw.toFixed(0)+'°'):'—');
+  text('dkPow',live?((s.vb/1000).toFixed(2)+'V / '+s.thr):'—');
+  text('dkRpm',live&&!s.quiet&&!s.waking?s.rpm.join(' '):'—');
+  text('dkEsc',live&&s.escAgeMs?s.escAgeMs.join(' '):'—');
+  text('dkLink',live?(Math.round(rtt)+'ms / '+s.hz+'Hz / '+(s.drops||0)+' / '+(s.stations!==undefined?s.stations:'—')):'—');
+  text('dkProt',live?((s.block?s.block:'')+(s.f?((s.block?' · ':'')+faults(s.f)):'')||(s.arm?'飞行中':'正常')):'—');
+  const hw=$('hudWarn'),hb=$('hudBat');
+  text('hudAlt',live&&s.altEst!==undefined?s.altEst+' mm':'—');
+  if(hb){hb.textContent=live?(s.vb/1000).toFixed(2)+' V':'— V';hb.style.color=live&&s.vb<3050?'#ff7b7b':'#eaffff';}
+  if(hw){const wm=live?(s.al?'⚠ 低电自动缓降':(s.vb<3050?'⚠ 低电请降落':(s.block?'⚠ '+s.block:''))):'';hw.style.display=wm?'block':'none';hw.textContent=wm;}
+  const atg=$('alTog');if(atg&&live)atg.textContent='低电自动降落：'+(s.alEn?'开':'关');
+  updateBanner(live?s:null,live,now);
+  pushChartSamples(live?s:null); drawCharts();
+  if(live){teleTick(s,now);archWatch(s);}
+}
+// v11.1: live trend curves + optical-flow XY trail (native canvas, no external assets, reuses existing state updates)
+const chartBuf=[]; const trailBuf=[]; let chartLast=0, trailLast=0, trailArmed=false;
+function resetTrail(){trailBuf.length=0;}
+function pushChartSamples(s){
+  if(!s)return; const now=performance.now();
+  if(s.arm&&!trailArmed){resetTrail();trailArmed=true;} if(!s.arm)trailArmed=false;
+  if(now-chartLast>100){chartLast=now;chartBuf.push({t:now,alt:s.altEst,tof:s.tof>0?s.tof:null,roll:s.roll,pitch:s.pitch,yaw:s.yaw,thr:s.thr});const cut=now-12000;while(chartBuf.length&&chartBuf[0].t<cut)chartBuf.shift();}
+  if(s.arm&&now-trailLast>100&&Number.isFinite(s.px)&&Number.isFinite(s.py)){trailLast=now;const last=trailBuf[trailBuf.length-1];if(!last||Math.hypot(s.px-last.x,s.py-last.y)>0.01)trailBuf.push({x:s.px,y:s.py});if(trailBuf.length>1200)trailBuf.shift();}
+}
+function drawCharts(){
+  const cv=$('trend'); if(!cv||!cv.getContext)return; const g=cv.getContext('2d'),W=cv.width,H=cv.height,now=performance.now(),t0=now-12000;
+  g.clearRect(0,0,W,H); g.font='11px Consolas'; g.lineWidth=1.5;
+  const strips=[{label:'ALT/TOF mm',min:0,max:500,keys:[['alt','alt','#1483b5'],['tof','tof','#00a878']]},{label:'R/P/Y deg',min:-45,max:45,keys:[['roll','roll','#e07b39'],['pitch','pitch','#8e4ec6'],['yaw','yaw','#d03a4a']]},{label:'THR',min:0,max:1000,keys:[['thr','thr','#0f766e']]}];
+  const padL=76,padR=8,top=6, sh=(H-top*2)/strips.length;
+  strips.forEach((st,i)=>{const y0=top+i*sh; g.strokeStyle='#dce7ee'; g.strokeRect(padL,y0,W-padL-padR-2,sh-6); g.fillStyle='#51697b'; g.fillText(st.label,4,y0+sh/2+4);
+    const zeroY=y0+(sh-6)*(1-(0-st.min)/(st.max-st.min));
+    g.beginPath(); g.moveTo(padL,zeroY); g.lineTo(W-padR-2,zeroY); g.strokeStyle='#b9cad6'; g.stroke();
+    st.keys.forEach(([k,prop,col])=>{g.strokeStyle=col;g.beginPath();let first=true;for(const p of chartBuf){if(p[prop]===null||p[prop]===undefined)continue;const x=padL+(W-padL-padR-4)*((p.t-t0)/12000);const vy=Math.max(st.min,Math.min(st.max,p[prop]));const y=y0+(sh-6)*(1-(vy-st.min)/(st.max-st.min));if(first){g.moveTo(x,y);first=false}else g.lineTo(x,y);}g.stroke();});
+  });
+  const tv=$('trail'); if(!tv||!tv.getContext)return; const tg=tv.getContext('2d'),TW=tv.width,TH=tv.height,cx=TW/2,cy=TH/2,sc=(Math.min(TW,TH)/2-14)/1.0;
+  tg.clearRect(0,0,TW,TH); tg.strokeStyle='#1f3a52'; tg.lineWidth=1; for(const d of [-1,0,1]){tg.beginPath();tg.moveTo(cx+d*sc,8);tg.lineTo(cx+d*sc,TH-8);tg.stroke();tg.beginPath();tg.moveTo(8,cy+d*sc);tg.lineTo(TW-8,cy+d*sc);tg.stroke();}
+  tg.strokeStyle='#3e6a8a'; tg.setLineDash([5,4]); tg.beginPath(); tg.arc(cx,cy,0.5*sc,0,Math.PI*2); tg.stroke(); tg.setLineDash([]);
+  tg.fillStyle='#8fb3cc'; tg.font='11px Consolas'; tg.fillText('0.5 m',cx+0.5*sc+4,cy-4); tg.fillText('X->',TW-28,cy-6); tg.fillText('Y^',cx+6,14);
+  if(trailBuf.length){tg.strokeStyle='#38bdf8';tg.lineWidth=2;tg.beginPath();trailBuf.forEach((p,i)=>{const x=cx+Math.max(-1.2,Math.min(1.2,p.x))*sc,y=cy-Math.max(-1.2,Math.min(1.2,p.y))*sc;i?tg.lineTo(x,y):tg.moveTo(x,y);});tg.stroke();const p=trailBuf[trailBuf.length-1],x=cx+Math.max(-1.2,Math.min(1.2,p.x))*sc,y=cy-Math.max(-1.2,Math.min(1.2,p.y))*sc;tg.fillStyle='#f43f5e';tg.beginPath();tg.arc(x,y,5,0,Math.PI*2);tg.fill();}
+  else {tg.fillStyle='#5d7d96'; tg.fillText('unlock & fly to record XY trail',12,TH-12);}
+}
+$('trailClear').onclick=()=>{resetTrail();drawCharts();};
+async function poll(){
+  if(polling||owner||arming||document.hidden)return;
+  polling=true;const mine=gen,start=performance.now();
+  try{
+    const s=await api('state',null,900);
+    if(mine===gen&&!owner&&!arming)accept(s,start);
+  }catch(e){if(mine===gen){good=Math.max(good-1,0);cancelHold();if(!fresh())message('等待有效遥测 · '+e.message,800)}}
+  finally{polling=false;render()}
+}
+function cancelHold(){
+  holding=null;$('arm').style.setProperty('--hold','0%');
+}
+function stop(reason,force=false){
+  const send=!!((force&&!practice)||owner||arming);
+  ++gen;cancelHold();clear();owner=0;seq=0;arming=false;practice=false;busy=false;good=0;tickRetry=0;
+  if(send){
+    confirmStop=true;
+    if(!stopBusy){
+      stopBusy=true;
+      fetch('/api/stop',{method:'POST',body:'',keepalive:true,headers:local?{'X-Console':token}:{}}).catch(()=>{}).finally(()=>stopBusy=false);
+    }
   }
-  ['pointerup','pointercancel','lostpointercapture'].forEach(function(t){ b.addEventListener(t,end); });
-  b.addEventListener('contextmenu',function(e){ e.preventDefault(); });
+  message(reason);render();
 }
-['up','dn','lf','rt','yl','yr'].forEach(function(k){ bindHold(k,k); });
-$('#ctr').onclick=function(){ clearHolds(); toast('杆位回中'); };
-
-thrEl.addEventListener('input',function(){
-  stk.thr=+thrEl.value;
-  txt(tvEl,stk.thr+'%');
-  dirty=true;
-});
-function setThr(v){
-  stk.thr=clamp(Math.round(v),0,100);
-  thrEl.value=stk.thr;
-  txt(tvEl,stk.thr+'%');
-  dirty=true;
+async function arm(){
+  cancelHold();if(!ready()||performance.now()-at>240||document.hidden||!document.hasFocus())return;
+  const mine=++gen;clear();arming=true;render();
+  try{
+    const start=performance.now();
+    const res=await api('arm',{on:1,tick:state.tick,challenge:state.challenge},280);
+    if(mine!==gen)return;
+    if(!res.ok||!res.lease){arming=false;message(res.why||'解锁被拒绝');return}
+    if(document.hidden||!document.hasFocus()||performance.now()-start>260)throw Error('页面失去控制');
+    owner=res.lease;armedAt=ackAt=at=performance.now();seq=0;state.tick=res.tick;arming=false;
+    pump();
+  }catch(e){if(mine===gen)stop('未收到解锁确认',true)}
+  finally{if(mine===gen)render()}
 }
-$('#tm').onclick=function(){ setThr(stk.thr-1); };
-$('#tp').onclick=function(){ setThr(stk.thr+1); };
-$('#tz').onclick=function(){ setThr(0); log('油门归零'); };
-
-/* 飞行中每 300 ms 重发当前杆位：丢包能补回来，页面卡死也会被固件看门狗收掉 */
-var busy=false, lastSend=0;
+let pumpCtl=null,urgentSend=false,lastFullAt=0,tickRetry=0,stateBusy=false;
+let stkR=0,stkP=0,stkY=0;
+function rampStick(cur,tgt,dt){
+  const rate=Math.abs(tgt)>Math.abs(cur)?4.5:9.0;
+  const step=rate*dt;
+  if(Math.abs(tgt-cur)<=step)return tgt;
+  return cur+(tgt>cur?step:-step);
+}
 async function pump(){
-  if(armed && !busy){
-    var now=performance.now();
-    if(dirty || now-lastSend>300){
-      dirty=false; lastSend=now; busy=true;
-      await NET.req('/api/stick?thr='+Math.round(stk.thr*10)+
-        '&r='+stk.r+'&p='+stk.p+'&y='+stk.y);
-      busy=false;
+  if(!owner||busy)return;
+  const start=performance.now(),mine=gen,next=seq+1,first=seq===0;
+  if(document.hidden){if(airborne&&!landing)doLand();else stop('页面切后台');return}
+  if(start-ackAt>2500){if(airborne&&!landing){doLand();message('通信抖动，自动平稳降落…')}else stop('控制超时');return}
+  const rVal=first?0:Math.round(stkR*100)/100,pVal=first?0:Math.round(stkP*100)/100,yVal=first?0:Math.round(stkY*100)/100;
+  const cmd={lease:owner,seq:next,tick:state.tick,thr:first?0:Math.round(throttle),r:rVal,p:pVal,y:yVal};
+  busy=true;
+  const ctl=new AbortController();pumpCtl=ctl;
+  try{
+    const s=await api('stick',cmd,350,ctl);
+    if(mine!==gen)return;
+    if(!s||!s.ok||!s.arm){
+      if(s&&s.ok===0&&s.tick&&state&&++tickRetry<=3){state.tick=s.tick;urgentSend=true;return}
+      stop('飞控已上锁');return
     }
-  } else if(!armed){ dirty=false; }
-  setTimeout(pump,70);
+    tickRetry=0;
+    // v12.17: light ack {ok,seq,tick,arm,altEst,tof,f,vb}; never block /api/stick waiting on /api/state
+    seq=next;const now=performance.now();ackAt=at=now;rtt=Math.round(now-start);good=Math.min(good+1,20);
+    if(state){state.td=s.td;state.arm=s.arm;state.altEst=s.altEst;state.tof=s.tof;state.f=s.f;state.tick=s.tick;if(s.vb)state.vb=s.vb;}
+    if(!stateBusy&&now-lastFullAt>600){lastFullAt=now;stateBusy=true;
+      api('state',null,350).then(fs=>{if(mine===gen&&fs&&fs.guard===6&&fs.arm&&state&&((fs.tick-state.tick)|0)>=0){state=fs;at=performance.now();}}).catch(()=>{}).finally(()=>{stateBusy=false;});
+    }
+  }catch(e){if(mine===gen&&!urgentSend)message('心跳重试中… '+e.message,500)}
+  finally{if(mine===gen){busy=false;pumpCtl=null;render();if(urgentSend){urgentSend=false;pump()}}}
 }
-pump();
-
-/* ================= 解锁 ================= */
-var holdArm=false, armT=0;
-function paintArm(){
-  armBtn.classList.toggle('on',armed);
-  armLab.textContent=armed?'点一下 上锁':'按住 0.8 秒解锁';
-  $('#armhint').innerHTML=armed
-    ? '已解锁 · 推油门看四路是否一起加速，推过 <b>20%</b> 自稳才介入。'
-    : '油门必须为 0，机身放平（倾角 &lt; 20°）。解锁后四路先同步待命。';
+$('arm').addEventListener('pointerdown',e=>{
+  if(e.button!==0||!e.isPrimary||!ready()||holding)return;
+  e.preventDefault();holding={id:e.pointerId,start:performance.now()};
+},{capture:true});
+$('arm').addEventListener('pointerup',()=>cancelHold(),{capture:true});
+$('arm').addEventListener('pointercancel',()=>cancelHold(),{capture:true});
+function inAirNow(){   // v11.0: decide from real firmware state, not the fragile JS airborne flag
+  return !!(state&&state.arm&&((Number(state.altEst)||0)>60||(state.tof>0&&state.tof>60)));
 }
-async function doArm(){
-  var r=await NET.req('/api/arm?on=1');
-  if(!r){ toast('网络异常，没发出去','err'); }
-  else if(!r.ok){ toast('解锁被拒：'+(r.why||'条件不满足'),'warn'); log('解锁被拒：'+(r.why||''),'w'); }
-  else{ toast('解锁指令已发'); log('解锁'); }
-}
-async function doDisarm(){
-  var r=await NET.req('/api/stop');
-  stk.thr=0; thrEl.value=0; txt(tvEl,'0%'); clearHolds();
-  buzz(25);
-  toast(r&&r.ok?'已上锁':'已发上锁');
-}
-armBtn.addEventListener('pointerdown',function(e){
-  e.preventDefault();
-  if(armed){ doDisarm(); return; }
-  if(!online){ toast('还没连上，等一下','warn'); return; }
-  if(holdArm) return;
-  holdArm=true;
-  try{ armBtn.setPointerCapture(e.pointerId); }catch(err){}
-  armBtn.classList.add('hold');
-  armLab.textContent='保持…';
-  armT=setTimeout(function(){
-    if(!holdArm) return;
-    holdArm=false;
-    armBtn.classList.remove('hold');
-    doArm().then(paintArm);
-  },800);
-});
-function cancelArm(){
-  if(!holdArm) return;
-  holdArm=false;
-  clearTimeout(armT);
-  armBtn.classList.remove('hold');
-  paintArm();
-}
-['pointerup','pointercancel','lostpointercapture'].forEach(function(t){ armBtn.addEventListener(t,cancelArm); });
-
-/* ================= 电机点动 ================= */
-var power=150;
-$('#pwr').addEventListener('click',function(e){
-  var b=e.target.closest('button'); if(!b||!b.dataset.v) return;
-  power=+b.dataset.v;
-  $$('#pwr button').forEach(function(x){ x.classList.toggle('on',x===b); });
-  txt($('#pwrt'),(power/10)+'% · 1.5 秒');
-});
-function jog(card,i){
-  if(armed){ toast('解锁中不能点电机','warn'); return; }
-  NET.req('/api/jog?i='+i+'&pm='+power+'&ms=1500');
-  var pp=card.querySelector('.pp');
-  if(pp){
-    pp.style.transition='none'; pp.style.width='0%';
-    void pp.offsetWidth;
-    pp.style.transition='width 1500ms linear'; pp.style.width='100%';
-    setTimeout(function(){ pp.style.transition='none'; pp.style.width='0%'; },1560);
+function softStopOrLand(src){
+  if(enabled()&&inAirNow()){
+    if(!landing) doLand();
+    message(src+'：平稳缓降中…（如遇卡桨按 Esc 紧急停桨）');
+    return;
   }
-  log((i<0?'四路同开':('M'+(i+1)))+' '+(power/10)+'% / 1.5s');
+  stop(src+'已上锁',true);
 }
-$$('.mcard').forEach(function(c){ c.addEventListener('click',function(){ jog(c,+c.dataset.i); }); });
-$('#jall').addEventListener('click',function(){ jog($('#jall'),-1); });
-
-/* ================= 起转测试 ================= */
-var spinV=0;
-$('#spin').addEventListener('input',function(){
-  spinV=+this.value;
-  txt($('#sv'),spinV+' ‰');
-  NET.req('/api/spin?pm='+spinV);
-});
-setInterval(function(){
-  if(spinV>0 && !armed) NET.req('/api/spin?pm='+spinV);
-},500);
-function spinOff(){
-  spinV=0; $('#spin').value=0; txt($('#sv'),'0 ‰'); NET.req('/api/spin?pm=0');
-}
-$('#spinStop').onclick=function(){ spinOff(); log('起转测试停止'); };
-$('#spinSave').onclick=function(){
-  if(spinV<5){ toast('先把起转点调出来','warn'); return; }
-  var v=spinV;
-  NET.req('/api/param?k=idle&v='+v).then(function(){
-    setParamUI('idle',v);
-    toast('怠速记为 '+v+' ‰');
-    log('怠速 = '+v+' ‰');
-  });
-  spinOff();
+$('stop').textContent='平稳降落（L）';
+$('stop').onpointerdown=e=>{e.preventDefault();softStopOrLand('按钮降落')};
+$('stop').onclick=e=>{if(e.detail===0)softStopOrLand('按钮降落')};
+$('practice').onclick=()=>{if(owner||arming||confirmStop||state?.arm&&!practice)return;cancelHold();clear();practice=!practice;render()};
+let sleepBusy=false;
+$('sleep').onclick=async()=>{
+  if(!zeroReady()||state.waking||sleepBusy)return;
+  const op=state.quiet?'wake':'quiet';
+  cancelHold();sleepBusy=true;good=0;noteUntil=0;render();
+  try{if(!(await api(op,{},500)).ok)throw Error('busy')}
+  catch(e){message('指令未确认，请以飞控回传为准')}
+  finally{sleepBusy=false;poll()}
 };
-
-/* ================= 参数 ================= */
-var PCFG=[
-  ['姿态环',[['angP','角度环 P',0.5,0,20,2]]],
-  ['横滚 Roll',[['rp','P',0.1,0,8,2],['ri','I',0.005,0,0.3,3],['rd','D',0.02,0,3,2]]],
-  ['俯仰 Pitch',[['pp','P',0.1,0,8,2],['pi','I',0.005,0,0.3,3],['pd','D',0.02,0,3,2]]],
-  ['偏航 Yaw',[['yp','P',0.1,0,8,2]]],
-  ['限幅 / 油门',[['idle','怠速 ‰',5,0,300,0],['mthr','最大油门 ‰',10,100,1000,0],
-                 ['mang','最大倾角 °',1,5,45,0],['trMax','角速度上限 dps',10,30,500,0]]]
-];
-var PUI={}, PVAL={}, PQ={}, PQT=0;
-
-(function buildParams(){
-  var host=$('#pform');
-  PCFG.forEach(function(g){
-    var card=document.createElement('div'); card.className='card';
-    var t=document.createElement('div'); t.className='ctitle'; t.textContent=g[0];
-    card.appendChild(t);
-    g[1].forEach(function(it){
-      var k=it[0], lab=it[1], step=it[2], mn=it[3], mx=it[4], dec=it[5];
-      var row=document.createElement('div'); row.className='pr';
-      var nm=document.createElement('span'); nm.textContent=lab;
-      var mi=document.createElement('button'); mi.className='stp'; mi.textContent='-';
-      var inp=document.createElement('input');
-      inp.type='number'; inp.inputMode='decimal'; inp.step=String(step);
-      inp.value=(0).toFixed(dec);
-      var pl=document.createElement('button'); pl.className='stp'; pl.textContent='+';
-      row.appendChild(nm); row.appendChild(mi); row.appendChild(inp); row.appendChild(pl);
-      card.appendChild(row);
-      PUI[k]={inp:inp,dec:dec};
-      PVAL[k]=0;
-
-      function set(v,notify){
-        v=clamp(v,mn,mx);
-        v=+v.toFixed(dec);
-        PVAL[k]=v;
-        inp.value=v.toFixed(dec);
-        if(notify) queueParam(k,v);
+$('zero').onclick=async()=>{
+  if(!zeroReady())return;
+  cancelHold();zeroAt=state.zeroAt;zeroTime=performance.now();good=0;message('正在重校，请静置');render();
+  try{const r=await api('zero',{});if(!r.ok)throw Error('busy')}catch(e){zeroAt=-1;message('重校请求未被确认')}
+};
+for(const b of buttons){
+  b.onpointerdown=e=>{if(!enabled()||e.button!==0)return;e.preventDefault();b.setPointerCapture(e.pointerId);fingers.set(e.pointerId,b.dataset.key);render()};
+  for(const ev of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(ev,e=>{fingers.delete(e.pointerId);render()});
+}
+function doTakeoff(){if(!enabled()||airborne)return;airborne=true;landing=false;targetCm=35;throttle=cmToCmd(35);message('已一键起飞，目标 35 cm，用 ↑/↓ 调高度');render()}
+let landAt=0;
+function doLand(){if(!enabled()||landing)return;landing=true;airborne=true;throttle=380;landAt=performance.now();message('正在平稳降落…');render();if(owner&&pumpCtl){try{pumpCtl.abort()}catch(e){}urgentSend=true}}
+$('takeoff').onclick=doTakeoff;
+$('land').onclick=doLand;
+let spaceDown=false, enterArmedLock=false;
+addEventListener('keydown',e=>{
+  if(e.code==='Escape'){e.preventDefault();e.stopImmediatePropagation();stop('Esc 紧急停桨',true);return}
+  if(e.code==='Space'||e.key===' '){e.preventDefault();e.stopImmediatePropagation();if(!spaceDown&&!e.repeat){spaceDown=true;stop('空格急停',true)}return}   // v11.1: Space = direct emergency stop (no soft landing)
+  if(e.code==='Enter'||e.key==='Enter'){
+    e.preventDefault();
+    if(e.repeat)return;
+    if(!owner&&!arming&&ready()&&!holding){
+      enterArmedLock=true;
+      holding={id:'enter',start:performance.now()};
+    }else if(enabled()&&!airborne&&!enterArmedLock){
+      doTakeoff();
+    }
+    return;
+  }
+  if((e.code==='KeyL')&&!e.repeat){if(enabled()&&(inAirNow()||airborne)){e.preventDefault();if(!landing)doLand();}return}
+  if(!directions.includes(e.code)&&e.code!=='ArrowLeft'&&e.code!=='ArrowRight'||e.metaKey||e.altKey||e.ctrlKey)return;
+  e.preventDefault();if(enabled()&&!e.repeat){keys.add(e.code);if(owner)urgentSend=true;}
+},true);
+addEventListener('keyup',e=>{
+  if(e.code==='Space'||e.key===' '){e.preventDefault();spaceDown=false}
+  if(e.code==='Enter'||e.key==='Enter'){
+    if(holding&&holding.id==='enter')cancelHold();
+    enterArmedLock=false;
+  }
+  if(keys.delete(e.code)&&owner)urgentSend=true;
+},true);
+function leave(){spaceDown=false;if(enabled()&&(inAirNow()||airborne)){doLand();message('页面失焦，自动平稳降落…')}else if(owner||arming||holding||practice)stop('已退出控制');else clear()}
+addEventListener('blur',leave);addEventListener('pagehide',leave);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();else poll()});
+document.addEventListener('contextmenu',e=>e.preventDefault());
+document.addEventListener('selectstart',e=>e.preventDefault());
+function frame(now){
+  const dt=Math.min(Math.max(0,now-lastFrame),55)/1000;lastFrame=now;
+  if(holding){
+    if(!ready())cancelHold();
+    else{const v=now-holding.start;$('arm').style.setProperty('--hold',Math.min(100,v/10)+'%');text('info','按住中 '+Math.min(100,Math.floor(v/10))+'%');if(v>=1000)arm()}
+  }
+  if(enabled()){
+    if(landing){
+      // v11.0: hold thr=380 so firmware closed-loop soft landing descends at <=220mm/s; release to 0 only after touchdown or 8s timeout
+      throttle=380;
+      const td=state?.td===1;
+      if((td&&performance.now()-landAt>400)||performance.now()-landAt>8000){
+        // v12.17: auto-disarm on touchdown so the drone never sits armed on the floor (and altEst resets to 0)
+        stop(td?'已平稳触地，已自动上锁':'降落超时，已自动上锁',true);
       }
-      mi.onclick=function(){ set(PVAL[k]-step,true); };
-      pl.onclick=function(){ set(PVAL[k]+step,true); };
-      inp.addEventListener('change',function(){
-        var v=parseFloat(inp.value);
-        if(isNaN(v)){ inp.value=PVAL[k].toFixed(dec); return; }
-        set(v,true);
-      });
-      inp.addEventListener('blur',function(){ inp.value=PVAL[k].toFixed(dec); });
-    });
-    host.appendChild(card);
+    }else if(airborne){
+      const delta=Number(has('ArrowUp'))-Number(has('ArrowDown'));
+      if(delta!==0){
+        targetCm=Math.max(15,Math.min(90,targetCm+dt*25*delta));
+        throttle=cmToCmd(targetCm);
+      }
+    }
+    const tgtR=Number(has('KeyD'))-Number(has('KeyA'));
+    const tgtP=Number(has('KeyS'))-Number(has('KeyW'));
+    const tgtY=Math.max(-1,Math.min(1,Number(has('KeyE'))-Number(has('KeyQ'))+Number(has('ArrowRight'))-Number(has('ArrowLeft'))));
+    stkR=rampStick(stkR,tgtR,dt);stkP=rampStick(stkP,tgtP,dt);stkY=rampStick(stkY,tgtY,dt);
+  }else{stkR=0;stkP=0;stkY=0;}
+  requestAnimationFrame(frame);
+}
+setInterval(()=>{if(owner){if(performance.now()-ackAt>2500){if(airborne&&!landing)doLand();else stop('回执超时')}else pump()}},55);
+setInterval(()=>{if(owner&&!throttle&&performance.now()-armedAt>30000)stop('零油门超时');if(owner&&throttle>0)armedAt=performance.now();render()},90);
+// ===== v12.6 控制台本地存档：落地自动归档 250Hz 黑匣子 + 1Hz 长时遥测，存浏览器 IndexedDB（板载 10000 行只做保底） =====
+const ARCH_DB='r7i-console-archive',ARCH_PAGE=40;   // v12.7: 150 -> 40 rows (~8 KB/page) so one page never blocks /api/state or /api/arm
+let archDB=null,archReady=false,archTimer=0,archRunning=false;
+const archPending=new Set(),archDone=new Set(),archKeys=new Set();
+let archInfo={flights:[],tele:{samples:0,t0:0,t1:0}};
+let teleLast=0,teleBuf=[],teleBusy=false;
+const pad2=n=>String(n).padStart(2,'0');
+function stamp(d){return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+' '+pad2(d.getHours())+':'+pad2(d.getMinutes())+':'+pad2(d.getSeconds());}
+function idbOpen(){
+  return new Promise((res,rej)=>{
+    if(!window.indexedDB){rej(Error('浏览器不支持 IndexedDB'));return;}
+    const r=indexedDB.open(ARCH_DB,1);
+    r.onupgradeneeded=()=>{const db=r.result;if(!db.objectStoreNames.contains('flights'))db.createObjectStore('flights',{keyPath:'key'});if(!db.objectStoreNames.contains('tele'))db.createObjectStore('tele',{keyPath:'id',autoIncrement:true});};
+    r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error||Error('IndexedDB 打开失败'));
   });
+}
+function idbAll(store){return new Promise((res,rej)=>{const q=archDB.transaction(store,'readonly').objectStore(store).getAll();q.onsuccess=()=>res(q.result||[]);q.onerror=()=>rej(q.error);});}
+function idbPut(store,val){return new Promise((res,rej)=>{const q=archDB.transaction(store,'readwrite').objectStore(store).put(val);q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error);});}
+function archLabel(f){const d=new Date(f.t);return pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+' '+pad2(d.getHours())+':'+pad2(d.getMinutes())+' · '+(f.durMs/1000).toFixed(1)+'s · '+f.n+'行'+(f.reason?' · 故障'+f.reason:'');}
+function archStatus(msg){
+  const el=$('archSt');if(!el)return;
+  if(msg){el.textContent=msg;return;}
+  const mins=archInfo.tele.t0?Math.max(1,Math.round((archInfo.tele.t1-archInfo.tele.t0)/60000)):0;
+  el.textContent='本地存档：'+archInfo.flights.length+' 趟飞行 · 长时遥测 '+archInfo.tele.samples+' 点 / '+mins+' 分钟'+(archPending.size?' · 待归档 '+archPending.size:'');
+}
+async function archRefresh(){
+  if(!archDB)return;
+  const fl=await idbAll('flights');fl.sort((a,b)=>a.t-b.t);
+  archInfo.flights=fl;archKeys.clear();fl.forEach(f=>archKeys.add(f.key));
+  const tel=await idbAll('tele');let n=0,t0=0,t1=0;for(const c of tel){n+=c.n||0;if(!t0||c.t0<t0)t0=c.t0;if(c.t1>t1)t1=c.t1;}
+  archInfo.tele={samples:n,t0,t1};
+  const sel=$('archSel'),keep=sel.value;
+  sel.innerHTML='<option value="all">全部趟（'+fl.length+'）</option>'+fl.map(f=>'<option value="'+f.key+'">'+archLabel(f)+'</option>').join('');
+  if([...sel.options].some(o=>o.value===keep))sel.value=keep;
+  archStatus();
+}
+function teleTick(s,now){
+  if(now-teleLast<1000)return;teleLast=now;
+  const d=new Date();
+  teleBuf.push([stamp(d)+'.'+String(d.getMilliseconds()).padStart(3,'0'),d.getTime(),s.boot||0,s.arm?1:0,s.mode===undefined?'':s.mode,s.altEst===undefined?'':s.altEst,s.tof===undefined?'':s.tof,s.roll,s.pitch,s.yaw,s.gy===undefined?'':s.gy,s.thr===undefined?'':s.thr,s.vb===undefined?'':s.vb,s.px===undefined?'':s.px,s.py===undefined?'':s.py,s.fq===undefined?'':s.fq,s.fn===undefined?'':s.fn,s.dt===undefined?'':s.dt,s.late===undefined?'':s.late,s.sat?1:0,Math.round(rtt)].join(','));
+  if(teleBuf.length>=120)teleFlush();
+}
+async function teleFlush(force){
+  if(!archDB||teleBusy||!teleBuf.length)return;
+  if(!force&&teleBuf.length<120)return;
+  teleBusy=true;const rows=teleBuf;teleBuf=[];
+  const now=Date.now(),rec={t0:now-rows.length*1000,t1:now,n:rows.length,csv:rows.join('\n')};
+  try{await idbPut('tele',rec);archInfo.tele.samples+=rows.length;if(!archInfo.tele.t0)archInfo.tele.t0=rec.t0;archInfo.tele.t1=now;if(!archRunning)archStatus();}
+  catch(e){teleBuf=rows.concat(teleBuf);}
+  finally{teleBusy=false;}
+}
+function archWatch(s){
+  if(!archReady||!s||s.arm||!s.frames)return;
+  const key=(s.boot||0)+':'+(s.bb||0);
+  if(archKeys.has(key)||archDone.has(key)||archPending.has(key))return;
+  archPending.add(key);archStatus();
+  scheduleArch(900);
+}
+function scheduleArch(ms){
+  if(archTimer||archRunning)return;
+  archTimer=setTimeout(()=>{archTimer=0;archRun();},ms);
+}
+async function archRun(){
+  if(archRunning||!archDB||!archReady)return;
+  if(owner||arming||holding||keys.size||fingers.size||document.hidden||!state||state.arm||state.bp){if(archPending.size)scheduleArch(1200);return;}
+  archRunning=true;let failed=false;
+  try{
+    while(archPending.size&&!owner&&!arming&&!document.hidden&&state&&!state.arm&&!state.bp){
+      const key=archPending.values().next().value;
+      const r=await archPullFlight(key);
+      if(r==='aborted')break;
+      archPending.delete(key);archDone.add(key);
+      await archRefresh();
+    }
+  }catch(e){failed=true;archStatus('归档暂未完成：'+e.message+'（自动重试）');}
+  finally{archRunning=false;if(archPending.size)scheduleArch(failed?8000:(state&&state.bp?5000:1200));}
+}
+// Pull one finished flight in 150-row pages; yields 40 ms between pages so /api/state poll and stick ack never stall.
+async function archPullFlight(key){
+  const parts=key.split(':'),wantSeq=parseInt(parts[1],10)||0;
+  let from=0,total=null,head='',cols='',rows=[];
+  for(;;){
+    // v12.7: yield to the pilot. Any long-press/keys/hidden/armed state cancels the archive turn;
+    // if the 140 ms state poll is not healthy (good<4 or stale >1 s) pause and let it recover first.
+    if(owner||arming||holding||keys.size||fingers.size||document.hidden||(state&&state.arm)||(state&&state.bp))return 'aborted';
+    if(!fresh()||good<4){
+      await new Promise(r=>setTimeout(r,500));
+      if(owner||arming||holding||keys.size||fingers.size||document.hidden||(state&&state.arm)||(state&&state.bp)||!fresh()||good<4)return 'aborted';
+    }
+    const res=await fetch('/api/bb?from='+from+'&count='+ARCH_PAGE,{cache:'no-store'});
+    if(res.status===409)return 'aborted';
+    if(!res.ok)throw Error('HTTP '+res.status);
+    const txt=await res.text();
+    for(const ln of txt.split('\n')){
+      if(!ln)continue;
+      if(ln[0]==='#'){
+        const pageSeq=/\bseq=(\d+)\b/.exec(ln);
+        if(!pageSeq||Number(pageSeq[1])!==wantSeq)return 'aborted';
+        if(!head){
+          head=ln;const m=/\bn=(\d+)\b/.exec(ln);if(m)total=parseInt(m[1],10);
+          const sm=/\bseq=(\d+)\b/.exec(ln);if(sm&&parseInt(sm[1],10)!==wantSeq)return 'aborted';
+        }
+        continue;
+      }
+      if(ln.slice(0,7)==='ms,thr,'){if(!cols)cols=ln;continue;}
+      rows.push(ln);
+    }
+    const expected=Math.min(ARCH_PAGE,total-from);
+    if(rows.length!==from+expected)throw Error('日志分页不完整');
+    from+=ARCH_PAGE;
+    if(total===null)throw Error('黑匣子响应缺少表头');
+    if(from>=total)break;
+    archStatus('正在归档第 '+wantSeq+' 趟：'+Math.min(from,total)+' / '+total+' 行…');
+    await new Promise(r=>setTimeout(r,120));   // v12.7: 40 -> 120 ms gap so /api/state poll lands between pages
+  }
+  if(!rows.length)throw Error('黑匣子为空');
+  const cf=/\bcurFlight=(\d+)\b/.exec(head),rs=/\breason=(\d+)\b/.exec(head);
+  const wantF=cf?parseInt(cf[1],10):null;
+  const kept=wantF===null?rows:rows.filter(ln=>parseInt(ln.slice(ln.lastIndexOf(',')+1),10)===wantF);
+  if(!kept.length)return 'aborted';
+  const ms0=parseInt(kept[0].split(',')[0],10)||0,ms1=parseInt(kept[kept.length-1].split(',')[0],10)||0;
+  const rec={key:key,boot:parseInt(parts[0],10)||0,seq:wantSeq,t:Date.now(),n:kept.length,total:total,reason:rs?parseInt(rs[1],10):0,flight:wantF,col0:ms0,durMs:Math.max(0,ms1-ms0),head:head,cols:cols,csv:kept.join('\n')};
+  await idbPut('flights',rec);
+  return 'ok';
+}
+function archDownload(name,text){
+  const blob=new Blob([text],{type:'text/csv;charset=utf-8'});
+  const url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=url;a.download=name;document.body.appendChild(a);a.click();
+  setTimeout(()=>{URL.revokeObjectURL(url);a.remove();},1500);
+}
+$('archExp').onclick=()=>{
+  const v=$('archSel').value,list=v==='all'?archInfo.flights:archInfo.flights.filter(f=>f.key===v);
+  if(!list.length){archStatus('还没有归档的飞行');return;}
+  let out=list[0].cols+'\n';
+  for(const f of list)out+=f.head.replace(/^#\s*/,'# ')+'\n'+f.csv+'\n';
+  const d=new Date();
+  archDownload('r7i-flights-'+pad2(d.getMonth()+1)+pad2(d.getDate())+'-'+pad2(d.getHours())+pad2(d.getMinutes())+pad2(d.getSeconds())+'.csv',out);
+  archStatus('已导出 '+list.length+' 趟黑匣子');
+};
+$('archTele').onclick=async()=>{
+  if(!archDB){archStatus('本地存档尚未就绪');return;}
+  try{
+    await teleFlush(true);
+    const tel=(await idbAll('tele')).sort((a,b)=>a.t0-b.t0);
+    if(!tel.length){archStatus('还没有长时遥测数据');return;}
+    let out='time,epoch_ms,boot,arm,mode,altEst,tof,roll,pitch,yaw,gy,thr,vb,px,py,fq,fn,dt_ms,late,sat,rtt_ms\n';
+    for(const c of tel)out+=c.csv+'\n';
+    const d=new Date();
+    archDownload('r7i-telemetry-'+pad2(d.getMonth()+1)+pad2(d.getDate())+'-'+pad2(d.getHours())+pad2(d.getMinutes())+pad2(d.getSeconds())+'.csv',out);
+    archStatus('已导出长时遥测 '+archInfo.tele.samples+' 点');
+  }catch(e){archStatus('遥测导出失败：'+e.message);}
+};
+const alTog=$('alTog');
+if(alTog)alTog.onclick=async()=>{
+  if(!state||!fresh()){message('等待遥测后再切换');return;}
+  try{const r=await api('params',{autoLand:state.alEn?0:1,save:1},600);if(state)state.alEn=r.autoLand;message('低电自动降落已'+(r.autoLand?'开启':'关闭'));}catch(e){message('切换失败：'+e.message);}
+  render();
+};
+setInterval(()=>{teleFlush();},15000);
+addEventListener('pagehide',()=>{teleFlush(true);});
+idbOpen().then(db=>{archDB=db;archReady=true;return archRefresh();}).then(()=>{if(state)archWatch(state);}).catch(e=>{archStatus('本地存档不可用：'+(e&&e.message||e)+'（飞行控制不受影响）');});
+// v12.7: top red alert banner - never let low battery / seat lock silently grey out the unlock button.
+let lowVbSince=0;
+function updateBanner(s,live,now){
+  const b=$('banner');if(!b)return;
+  let msg='';
+  if(live){
+    const blk=String(s.block||''),v=(s.vb/1000).toFixed(3);
+    if(blk.indexOf('座子')>=0||blk.indexOf('USB')>=0)msg='⚠️ 有电座/USB 供电锁定：请拔掉供电线';
+    else if(blk.includes('电压'))msg='⚠️ '+blk+'（最近读数 '+v+' V）';
+    else if(!s.arm&&s.vb>1000&&s.vb<3250)msg='⚠️ 电池电压不足 '+v+' V（解锁需 ≥3.25 V）';
+    else if(s.vb>1000&&s.vb<3050){if(!lowVbSince)lowVbSince=now;if(now-lowVbSince>=2000)msg=(s.al?'⚠️ 低电自动缓降中 ':'⚠️ 低电请尽快降落 ')+v+' V';}
+    else lowVbSince=0;
+    if(!msg&&s.al)msg='⚠️ 低电自动缓降中 '+v+' V';
+    if(!msg&&(s.f&8))msg='⚠️ 电池保护记录，请检查电压及采样状态';
+  } else lowVbSince=0;
+  if(msg){b.textContent=msg;b.style.display='block';}else {b.textContent='';b.style.display='none';}
+}
+setInterval(poll,140);requestAnimationFrame(frame);render();poll();
+
+// Suspend the socket, preserve the pilot preference across visibility changes.
+(function(){
+  let fpvOn=true, retryTimer=null;
+  const img=$('fpvImg'), st=$('fpvSt'), btn=$('fpvToggle');
+  if(!img||!btn) return;
+  const streamUrl=()=>'http://'+location.hostname+':81/stream?t='+Date.now();
+  function startStream(){
+    if(retryTimer){ clearTimeout(retryTimer); retryTimer=null; }
+    if(!fpvOn||document.hidden) return;
+    st.textContent='MJPEG 实时流';
+    img.src=streamUrl();
+  }
+  img.onload=()=>{ if(fpvOn) st.textContent='图传已开'; };
+  img.onerror=()=>{
+    if(!fpvOn||document.hidden) return;
+    st.textContent='重连图传中...';
+    retryTimer=setTimeout(startStream, 1200);
+  };
+  btn.onclick=()=>{
+    fpvOn=!fpvOn;
+    btn.textContent=fpvOn?'关闭':'开启';
+    if(fpvOn){ startStream(); }
+    else { if(retryTimer){ clearTimeout(retryTimer); retryTimer=null; } img.removeAttribute('src'); st.textContent='已关闭'; }
+  };
+  function syncVideo(){
+    clearTimeout(retryTimer);retryTimer=null;
+    if(document.hidden||!fpvOn){img.removeAttribute('src');return;}
+    if(!img.hasAttribute('src'))startStream();
+  }
+  addEventListener('pagehide',()=>{clearTimeout(retryTimer);retryTimer=null;img.removeAttribute('src')});
+  addEventListener('pageshow',syncVideo);
+  document.addEventListener('visibilitychange',syncVideo);
+  syncVideo();
 })();
 
-function setParamUI(k,v){
-  var u=PUI[k]; if(!u) return;
-  PVAL[k]=+Number(v).toFixed(u.dec);
-  u.inp.value=PVAL[k].toFixed(u.dec);
-}
-function queueParam(k,v){
-  PQ[k]=v;
-  clearTimeout(PQT);
-  PQT=setTimeout(flushParams,220);
-}
-async function flushParams(){
-  var ks=Object.keys(PQ);
-  if(!ks.length) return;
-  var tmp={},i;
-  for(i=0;i<ks.length;i++){ tmp[ks[i]]=PQ[ks[i]]; delete PQ[ks[i]]; }
-  var ok=true;
-  for(i=0;i<ks.length;i++){
-    var r=await NET.req('/api/param?k='+ks[i]+'&v='+tmp[ks[i]]);
-    if(!r||!r.ok) ok=false;
-  }
-  if(ok) log('参数已下发：'+ks.join(', '));
-  else toast('参数下发失败','err');
-}
-
-async function loadParams(){
-  var j=await NET.req('/api/params');
-  if(!j||typeof j.angP!=='number'){ return; }
-  Object.keys(PUI).forEach(function(k){ if(typeof j[k]==='number') setParamUI(k,j[k]); });
-  sgs.sgR=j.sgR; sgs.sgP=j.sgP; sgs.sgY=j.sgY;
-  paintSg();
-  log('参数已载入');
-}
-function paintSg(){
-  ['sgR','sgP','sgY'].forEach(function(k){
-    var b=document.querySelector('.sg[data-k="'+k+'"]');
-    if(!b) return;
-    var neg=sgs[k]<0;
-    b.classList.toggle('neg',neg);
-    b.querySelector('b').textContent=neg?'反向':'正向';
-  });
-}
-$$('.sg').forEach(function(b){
-  b.onclick=async function(){
-    var k=b.dataset.k;
-    sgs[k]=-(sgs[k]||1);
-    paintSg();
-    var r=await NET.req('/api/param?k='+k+'&v='+sgs[k]);
-    if(r&&r.ok) log(k+' 已设为 '+(sgs[k]<0?'反向':'正向'));
-    else { sgs[k]=-sgs[k]; paintSg(); toast('改方向失败','err'); }
-  };
-});
-
-/* 两段式确认，防止误触 */
-function twoStep(node,cb){
-  var t=0;
-  node.addEventListener('click',function(){
-    if(node.dataset.ready==='1'){
-      clearTimeout(t);
-      node.dataset.ready='0';
-      node.classList.remove('warn');
-      node.textContent=node.dataset.lab||'';
-      cb();
-      return;
-    }
-    node.dataset.lab=node.textContent;
-    node.dataset.ready='1';
-    node.classList.add('warn');
-    node.textContent='再点一次确认';
-    t=setTimeout(function(){
-      node.dataset.ready='0';
-      node.classList.remove('warn');
-      node.textContent=node.dataset.lab||'';
-    },2600);
-  });
-}
-
-$('#zero').onclick=async function(){
-  var r=await NET.req('/api/zero');
-  if(r&&r.ok){ toast('零偏校准中，别动机身'); log('零偏校准…'); }
-  else toast(r?('校准失败：'+(r.why||'')):'没连上','err');
-};
-$('#level').onclick=async function(){
-  var r=await NET.req('/api/level');
-  if(r&&r.ok){ toast('已把当前姿态记为 0°'); log('水平归零'); setTimeout(loadParams,400); }
-  else toast('归零失败','err');
-};
-twoStep($('#save'),async function(){
-  var r=await NET.req('/api/save');
-  if(r&&r.ok){ toast('已写入 Flash'); log('参数已保存'); }
-  else toast('保存失败','err');
-});
-$('#load').onclick=async function(){
-  var r=await NET.req('/api/load');
-  if(r&&r.ok){ toast('已重载'); log('参数已重载'); loadParams(); }
-  else toast('重载失败','err');
-};
-twoStep($('#defs'),async function(){
-  var r=await NET.req('/api/defs');
-  if(r&&r.ok){ toast('已恢复默认'); log('恢复默认参数'); loadParams(); }
-  else toast('恢复失败','err');
-});
-
-/* ================= 锁定/解锁相关控件 ================= */
-function syncLock(){
-  $$('[data-need-disarm]').forEach(function(n){ n.disabled=armed; });
-  $('#jall').disabled=armed;
-  [thrEl,$('#tm'),$('#tp'),$('#tz')].forEach(function(n){ n.disabled=!armed; });
-}
-
-/* ================= 串口版钩子 ================= */
-if(SERIAL){
-  $('#otacard').hidden=true;
-  $('#link').hidden=false;
-  log('USB 直连模式');
-} else {
-  log('已连接热点 '+(location.host||'DroneBench'));
-}
-window.addEventListener('netsay',function(e){
-  var d=e.detail||{};
-  if(d.t) log(d.t,d.k);
-  if(d.toast) toast(d.t,d.k);
-});
-
-/* ================= 启动 ================= */
-paintArm(); paintSg(); syncLock(); recompute();
-setTimeout(function(){ if(!everOn) log('连不上就在手机 Wi-Fi 里选 DroneBench（无密码）','w'); },4000);
-</script>
-</body></html>
+</script></body></html>
 )HTML";
 
 // ---------------------------------------------------------------- HTTP
@@ -2030,8 +2695,8 @@ static bool camInit() {
   cfg.pin_reset    = R7I_CAM_PIN_RESET;
   cfg.xclk_freq_hz = 16000000;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size   = psramFound() ? FRAMESIZE_QVGA : FRAMESIZE_QQVGA;
-  cfg.jpeg_quality = 15;
+  cfg.frame_size   = psramFound() ? FRAMESIZE_QVGA : FRAMESIZE_QQVGA;   // v12.7: QVGA/QQVGA for FPV flying
+  cfg.jpeg_quality = 22;   // v12.7: 15 -> 22 (~4-8 KB/frame keeps Wi-Fi airtime low for 15 FPS)
   cfg.fb_count     = psramFound() ? 2 : 1;
   cfg.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   cfg.grab_mode    = CAMERA_GRAB_LATEST;
@@ -2052,7 +2717,12 @@ static bool camInit() {
   return true;
 }
 
+// v12.36: console state-poll cadence (ms between 'G'/HTTP /api/state requests) used as a continuous Wi-Fi
+// contention signal for the camera stream; see camStreamHandler. No threshold switch: it only feeds pressure.
+static volatile uint32_t g_lastGAt=0;
+static volatile uint16_t g_gGap=140;
 static esp_err_t camStreamHandler(httpd_req_t* req) {
+  if(otaOpen) return ESP_FAIL;
   if (!g_camOK) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera not initialized");
     return ESP_FAIL;
@@ -2060,18 +2730,28 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
   static const char* _CT = "multipart/x-mixed-replace;boundary=r7iframe";
   static const char* _PART = "\r\n--r7iframe\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
   httpd_resp_set_type(req, _CT);
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+  float pressure=0.0f;
   char hdr[96];
-  while (true) {
+  while (!otaOpen) {
+    const uint32_t fStart = millis();
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
     int hlen = snprintf(hdr, sizeof(hdr), _PART, (unsigned)fb->len);
     esp_err_t res = httpd_resp_send_chunk(req, hdr, hlen);
     if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
     esp_camera_fb_return(fb);
+    const uint32_t spent = (uint32_t)(millis() - fStart);
     if (res != ESP_OK) break;
+    // Keep video live. Smoothly yield airtime on backpressure or late stick arrivals.
+    const uint32_t last=g_lastStick;
+    const float age=g_armed ? float(uint32_t(millis()-last)) : 0.0f;
+    const float a=age/110.0f, b=spent/55.0f;
+    const float load=1.0f-1.0f/((1.0f+a*a)*(1.0f+b*b));
+    pressure+=0.3f*(load-pressure);
+    const float period=66.7f+210.0f*pressure;
+    vTaskDelay(pdMS_TO_TICKS((uint32_t)fmaxf(8.0f+30.0f*pressure,period-spent)));
     g_camFrames++;
-    vTaskDelay(pdMS_TO_TICKS(10));
   }
   return ESP_OK;
 }
@@ -2106,1293 +2786,34 @@ fetch('/api/cam/status').then(r=>r.json()).then(d=>document.getElementById('st')
 </script></body></html>)HTML";
 
 
-// ======================= Silicon Labs AN127 C2 Flasher on J5 (I2C) =======================
-// J5 Pin4 (SCL = IO41) -> C2CK, J5 Pin3 (SDA = IO40) -> C2D
-// Entering C2 mode calls Wire.end() to pause I2C0 peripherals; exiting resets target & restores Wire.
-#include <driver/gpio.h>
-#include <esp_rom_sys.h>
-
-static gpio_num_t C2_PIN_CK = GPIO_NUM_41; // J5 Pin4 SCL
-static gpio_num_t C2_PIN_D  = GPIO_NUM_40; // J5 Pin3 SDA
-static constexpr uint8_t C2_FPDAT = 0xB4;
-static constexpr uint32_t C2_FW_SIZE = 0x1E00;
-static portMUX_TYPE g_c2Mux = portMUX_INITIALIZER_UNLOCKED;
-
-static const uint8_t C2_BLUEJAY_IMG[C2_FW_SIZE] PROGMEM = {
-  0x02,0x19,0xFD,0x02,0x03,0x3C,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x00,0x80,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0x02,0x03,0x4F,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x00,0xB0,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x03,0x0A,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x03,0x5E,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0x02,0x03,0x29,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xC0,0xD0,0x75,0xD0,0x10,0x18,0xB8,0xCF,0x04,0x08,0x20,0x85,0x07,0xB2,0x85,0x86,
-  0x8A,0xD0,0xD0,0x32,0x53,0xA4,0xDF,0xD2,0x85,0xC2,0xA9,0x8F,0x8E,0x75,0x89,0xAA,
-  0xC2,0x89,0xC2,0x8B,0x75,0x8A,0x00,0xD2,0xA8,0xD2,0xAA,0xC2,0x28,0xD0,0xD0,0x32,
-  0xC2,0xA8,0xC2,0x8E,0x85,0x58,0x8B,0xC0,0xD0,0x75,0xD0,0x08,0xC0,0xE0,0xC0,0xF0,
-  0xC2,0xCA,0xA9,0xCC,0xAA,0xCD,0xD2,0xCA,0xC3,0xE9,0x95,0x59,0xF9,0xEA,0x95,0x5A,
-  0x70,0x49,0xC3,0xE9,0x95,0x5B,0x40,0x43,0x95,0x5B,0x50,0x3F,0xB8,0x10,0x3C,0x78,
-  0x00,0xA9,0x57,0x7D,0x00,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x2E,0x99,0xEC,0x33,
-  0xFC,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0x21,0x99,0xEC,0x33,0xFC,0x08,0xE2,
-  0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x14,0x99,0xEC,0x33,0xFC,0x08,0xE2,0xFD,0xC3,0x9E,
-  0xC3,0x99,0x40,0x07,0x99,0xEC,0x33,0xFC,0x08,0x80,0x02,0x80,0x6A,0xE2,0xFE,0xC3,
-  0x9D,0xC3,0x99,0x40,0x62,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,
-  0x40,0x55,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x48,0x99,
-  0xEB,0x33,0xFB,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0x3B,0x99,0xEB,0x33,0xFB,
-  0x08,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x2E,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFD,
-  0xC3,0x9E,0xC3,0x99,0x40,0x21,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFE,0xC3,0x9D,0xC3,
-  0x99,0x40,0x14,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0x07,
-  0x99,0xEB,0x33,0xFB,0x08,0x80,0x1E,0x05,0x30,0xE5,0x30,0x70,0x02,0x15,0x30,0xC3,
-  0xE5,0x30,0x94,0x32,0x40,0x0A,0xD2,0x25,0x75,0x5C,0x00,0x75,0x5D,0x00,0x41,0xFA,
-  0x75,0x31,0x0A,0x41,0xFA,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0xDA,0x99,0xEA,0x33,
-  0xFA,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0xCD,0x99,0xEA,0x33,0xFA,0x08,0xE2,
-  0xFE,0xC3,0x9D,0xC3,0x99,0x40,0xC0,0x99,0xEA,0x33,0xFA,0x08,0xE2,0xFD,0xC3,0x9E,
-  0xC3,0x99,0x40,0xB3,0x99,0xEA,0x33,0xFA,0x08,0xEB,0xC4,0x6B,0x6C,0x6A,0x30,0x27,
-  0x01,0xF4,0x54,0x0F,0x70,0xA1,0xC3,0xEB,0xF4,0xFA,0x94,0x60,0xFB,0xEC,0xF4,0x54,
-  0x0F,0x94,0x00,0xFC,0x50,0x18,0xEA,0x7C,0x00,0x7B,0x00,0x60,0x0C,0xC3,0x13,0x50,
-  0x07,0xB5,0x5C,0x05,0x05,0x5D,0x80,0x06,0xE4,0xF5,0x5C,0x75,0x5D,0x00,0x30,0x22,
-  0x1B,0xC3,0xEB,0x94,0xD0,0xF5,0xF0,0xEC,0x94,0x07,0x40,0x03,0xAB,0xF0,0xFC,0x30,
-  0x21,0x01,0xB3,0x92,0x26,0xC3,0xEB,0x33,0xFB,0xEC,0x33,0xFC,0xEB,0x54,0xF0,0x4C,
-  0xC4,0x75,0xF0,0x05,0x84,0xFA,0xEC,0x13,0xFC,0xEB,0x13,0x2A,0xFB,0xEC,0x34,0x00,
-  0xFC,0x30,0xE3,0x04,0x7B,0xFF,0x7C,0x07,0x20,0x1C,0x27,0x30,0x11,0x24,0xEC,0x70,
-  0x0C,0x79,0x81,0x87,0xF0,0xC3,0xEB,0x95,0xF0,0x50,0x02,0xAB,0xF0,0xE5,0x37,0x60,
-  0x11,0x75,0xF0,0x28,0xA4,0x2B,0xFB,0xEC,0x34,0x00,0xFC,0x30,0xE3,0x04,0x7B,0xFF,
-  0x7C,0x07,0xEB,0x54,0xF8,0x4C,0xC4,0x23,0xF9,0x70,0x07,0xEB,0x70,0x04,0xD2,0x25,
-  0x80,0x05,0x75,0x32,0x00,0xC2,0x25,0xE5,0x30,0x60,0x02,0x15,0x30,0xC3,0xE5,0x4D,
-  0xFD,0x95,0x4E,0x40,0x02,0xAD,0x4E,0xC3,0xED,0x99,0x50,0x08,0xED,0x75,0xF0,0x08,
-  0xA4,0xFB,0xAC,0xF0,0x8C,0xF0,0xEB,0xA2,0xF0,0x13,0xA2,0xF1,0x13,0xF4,0xF9,0xEC,
-  0x03,0x03,0xF4,0x54,0x01,0xFA,0xC3,0xE9,0x94,0x19,0xFB,0xEA,0x94,0x00,0xFC,0x50,
-  0x05,0xE4,0xFB,0xFC,0x80,0x0D,0xC3,0xEB,0x95,0x50,0xEC,0x95,0x51,0x40,0x04,0xAB,
-  0x50,0xAC,0x51,0x89,0xFB,0x8A,0xFC,0x8B,0xE9,0x8C,0xEA,0x75,0x31,0x0A,0x30,0x27,
-  0x19,0x30,0x28,0x16,0x75,0x8E,0x01,0x75,0x89,0xA2,0xD2,0x85,0x43,0xA4,0x20,0x78,
-  0x00,0x85,0x64,0x8A,0xC2,0x8D,0xD2,0xA9,0x80,0x09,0x78,0x00,0x75,0x8A,0x00,0xD2,
-  0xA8,0xD2,0xAA,0xD0,0xF0,0xD0,0xE0,0xD0,0xD0,0x32,0xC0,0xE0,0xC2,0xCF,0x05,0x3C,
-  0xD2,0x23,0xE5,0x31,0x70,0x04,0xD2,0x25,0x80,0x02,0x15,0x31,0x30,0x25,0x07,0xE5,
-  0x32,0x04,0x60,0x02,0x05,0x32,0xD0,0xE0,0x32,0xC2,0xAF,0x53,0xE6,0x7F,0x53,0x91,
-  0x7F,0x75,0x92,0xFA,0x75,0x93,0xFF,0xC2,0x18,0xD2,0xAF,0x32,0xC0,0xE0,0xE5,0x8A,
-  0x85,0x58,0x8B,0xC0,0xD0,0x75,0xD0,0x08,0xF2,0x08,0xD0,0xD0,0xD0,0xE0,0x32,0xC2,
-  0xAA,0xD2,0x8E,0xC2,0xCA,0x85,0xCC,0x59,0x85,0xCD,0x5A,0xD2,0xCA,0x32,0x32,0x7A,
-  0x00,0x79,0x01,0x80,0x1E,0x7A,0x00,0x79,0x05,0x80,0x18,0x7A,0x00,0x79,0x0A,0x80,
-  0x12,0x7A,0x00,0x79,0x64,0x80,0x0C,0x7A,0x00,0x79,0xC8,0x80,0x06,0x7A,0x00,0x79,
-  0xFA,0x80,0x00,0x09,0x0A,0x80,0x09,0x78,0x18,0x74,0xFF,0xD5,0xE0,0xFD,0xD8,0xF9,
-  0xD9,0xF5,0xDA,0xF3,0x22,0x7A,0x42,0x7B,0x35,0x80,0x24,0x7A,0x2D,0x7B,0x4D,0x80,
-  0x1E,0x7A,0x26,0x7B,0x5C,0x80,0x18,0x7A,0x19,0x7B,0x8C,0x80,0x12,0x7A,0x14,0x7B,
-  0xAF,0x80,0x0C,0x7A,0x42,0x7B,0x1E,0x80,0x06,0x7A,0x2D,0x7B,0x2C,0x80,0x00,0xE5,
-  0x54,0x70,0x01,0x22,0x79,0x02,0xE4,0xC2,0x93,0xD5,0xE0,0xFD,0xD2,0x92,0xD5,0xE0,
-  0xFD,0xC2,0x92,0xD5,0xE0,0xFD,0xD2,0x93,0xD5,0xE0,0xFD,0xE9,0x20,0xE0,0x02,0xD2,
-  0x90,0x30,0xE0,0x02,0xD2,0x94,0xE5,0x54,0xD5,0xE0,0xFD,0xE9,0x20,0xE0,0x02,0xC2,
-  0x90,0x30,0xE0,0x02,0xC2,0x94,0x74,0x96,0xD5,0xE0,0xFD,0xD9,0xC9,0xEA,0x78,0xC8,
-  0xD8,0xFE,0xD5,0xE0,0xF9,0xDB,0xBD,0xC2,0x93,0x22,0x71,0x95,0x71,0x9B,0x71,0xA1,
-  0x22,0x71,0xB9,0x71,0x95,0x22,0x71,0xA1,0x71,0x9B,0x71,0x95,0x22,0x71,0xB9,0x71,
-  0xB3,0x22,0x79,0x99,0x87,0x54,0xB8,0x01,0x04,0x71,0x95,0x80,0x17,0xB8,0x02,0x04,
-  0x71,0x9B,0x80,0x10,0xB8,0x03,0x04,0x71,0xA1,0x80,0x09,0xB8,0x04,0x04,0x71,0xA7,
-  0x80,0x02,0x71,0xAD,0x79,0x98,0x87,0x54,0x22,0x90,0x1A,0x70,0xE4,0x93,0xF4,0x60,
-  0x1D,0x7C,0x3E,0x90,0x1A,0x74,0xE4,0x93,0xA3,0xFB,0x60,0x12,0xE4,0x93,0xFA,0x60,
-  0x04,0x71,0xBF,0x80,0x06,0xEB,0xF9,0x7A,0x00,0x71,0x83,0xA3,0xDC,0xE8,0x22,0x78,
-  0xA5,0xE6,0xF9,0x54,0x03,0x70,0x00,0xE9,0x54,0x0C,0x70,0x00,0xE9,0x54,0x30,0x70,
-  0x00,0xE9,0x54,0xC0,0x70,0x00,0x22,0xC2,0x90,0xC2,0x92,0xC2,0x94,0xC2,0x91,0xC2,
-  0x93,0xC2,0x95,0x75,0xD5,0xFF,0x22,0x20,0x1E,0x32,0xA8,0x4F,0x20,0x10,0x2A,0x78,
-  0xFF,0xE5,0x3B,0x60,0x24,0xE5,0x43,0x60,0x20,0x74,0xFF,0x30,0x11,0x02,0x74,0x7F,
-  0x85,0x43,0xF0,0x84,0x85,0x3B,0xF0,0xA4,0xF8,0xC5,0xF0,0x60,0x04,0x75,0x4E,0xFF,
-  0x22,0xC3,0xE8,0x95,0x4F,0x50,0x02,0xA8,0x4F,0x88,0x4E,0x22,0xC3,0xE5,0x42,0x94,
-  0xA0,0xE5,0x43,0x94,0x00,0xE5,0x4E,0x50,0x03,0x14,0x80,0x01,0x04,0x60,0x02,0xF5,
-  0x4E,0x22,0x10,0x23,0x01,0x22,0x05,0x67,0xE5,0x67,0x54,0x07,0x60,0x01,0x22,0xE5,
-  0x67,0x20,0xE3,0x35,0xE5,0x52,0x60,0x26,0x75,0x53,0xFF,0xE5,0xBE,0x60,0x1F,0xE5,
-  0xBD,0xC3,0x95,0x52,0x40,0x18,0x75,0x53,0xC8,0x94,0x04,0x40,0x11,0x75,0x53,0x96,
-  0x94,0x04,0x40,0x0A,0x75,0x53,0x64,0x94,0x04,0x40,0x03,0x75,0x53,0x32,0x20,0x24,
-  0x01,0x22,0x85,0x38,0x65,0x75,0x66,0x0C,0x22,0xE5,0x52,0x60,0x0F,0xC3,0xE5,0x4D,
-  0x95,0x53,0x60,0x08,0x40,0x04,0x15,0x4D,0x80,0x02,0x05,0x4D,0x30,0x24,0x73,0xE5,
-  0x67,0x54,0x38,0xB4,0x08,0x29,0xC3,0xE5,0x39,0x94,0x78,0x50,0x03,0xE4,0x80,0x04,
-  0x75,0xF0,0x09,0x84,0xA2,0x13,0x92,0xE7,0xA2,0x14,0x92,0xE6,0xA2,0x15,0x92,0xE5,
-  0xC2,0x13,0xC2,0x14,0xC2,0x15,0xF5,0x65,0x75,0x66,0x0E,0x75,0xE8,0x90,0x22,0xB4,
-  0x18,0x0A,0x75,0x65,0x88,0x75,0x66,0x08,0x75,0xE8,0x90,0x22,0xB4,0x28,0x0A,0x75,
-  0x65,0xAA,0x75,0x66,0x0A,0x75,0xE8,0x90,0x22,0x78,0xA6,0xB6,0x01,0x0D,0xE5,0xBE,
-  0x70,0x03,0xE4,0x80,0x18,0xE5,0xBD,0x94,0x14,0x80,0x12,0xE5,0xBE,0x70,0x0A,0xE5,
-  0xBD,0xC3,0x94,0xEB,0x50,0x07,0xE4,0x80,0x04,0xE5,0xBD,0x24,0x14,0xF5,0x65,0x75,
-  0x66,0x02,0x75,0xE8,0x90,0x22,0x75,0x42,0x00,0x75,0x43,0xF0,0x22,0xC2,0xAF,0xC2,
-  0xCA,0xA8,0xCC,0xA9,0xCD,0xAA,0x3C,0x30,0xCF,0x01,0x0A,0xD2,0xCA,0xD2,0xAF,0xC3,
-  0xEA,0x13,0xFA,0xE9,0x13,0xF9,0xE8,0x13,0xF8,0x20,0x10,0x14,0xC3,0xE8,0x95,0x3D,
-  0x88,0x3D,0xF8,0xE9,0x95,0x3E,0x89,0x3E,0x54,0x7F,0xF9,0x30,0x1E,0x36,0xC1,0xD7,
-  0xAB,0x3D,0xAC,0x3E,0xAD,0x3F,0x88,0x3D,0x89,0x3E,0x8A,0x3F,0xC3,0xE8,0x9B,0xE9,
-  0x9C,0xEA,0x9D,0x54,0x7F,0x60,0x08,0x75,0x42,0xFF,0x75,0x43,0xFF,0xC1,0xA6,0xAE,
-  0x40,0xAF,0x41,0x8B,0x40,0x8C,0x41,0xC3,0xE8,0x9E,0xF8,0xE9,0x9F,0xF9,0xAA,0x42,
-  0xAB,0x43,0x80,0x11,0xAA,0x42,0xAB,0x43,0xC3,0xEB,0x94,0x04,0x40,0x48,0x94,0x04,
-  0x40,0x13,0x20,0x11,0x26,0xC3,0xEB,0x13,0xFD,0xEA,0x13,0xFC,0xC3,0xED,0x13,0xFD,
-  0xEC,0x13,0xFC,0x80,0x4A,0xEB,0xC4,0x23,0xFC,0xEA,0xC4,0x23,0x54,0x1F,0x4C,0xFC,
-  0x7D,0x00,0xC3,0xE9,0x13,0xF9,0xE8,0x13,0xF8,0x80,0x34,0xEB,0xC4,0x23,0xFC,0x54,
-  0x1F,0xFD,0xEC,0x54,0xE0,0xFC,0xEA,0xC4,0x23,0x54,0x1F,0x4C,0xFC,0xC3,0xE9,0x13,
-  0xF9,0xE8,0x13,0xF8,0x80,0x19,0xEB,0xC4,0xFC,0xEA,0xC4,0x54,0x0F,0x4C,0xFC,0x7D,
-  0x00,0xC3,0xE9,0x13,0xF9,0xE8,0x13,0xF8,0xC3,0xE9,0x13,0xF9,0xE8,0x13,0xF8,0xC3,
-  0xEA,0x9C,0xFA,0xEB,0x9D,0xFB,0xEA,0x28,0xF5,0x42,0xEB,0x39,0xF5,0x43,0x50,0x06,
-  0x75,0x42,0xFF,0x75,0x43,0xFF,0xC3,0xE5,0x43,0x94,0x02,0x50,0x02,0xD2,0x1E,0xE5,
-  0x43,0xC4,0xFA,0x54,0x0F,0xFB,0xEA,0x54,0xF0,0xFA,0xE5,0x42,0xC4,0x54,0x0F,0x4A,
-  0xFA,0xC3,0xEA,0x94,0x02,0xFA,0xEB,0x94,0x00,0xFB,0x40,0x05,0x70,0x48,0xEA,0x70,
-  0x45,0x7A,0x01,0x7B,0x00,0x80,0x3F,0xAA,0x42,0xAB,0x43,0xEB,0xC4,0xFC,0xEA,0xC4,
-  0x54,0x0F,0x4C,0xFC,0xC3,0xEA,0x9C,0xFA,0xEB,0x94,0x00,0xFB,0xE8,0x03,0x03,0x54,
-  0x3F,0x2A,0xFA,0xEB,0x34,0x00,0xFB,0x8A,0x42,0x8B,0x43,0xC3,0x94,0x02,0x40,0x02,
-  0xC2,0x1E,0xEB,0xC4,0xFE,0x7B,0x00,0xEA,0xC4,0x54,0x0F,0x4E,0xC3,0x94,0x02,0xFA,
-  0x40,0x02,0x70,0x02,0x7A,0x01,0x20,0x28,0x06,0x30,0x18,0x08,0x12,0x0A,0xF7,0x30,
-  0x18,0x02,0x80,0xFB,0x85,0x49,0x92,0x85,0x4A,0x93,0xD2,0x18,0x43,0xE6,0x80,0x78,
-  0x92,0xE6,0xFF,0xC3,0xE4,0x9A,0xF8,0xE4,0x9B,0xF9,0xC3,0xE8,0x33,0xF8,0xE9,0x33,
-  0xF9,0x20,0x1E,0x7F,0x30,0x10,0x04,0x7F,0x03,0x80,0x15,0xC3,0xE5,0x38,0x94,0x82,
-  0x40,0x0E,0x0F,0x94,0x1E,0x40,0x01,0x0F,0xC3,0xEF,0x94,0x06,0x40,0x02,0x7F,0x05,
-  0xE8,0xFA,0xE9,0xFB,0xD3,0xE9,0x13,0xFD,0xE8,0x13,0xFC,0x8C,0x47,0x8D,0x48,0x88,
-  0x49,0x89,0x4A,0xC3,0xEF,0x94,0x03,0x60,0x2B,0xEF,0x20,0xE0,0x0C,0xE8,0x2C,0xF8,
-  0xE9,0x3D,0xF9,0xEC,0xFA,0xED,0xFB,0x80,0x0B,0xE8,0xD3,0x38,0xF8,0xE9,0x39,0xF9,
-  0x7A,0xFF,0x7B,0xFF,0xC3,0xEF,0x94,0x03,0x40,0x0A,0x8A,0x4B,0x8B,0x4C,0x88,0x45,
-  0x89,0x46,0x80,0x50,0x88,0x4B,0x89,0x4C,0x8A,0x45,0x8B,0x46,0x30,0x10,0x45,0x75,
-  0x4B,0xF0,0x75,0x4C,0xFF,0x75,0x47,0xF0,0x75,0x48,0xFF,0x75,0x49,0xF0,0x75,0x4A,
-  0xFF,0x80,0x31,0xE8,0xFA,0xD3,0x13,0xFC,0x8C,0x47,0x88,0x49,0xC3,0xEF,0x94,0x03,
-  0x60,0x1E,0xEF,0x20,0xE0,0x07,0xE8,0x2C,0xF8,0xEC,0xFA,0x80,0x07,0xE8,0x28,0x24,
-  0x01,0xF8,0x7A,0xFF,0xC3,0xEF,0x94,0x03,0x40,0x06,0x8A,0x4B,0x88,0x45,0x80,0x04,
-  0x88,0x4B,0x8A,0x45,0x20,0x28,0x06,0x30,0x18,0x08,0x12,0x0A,0xF7,0x30,0x18,0x02,
-  0x80,0xFB,0x75,0x35,0x02,0xD2,0x18,0x43,0xE6,0x80,0x30,0x11,0x2D,0xA8,0x42,0xA9,
-  0x43,0xC3,0xE9,0x13,0xF9,0xE8,0x13,0xF8,0x30,0x10,0x04,0xE9,0x24,0x40,0xF9,0xC2,
-  0xAF,0x53,0xE6,0x7F,0x75,0x91,0x00,0xC3,0xE4,0x98,0xF5,0x94,0xE4,0x99,0xF5,0x95,
-  0x75,0x91,0x04,0xD2,0x18,0x43,0xE6,0x80,0xD2,0xAF,0x22,0x75,0xF0,0x00,0x30,0x1D,
-  0x0E,0x75,0xF0,0x40,0x80,0x09,0x75,0xF0,0x40,0x30,0x1D,0x03,0x75,0xF0,0x00,0xD2,
-  0x19,0x75,0x44,0x00,0x7A,0x02,0x7B,0x02,0x20,0x1E,0x1D,0x30,0x11,0x02,0xC2,0x19,
-  0x30,0x10,0x06,0x7A,0x36,0x7B,0x36,0x80,0x0F,0x7B,0x28,0xE5,0x43,0x70,0x01,0x04,
-  0xFA,0xC3,0x94,0x28,0x40,0x02,0x7A,0x28,0x20,0x18,0x10,0xE5,0x44,0x60,0x0C,0x30,
-  0x10,0x03,0xD5,0x35,0x04,0xD2,0x1A,0x80,0x66,0x11,0x05,0x05,0x44,0xE5,0x9B,0x54,
-  0x40,0xB5,0xF0,0x0D,0xE5,0x34,0x60,0xBC,0x20,0x19,0xB9,0xDA,0xDB,0xC2,0x1A,0x80,
-  0x4E,0x20,0x10,0x0B,0x20,0x19,0x11,0x0A,0xC3,0xEA,0x9B,0x40,0xCB,0x80,0xA5,0x0A,
-  0xC3,0xEA,0x9B,0x40,0x01,0x1A,0x80,0xC0,0xC2,0x19,0x53,0xE6,0x7F,0x75,0x91,0x00,
-  0x30,0x1E,0x11,0x75,0x94,0x00,0x75,0x95,0xF0,0x75,0x91,0x04,0xD2,0x18,0x43,0xE6,
-  0x80,0x02,0x08,0x54,0xE5,0x43,0x7E,0xFF,0xC3,0x33,0x40,0x09,0xC3,0x33,0x40,0x05,
-  0xC3,0x33,0x40,0x01,0xFE,0xC3,0xE4,0x9E,0x75,0x94,0x00,0xF5,0x95,0x80,0xDA,0xC2,
-  0xAF,0x53,0xE6,0x7F,0x85,0x45,0x92,0x85,0x46,0x93,0x75,0x91,0x00,0x85,0x4B,0x94,
-  0x85,0x4C,0x95,0x75,0x91,0x04,0xD2,0x18,0x43,0xE6,0x80,0xD2,0xAF,0x20,0x10,0x18,
-  0x30,0x1A,0x17,0x20,0x11,0x14,0x20,0x1D,0x11,0x20,0x19,0x0E,0xC2,0xAF,0x12,0x04,
-  0x87,0x15,0x81,0x15,0x81,0x02,0x12,0x67,0x05,0x34,0x22,0xE5,0x38,0x75,0xF0,0x07,
-  0xA4,0x30,0x19,0x04,0x05,0xF0,0xD2,0x13,0xA2,0xF0,0x13,0xA2,0xF1,0x13,0xA2,0xF2,
-  0x13,0xF5,0x38,0xC3,0x94,0x78,0x50,0x03,0x75,0x38,0x78,0xC3,0xE5,0x38,0x95,0x39,
-  0x40,0x03,0x85,0x38,0x39,0xC3,0xE5,0x38,0x95,0x3A,0x40,0x0B,0xD2,0x14,0xC2,0x90,
-  0xC2,0x92,0xC2,0x94,0x75,0xD5,0xFF,0x20,0x28,0x05,0x30,0x18,0x07,0x51,0xF7,0x30,
-  0x18,0x02,0x80,0xFB,0x85,0x47,0x92,0x85,0x48,0x93,0xD2,0x18,0x43,0xE6,0x80,0x22,
-  0x20,0x12,0x0F,0xC2,0xAF,0xC2,0x93,0xD2,0x91,0x75,0xD5,0xCF,0xD2,0xAF,0x75,0x9F,
-  0x20,0x22,0xC2,0xAF,0xC2,0x93,0xD2,0x95,0x75,0xD5,0xFC,0xD2,0xAF,0x75,0x9F,0x20,
-  0x22,0x20,0x12,0x0F,0xC2,0xAF,0xC2,0x94,0x75,0xD5,0xF3,0xD2,0x91,0xD2,0xAF,0x75,
-  0x9F,0x30,0x22,0xC2,0xAF,0xC2,0x90,0x75,0xD5,0xF3,0xD2,0x95,0xD2,0xAF,0x75,0x9F,
-  0x10,0x22,0x20,0x12,0x0F,0xC2,0xAF,0xC2,0x91,0xD2,0x95,0x75,0xD5,0xF3,0xD2,0xAF,
-  0x75,0x9F,0x10,0x22,0xC2,0xAF,0xC2,0x95,0xD2,0x91,0x75,0xD5,0xF3,0xD2,0xAF,0x75,
-  0x9F,0x30,0x22,0x20,0x12,0x0F,0xC2,0xAF,0xC2,0x92,0x75,0xD5,0xFC,0xD2,0x95,0xD2,
-  0xAF,0x75,0x9F,0x20,0x22,0xC2,0xAF,0xC2,0x92,0x75,0xD5,0xCF,0xD2,0x91,0xD2,0xAF,
-  0x75,0x9F,0x20,0x22,0x20,0x12,0x0F,0xC2,0xAF,0xC2,0x95,0xD2,0x93,0x75,0xD5,0xFC,
-  0xD2,0xAF,0x75,0x9F,0x30,0x22,0xC2,0xAF,0xC2,0x91,0xD2,0x93,0x75,0xD5,0xCF,0xD2,
-  0xAF,0x75,0x9F,0x10,0x22,0x20,0x12,0x0F,0xC2,0xAF,0xC2,0x90,0x75,0xD5,0xCF,0xD2,
-  0x93,0xD2,0xAF,0x75,0x9F,0x10,0x22,0xC2,0xAF,0xC2,0x94,0x75,0xD5,0xFC,0xD2,0x93,
-  0xD2,0xAF,0x75,0x9F,0x30,0x22,0x74,0x32,0xA2,0x85,0x40,0x03,0x20,0x85,0xF7,0x50,
-  0x03,0x30,0x85,0xF2,0xD5,0xE0,0xF3,0x92,0x27,0x22,0xE5,0x5C,0x70,0x01,0x22,0xF8,
-  0xC3,0x94,0x06,0x50,0x0F,0xC2,0xAF,0x12,0x04,0x87,0x12,0x04,0x22,0x12,0x03,0x77,
-  0xD2,0xAF,0x80,0x7C,0xC3,0xE5,0x5D,0x94,0x06,0x40,0x7B,0xB8,0x07,0x04,0xC2,0x21,
-  0x80,0x6E,0xB8,0x08,0x04,0xD2,0x21,0x80,0x67,0xB8,0x09,0x04,0xC2,0x22,0x80,0x60,
-  0xB8,0x0A,0x04,0xD2,0x22,0x80,0x59,0xB8,0x0D,0x0A,0x75,0x65,0x00,0x75,0x66,0x0E,
-  0xD2,0x24,0x80,0x4C,0xB8,0x0E,0x0A,0x75,0x65,0xFF,0x75,0x66,0x0E,0xC2,0x24,0x80,
-  0x3F,0xB8,0x14,0x0C,0x79,0x88,0xE7,0x14,0xA2,0xE0,0x92,0x21,0xC2,0x2A,0x80,0x30,
-  0xB8,0x15,0x0D,0x79,0x88,0xE7,0x14,0xA2,0xE0,0xB3,0x92,0x21,0xD2,0x2A,0x80,0x20,
-  0xB8,0x0C,0x1D,0xE4,0xA2,0x21,0x92,0xE0,0xA2,0x22,0x92,0xE1,0x04,0x79,0x88,0xF7,
-  0x75,0x55,0xA5,0x75,0x56,0xF1,0xB1,0x6C,0x75,0x55,0x00,0x75,0x56,0x00,0xD2,0xAF,
-  0x75,0x5C,0x00,0x75,0x5D,0x00,0x22,0xC0,0xD0,0x75,0xD0,0x10,0xBE,0x00,0x39,0xE5,
-  0x66,0x70,0x2E,0xC2,0xAF,0xE5,0x42,0x85,0x43,0x27,0xD2,0xAF,0xA2,0x38,0x13,0xF9,
-  0xA2,0x39,0x13,0x29,0xFA,0xE5,0x27,0x03,0xC2,0xE7,0xF9,0x03,0xC2,0xE7,0x39,0xFB,
-  0xE5,0x27,0x23,0x23,0x54,0xFC,0xFC,0xC3,0xEA,0x9C,0xF5,0x26,0xEB,0x94,0x00,0xF5,
-  0x27,0x0E,0x20,0x18,0x03,0xD0,0xD0,0x22,0xBE,0x01,0x24,0xE5,0x66,0x70,0x10,0xE5,
-  0x27,0x70,0x5D,0xE5,0x26,0x70,0x11,0x75,0x27,0x0F,0x75,0x26,0xFF,0x80,0x09,0x85,
-  0x65,0x26,0x85,0x66,0x27,0x75,0x66,0x00,0x0E,0x20,0x18,0x03,0xD0,0xD0,0x22,0xBE,
-  0x02,0x15,0xE5,0x26,0xC4,0x65,0x26,0x65,0x27,0xF4,0x78,0xD0,0xA6,0x5E,0x91,0x1D,
-  0x0E,0x20,0x18,0x03,0xD0,0xD0,0x22,0xBE,0x03,0x0B,0xE5,0x26,0x91,0x1D,0x0E,0x20,
-  0x18,0x03,0xD0,0xD0,0x22,0xBE,0x04,0x0C,0xE5,0x26,0xC4,0x91,0x1D,0x0E,0x20,0x18,
-  0x03,0xD0,0xD0,0x22,0xE5,0x27,0x91,0x1D,0x08,0x7E,0x00,0xD0,0xD0,0xD2,0x28,0x22,
-  0x20,0xE7,0x16,0x20,0xE6,0x1D,0x20,0xE5,0x27,0x20,0xE4,0x34,0x20,0xE3,0x41,0x20,
-  0xE2,0x50,0x20,0xE1,0x5C,0xE5,0x26,0x80,0x9F,0xA2,0x37,0x33,0xF5,0x26,0x75,0x27,
-  0x0F,0x80,0x95,0xA2,0x37,0x33,0xA2,0x36,0x33,0xF5,0x26,0x75,0x27,0x0D,0x80,0x88,
-  0xA2,0x37,0x33,0xA2,0x36,0x33,0xA2,0x35,0x33,0xF5,0x26,0x75,0x27,0x0B,0x61,0x58,
-  0xE5,0x26,0x54,0xF0,0xC2,0x3C,0x45,0x27,0xC4,0xF5,0x26,0x75,0x27,0x09,0x61,0x58,
-  0xE5,0x26,0xA2,0x38,0x13,0xA2,0x39,0x13,0xA2,0x3A,0x13,0xF5,0x26,0x75,0x27,0x07,
-  0x61,0x58,0xE5,0x26,0xA2,0x38,0x13,0xA2,0x39,0x13,0xF5,0x26,0x75,0x27,0x05,0x61,
-  0x58,0xE5,0x26,0xA2,0x38,0x13,0xF5,0x26,0x75,0x27,0x03,0x61,0x58,0x54,0x0F,0x23,
-  0x90,0x0C,0x24,0x73,0x81,0x44,0x81,0x4E,0x81,0x5B,0x81,0x6C,0x81,0x76,0x81,0x83,
-  0x81,0x8D,0x81,0xA1,0x81,0xAE,0x81,0xC2,0x81,0xC9,0x81,0xDA,0x81,0xE4,0x81,0xFB,
-  0xA1,0x05,0xA1,0x19,0x08,0xA6,0x60,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x22,0x08,0xA6,
-  0x5E,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x22,0x86,0xF0,0xE5,0x5F,0xB5,
-  0xF0,0x02,0xE5,0x60,0xF6,0x08,0xA6,0x60,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5E,0x08,
-  0xA6,0x60,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,
-  0xA6,0x5E,0x22,0x08,0xA6,0x5F,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x22,0x86,0xF0,0xE5,
-  0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x08,0xA6,0x5E,
-  0x22,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x22,0x86,0xF0,
-  0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x08,0xA6,
-  0x5E,0x22,0x08,0xA6,0x60,0x08,0xA6,0x5F,0x22,0x86,0xF0,0xE5,0x5F,0xB5,0xF0,0x02,
-  0xE5,0x60,0xF6,0x08,0xA6,0x5F,0x08,0xA6,0x5F,0x22,0x08,0xA6,0x5E,0x08,0xA6,0x5F,
-  0x08,0xA6,0x5F,0x22,0x86,0xF0,0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,0xA6,
-  0x5E,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5F,0x08,0xA6,
-  0x5E,0x08,0xA6,0x5F,0x22,0x86,0xF0,0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,
-  0xA6,0x5E,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x22,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,
-  0xA6,0x5E,0x08,0xA6,0x5F,0x22,0x90,0x1A,0x0D,0x78,0x20,0xB1,0xAC,0xE5,0x20,0xB4,
-  0x55,0x0A,0xA3,0xB1,0xAC,0xE5,0x20,0xB4,0xAA,0x02,0x80,0x12,0x75,0x55,0xA5,0x75,
-  0x56,0xF1,0xD1,0x33,0xB1,0x6C,0x75,0x55,0x00,0x75,0x56,0x00,0x80,0x1D,0x90,0x1A,
-  0x03,0x78,0x80,0x7B,0x0A,0xB1,0xAC,0xA3,0x08,0xDB,0xFA,0x90,0x1A,0x0F,0x78,0x8C,
-  0x7B,0x1C,0xB1,0xAC,0xA3,0x08,0xDB,0xFA,0x90,0x1A,0x2B,0x22,0xC2,0xAF,0xB1,0xEF,
-  0xD1,0x11,0xB1,0xCC,0x90,0x1A,0x00,0x74,0x00,0xB1,0xB1,0xA3,0x74,0x15,0xB1,0xB1,
-  0xA3,0x74,0xD0,0xB1,0xB1,0x90,0x1A,0x03,0x78,0x80,0x7B,0x0A,0xB1,0xB0,0xA3,0x08,
-  0xDB,0xFA,0x90,0x1A,0x0F,0x78,0x8C,0x7B,0x1C,0xB1,0xB0,0xA3,0x08,0xDB,0xFA,0xD1,
-  0x02,0xD1,0x24,0xB1,0xE0,0x90,0x1A,0x2B,0x12,0x03,0x77,0x22,0xE4,0x93,0xF6,0x22,
-  0xE6,0x43,0x8F,0x01,0x53,0x8F,0xFD,0xFF,0xC3,0xE5,0x83,0x94,0x1C,0x40,0x01,0x22,
-  0xEF,0x85,0x55,0xB7,0x85,0x56,0xB7,0xF0,0x53,0x8F,0xFE,0x22,0x43,0x8F,0x02,0x43,
-  0x8F,0x01,0x85,0x55,0xB7,0x85,0x56,0xB7,0x90,0x1A,0x0D,0xF0,0x53,0x8F,0xFC,0x22,
-  0x90,0x1A,0x0D,0x74,0x55,0xB1,0xB1,0x90,0x1A,0x0E,0x74,0xAA,0xB1,0xB1,0x22,0x7A,
-  0x30,0x79,0xD0,0x78,0x20,0x90,0x1A,0x40,0xB1,0xAC,0xE5,0x20,0xF7,0x09,0xA3,0xDA,
-  0xF7,0x22,0x7A,0x30,0x79,0xD0,0x90,0x1A,0x40,0xE7,0xB1,0xB1,0x09,0xA3,0xDA,0xF9,
-  0x22,0x7A,0x8C,0x79,0x00,0x78,0x20,0x90,0x1A,0x70,0xB1,0xAC,0xE5,0x20,0xF3,0x09,
-  0xA3,0xDA,0xF7,0x22,0x7A,0x8C,0x79,0x00,0x90,0x1A,0x70,0xE3,0xB1,0xB1,0x09,0xA3,
-  0xDA,0xF9,0x22,0x78,0x80,0x76,0xFF,0x08,0x76,0x15,0x08,0x76,0x01,0x08,0x76,0xFF,
-  0x08,0x76,0x05,0x08,0x76,0xFF,0x08,0x76,0x09,0x08,0x76,0x30,0x08,0x76,0x01,0x08,
-  0x76,0xFF,0x08,0x08,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,
-  0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0x04,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,
-  0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0x28,0x08,0x76,0x50,0x08,0x76,
-  0x04,0x08,0x76,0xFF,0x08,0x76,0x02,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,
-  0x08,0x76,0x00,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0x00,0x08,
-  0x76,0x00,0x08,0x76,0x02,0x08,0x76,0x00,0x22,0x78,0x88,0xE6,0x14,0xA2,0xE1,0x92,
-  0x22,0xA2,0xE0,0x92,0x21,0x78,0x84,0x74,0x50,0x96,0x50,0x02,0x76,0x50,0x78,0x86,
-  0x74,0x0D,0x96,0x50,0x02,0x76,0x0D,0x86,0x3B,0x78,0x9C,0xE6,0x75,0x3A,0xFF,0xB4,
-  0x02,0x03,0x75,0x3A,0xA0,0xB4,0x03,0x03,0x75,0x3A,0x82,0x75,0x52,0x00,0x78,0xA0,
-  0xE6,0xF9,0x60,0x0F,0x78,0xA6,0xB6,0x01,0x04,0x74,0x53,0x80,0x02,0x74,0x28,0x24,
-  0x09,0xD9,0xFC,0xF5,0x52,0x78,0x98,0x86,0x54,0x78,0x8D,0xE6,0x23,0xF9,0x54,0x01,
-  0xF5,0x51,0xE9,0x54,0xFE,0xF5,0x50,0xB6,0xFF,0x03,0x75,0x50,0xFF,0x22,0x75,0x55,
-  0x00,0x75,0x56,0x00,0x75,0x97,0xDE,0x75,0x97,0xAD,0x75,0x81,0xB0,0x43,0xFF,0x80,
-  0x75,0xEF,0x06,0x75,0xA9,0x00,0x12,0x04,0x87,0x75,0x80,0xFF,0x75,0xF1,0xF0,0x75,
-  0xA4,0x00,0x75,0x80,0xFF,0x75,0xD4,0xFF,0x75,0x90,0x00,0x75,0xF2,0x3F,0x75,0xA5,
-  0x3F,0x75,0x90,0x00,0x75,0xD5,0xFF,0x75,0xA6,0x01,0x75,0xA7,0x20,0x75,0xF3,0x01,
-  0x75,0xCC,0x01,0x75,0xA7,0x00,0x75,0xE3,0x40,0x75,0xE2,0x02,0x12,0x04,0x87,0xE4,
-  0xF8,0xF6,0xD8,0xFD,0xD1,0x33,0xB1,0x26,0xD1,0xA9,0xC2,0xAF,0x12,0x03,0x71,0x12,
-  0x04,0x49,0x12,0x04,0x6F,0x12,0x03,0x71,0xC2,0xAF,0x75,0x55,0x00,0x75,0x56,0x00,
-  0x12,0x04,0x87,0x75,0xA9,0x13,0x75,0xA7,0x10,0x75,0xC1,0x00,0x75,0xA7,0x00,0x78,
-  0x09,0x79,0x00,0x7A,0x00,0x30,0x85,0x0C,0xDA,0xFB,0xD9,0xF9,0xD8,0xF7,0x12,0x04,
-  0x11,0x02,0x1C,0x00,0x30,0x29,0x0E,0x12,0x04,0x0A,0x12,0x03,0x7D,0x12,0x03,0x7D,
-  0x12,0x03,0x7D,0xC2,0x29,0x75,0x88,0x51,0x75,0x8E,0x01,0x75,0x89,0xAA,0x75,0x8C,
-  0x00,0x75,0x8D,0x00,0x75,0xC8,0x04,0x75,0x91,0x04,0x75,0xD8,0x40,0x75,0xD9,0x08,
-  0x75,0xF7,0x81,0x75,0x9E,0x07,0x75,0x96,0x02,0x75,0xDA,0x42,0x75,0xDB,0x42,0x75,
-  0x9B,0x80,0x75,0x9D,0x00,0x78,0xA6,0xB6,0x01,0x05,0x75,0xD1,0x1C,0x80,0x03,0x75,
-  0xD1,0x0C,0x75,0xBC,0xB9,0x75,0xBB,0x10,0x75,0xE8,0x80,0x75,0xB2,0x01,0x12,0x03,
-  0x5F,0x12,0x0A,0x46,0x75,0xE4,0xD5,0x30,0x27,0x03,0x75,0xE4,0x5D,0xC2,0x13,0xC2,
-  0x14,0xC2,0x15,0xC2,0x28,0xC2,0x24,0x75,0xA8,0x2D,0x75,0xE6,0x80,0x75,0xB8,0x03,
-  0xD2,0xAF,0x75,0x8E,0x0C,0x75,0x58,0x80,0x75,0x57,0x10,0x75,0x5B,0x50,0x75,0x5E,
-  0xF7,0x75,0x5F,0xE7,0x75,0x60,0xD6,0x75,0x64,0xE1,0x75,0x61,0xEB,0x75,0x62,0xCA,
-  0x75,0x63,0xA9,0x75,0x30,0x0A,0x12,0x03,0x71,0xE5,0x30,0x60,0x2B,0x75,0x58,0xC0,
-  0x75,0x57,0x08,0x75,0x5B,0x28,0x75,0x5E,0xFF,0x75,0x5F,0xF7,0x75,0x60,0xEF,0x75,
-  0x64,0xE1,0x75,0x61,0xFB,0x75,0x62,0xEB,0x75,0x63,0xDA,0x75,0x30,0x0A,0x12,0x03,
-  0x71,0xE5,0x30,0x60,0x03,0x02,0x0F,0x78,0xC0,0xD0,0x75,0xD0,0x10,0xAF,0x8E,0xD0,
-  0xD0,0xD2,0x29,0x75,0x37,0x00,0xC2,0xAF,0x12,0x03,0xB3,0xD2,0xAF,0xC3,0xE5,0x32,
-  0x94,0x0A,0x40,0xF9,0xC2,0xAF,0x12,0x03,0xB9,0xD2,0xAF,0xE4,0xF5,0x42,0xF5,0x43,
-  0xF5,0x5C,0xF5,0x5D,0xF5,0x33,0xF5,0x3C,0xC3,0xE5,0x3C,0x94,0x5E,0x40,0x33,0x75,
-  0x3C,0x00,0x05,0x33,0x78,0x9A,0xE6,0x78,0x14,0x14,0x60,0x12,0x78,0x28,0x14,0x60,
-  0x0D,0x78,0x64,0x14,0x60,0x08,0x78,0xC8,0x14,0x60,0x03,0x75,0x33,0x00,0xC3,0xE5,
-  0x33,0x98,0x40,0x0E,0x15,0x33,0x78,0x04,0xC2,0xAF,0x12,0x04,0x87,0x12,0x04,0x22,
-  0xD2,0xAF,0x20,0x28,0x06,0x12,0x0A,0xF7,0x12,0x04,0xE2,0x30,0x25,0x0C,0xE5,0x31,
-  0x70,0x03,0x02,0x0F,0x78,0x12,0x0A,0x5A,0x80,0xAE,0x12,0x03,0x71,0x20,0x25,0xA8,
-  0x78,0xA7,0xB6,0x01,0x08,0x20,0x24,0x05,0x12,0x04,0x1D,0x80,0x9B,0xC2,0xAF,0x12,
-  0x04,0x87,0xE4,0x75,0x22,0x00,0x75,0x23,0x00,0x75,0x38,0x00,0x75,0x39,0x00,0x75,
-  0x66,0x00,0x79,0x84,0x87,0x4F,0x85,0x4F,0x4E,0x85,0x4F,0x4D,0x85,0x4F,0x53,0x75,
-  0xA7,0x10,0x75,0xC1,0x30,0x75,0xA7,0x00,0x75,0xA9,0x03,0xC3,0xE5,0x58,0x33,0xF5,
-  0x58,0xC3,0xE5,0x5B,0x33,0xF5,0x5B,0xC3,0xE5,0x57,0x33,0xF5,0x57,0xE5,0x5E,0xC5,
-  0x61,0xF5,0x5E,0xE5,0x5F,0xC5,0x62,0xF5,0x5F,0xE5,0x60,0xC5,0x63,0xF5,0x60,0x75,
-  0x64,0x3C,0xA2,0x21,0x92,0x12,0x30,0x22,0x04,0xA2,0x26,0x92,0x12,0xD2,0x10,0xD2,
-  0x11,0x75,0x34,0x00,0x75,0x36,0x0C,0x12,0x0A,0x04,0x12,0x0A,0x25,0x12,0x05,0xB6,
-  0x12,0x05,0xBD,0x12,0x05,0xB6,0x12,0x05,0xBD,0x12,0x05,0xB6,0xD2,0xAF,0x12,0x08,
-  0x46,0x12,0x09,0x2B,0x12,0x09,0x80,0x12,0x05,0xBD,0x12,0x08,0x3B,0x12,0x04,0x97,
-  0x12,0x09,0x2B,0x12,0x09,0xA1,0x12,0x05,0xBD,0x12,0x08,0x46,0x12,0x09,0x2B,0x12,
-  0x09,0xC2,0x12,0x05,0xBD,0x12,0x08,0x3B,0x12,0x09,0x2B,0x12,0x09,0xE3,0x12,0x05,
-  0xBD,0x12,0x08,0x46,0x12,0x09,0x2B,0x12,0x0A,0x04,0x12,0x05,0xBD,0x12,0x08,0x3B,
-  0x12,0x09,0x2B,0x12,0x0A,0x25,0x12,0x05,0xBD,0x12,0x04,0xE2,0x30,0x11,0x35,0x30,
-  0x10,0x14,0x85,0x4F,0x4D,0x85,0x4F,0x4E,0xC3,0xE5,0x34,0x94,0x18,0x50,0x05,0x30,
-  0x25,0x9C,0x80,0x78,0xC2,0x10,0x20,0x1D,0x1B,0xE5,0x36,0x14,0x60,0x0A,0xF5,0x36,
-  0x30,0x25,0x8B,0x20,0x22,0x88,0x80,0x64,0xC2,0x11,0x75,0x4D,0xFF,0x75,0x53,0xFF,
-  0xD2,0x1C,0x21,0x8E,0x75,0x37,0x00,0xD2,0x1B,0x30,0x25,0x13,0x20,0x22,0x0C,0x79,
-  0xA4,0xE7,0x60,0x07,0xC3,0xE5,0x32,0x94,0x03,0x50,0x41,0xE5,0x31,0x60,0x3D,0x20,
-  0x22,0x09,0xC3,0xE5,0x43,0x94,0xF0,0x50,0x33,0x21,0x8E,0x20,0x1D,0x12,0x20,0x12,
-  0x05,0x20,0x26,0x05,0x80,0xEC,0x20,0x26,0xE9,0xD2,0x1D,0x85,0x4F,0x4E,0x21,0xB5,
-  0x85,0x4F,0x4E,0xC3,0xE5,0x43,0x94,0x40,0x40,0x0B,0xC2,0x1D,0xA2,0x26,0x92,0x12,
-  0xD2,0x11,0x75,0x36,0x12,0x21,0x8E,0x20,0x1B,0x02,0x05,0x37,0xC2,0xAF,0x12,0x04,
-  0x87,0x75,0x22,0x00,0x75,0x23,0x00,0x75,0xA9,0x13,0x75,0xA7,0x10,0x75,0xC1,0x00,
-  0x75,0xA7,0x00,0xD3,0xE5,0x58,0x13,0xF5,0x58,0xC3,0xE5,0x5B,0x13,0xF5,0x5B,0xC3,
-  0xE5,0x57,0x13,0xF5,0x57,0xE5,0x5E,0xC5,0x61,0xF5,0x5E,0xE5,0x5F,0xC5,0x62,0xF5,
-  0x5F,0xE5,0x60,0xC5,0x63,0xF5,0x60,0x75,0x64,0xE1,0x20,0x25,0x20,0xD2,0x15,0xC3,
-  0xE5,0x37,0x94,0x03,0x50,0x06,0x12,0x03,0x71,0x02,0x11,0x0D,0xD2,0xAF,0x20,0x2A,
-  0x02,0xC2,0x24,0xC2,0xAF,0x12,0x04,0x16,0xD2,0xAF,0x02,0x10,0x78,0xD2,0xAF,0x20,
-  0x2A,0x02,0xC2,0x24,0x75,0x37,0x00,0x78,0xA4,0xE6,0x60,0x06,0xD2,0x91,0xD2,0x93,
-  0xD2,0x95,0x02,0x10,0x9B,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x0F,0x0E,
-  0x00,0x15,0xD0,0xFF,0x15,0x01,0xFF,0x19,0xFF,0x09,0x30,0x01,0xFF,0x55,0xAA,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0x04,0xFF,0xFF,0xFF,0xFF,0xFF,0x28,0x50,0x05,0xFF,0x02,
-  0xFF,0xFF,0xFF,0x00,0xFF,0xFF,0xFF,0x00,0x00,0x02,0x00,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0x23,0x41,0x5F,0x48,0x5F,0x32,0x35,0x23,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
-  0x23,0x42,0x4C,0x48,0x45,0x4C,0x49,0x24,0x45,0x46,0x4D,0x38,0x42,0x32,0x31,0x23,
-  0x42,0x6C,0x75,0x65,0x6A,0x61,0x79,0x20,0x28,0x2E,0x30,0x29,0x20,0x20,0x20,0x20,
-  0x00,0x3A,0x04,0x20,0x34,0x42,0x0D,0x00,0x45,0x2D,0x0D,0x00,0x34,0x42,0x0D,0x00,
-  0x4E,0x27,0xD3,0x00,0x45,0x2D,0xD0,0x19,0x34,0x19,0x00,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xC2,0xAF,0xC2,0xD3,0x75,0x97,0xDE,0x75,0x97,0xAD,0x75,0x81,0xC0,0x75,0xA9,0x00,
-  0x43,0xFF,0x80,0x75,0x24,0x38,0x75,0x25,0x03,0xB1,0xDB,0x75,0x29,0xA5,0x75,0x2A,
-  0xF1,0x43,0xF1,0x20,0x53,0xA4,0xDF,0xD2,0x85,0x75,0xD4,0xFF,0x75,0xE3,0x40,0x7D,
-  0xFA,0x78,0x03,0x79,0xE6,0x7C,0x10,0x75,0x22,0x00,0x75,0x23,0x00,0x90,0x1D,0xE8,
-  0x7B,0x06,0x75,0x24,0x98,0x75,0x25,0x01,0x30,0x85,0x02,0x81,0x48,0x20,0x85,0x08,
-  0xD8,0xFB,0xD9,0xF9,0xDC,0xF7,0x81,0xBA,0x30,0x85,0x08,0xD8,0xFB,0xD9,0xF9,0xDC,
-  0xF7,0x81,0xBA,0xB1,0x9B,0xE4,0x93,0xA3,0xC3,0x9A,0x60,0x04,0xDD,0xC3,0x81,0xBA,
-  0xDB,0xDB,0xB1,0x8D,0x60,0x02,0x81,0x31,0x7B,0x08,0xE4,0x93,0xFA,0xA3,0xB1,0x6E,
-  0xDB,0xF8,0x7A,0x30,0xB1,0x6E,0x75,0x22,0x00,0x75,0x23,0x00,0xB1,0x8D,0xEA,0xFC,
-  0xEB,0xFD,0xC3,0xED,0x94,0xFE,0x40,0x0E,0xB1,0x8D,0x8A,0x27,0x8B,0x28,0xED,0x30,
-  0xE0,0x04,0x8A,0x82,0x8B,0x83,0xB1,0x8D,0x7A,0xC2,0x70,0xD8,0xC3,0xED,0x94,0xFE,
-  0x60,0x19,0x50,0xCE,0xBD,0x00,0x29,0xEC,0x60,0x0F,0x75,0x20,0x00,0x75,0x21,0xFF,
-  0x75,0x29,0x00,0x75,0x2A,0x00,0x02,0x00,0x00,0x81,0x00,0xA8,0x27,0xA9,0x28,0x08,
-  0x09,0xD8,0x04,0xD9,0x02,0x81,0xDD,0xB1,0x91,0xEA,0xF2,0x81,0xD1,0x0D,0x81,0xA6,
-  0xC3,0xED,0x94,0x03,0x50,0x51,0xED,0xA2,0xE0,0x92,0x00,0x7A,0xC5,0xC3,0xE5,0x82,
-  0x94,0x00,0xE5,0x83,0x94,0x1C,0x50,0x8C,0x20,0x00,0x10,0x43,0x8F,0x02,0x43,0x8F,
-  0x01,0x85,0x29,0xB7,0x85,0x2A,0xB7,0xF0,0x30,0x00,0x27,0xA8,0x27,0xA9,0x28,0x08,
-  0x09,0x43,0x8F,0x01,0x53,0x8F,0xFD,0xD8,0x04,0xD9,0x02,0xA1,0x32,0xC3,0xE5,0x83,
-  0x94,0x1C,0x40,0x03,0xA3,0xA1,0x17,0xE2,0x85,0x29,0xB7,0x85,0x2A,0xB7,0xF0,0xA3,
-  0xA1,0x17,0x53,0x8F,0xFC,0x81,0x82,0x7A,0xC1,0xBD,0x03,0x0C,0xE4,0x93,0xA3,0xFA,
-  0xB1,0x52,0xDC,0xF8,0xB1,0x4A,0x81,0x82,0x81,0x84,0xAA,0x22,0xAB,0x23,0xB1,0x6E,
-  0xEB,0xFA,0xEA,0x62,0x22,0x75,0x26,0x08,0xC3,0xE5,0x23,0x13,0xF5,0x23,0xE5,0x22,
-  0x13,0xF5,0x22,0x50,0x06,0x63,0x23,0xA0,0x63,0x22,0x01,0xD5,0x26,0xEA,0xB1,0xDB,
-  0xB1,0xDB,0x75,0x26,0x0A,0xEA,0xF4,0x20,0x01,0x02,0xD2,0x85,0x30,0x01,0x02,0xC2,
-  0x85,0xB1,0xDB,0xC3,0x13,0x40,0x02,0xC2,0x01,0xD5,0x26,0xEB,0x22,0xB1,0x91,0xEA,
-  0xFB,0x20,0x85,0x02,0xA1,0x91,0x30,0x85,0x02,0xA1,0x96,0x75,0x26,0x08,0xAE,0x24,
-  0xAF,0x25,0xC3,0xEF,0x13,0xFF,0xEE,0x13,0xFE,0xB1,0xDF,0xB1,0xDB,0xC3,0xEA,0x13,
-  0x30,0x85,0x02,0x44,0x80,0xFA,0x30,0xE7,0x03,0x63,0x22,0x01,0xC3,0xE5,0x23,0x13,
-  0xF5,0x23,0xE5,0x22,0x13,0xF5,0x22,0x50,0x06,0x63,0x23,0xA0,0x63,0x22,0x01,0xD5,
-  0x26,0xD9,0xE5,0x22,0x65,0x23,0x65,0x23,0xF5,0x22,0x22,0xAE,0x24,0xAF,0x25,0x0E,
-  0x0F,0xDE,0xFE,0xDF,0xFC,0xD2,0x01,0x22,0x42,0x4C,0x48,0x65,0x6C,0x69,0x34,0x37,
-  0x31,0x64,0xE8,0xB2,0x06,0x01,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-};
-static const uint8_t C2_BLUEJAY_96_IMG[C2_FW_SIZE] PROGMEM = {
-  0x02,0x19,0xFD,0x02,0x03,0x25,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x00,0x80,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0x02,0x03,0x38,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x00,0xB0,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x02,0xF3,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x03,0x47,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0x02,0x03,0x12,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xC0,0xD0,0x75,0xD0,0x10,0x18,0xB8,0xCF,0x04,0x08,0x20,0x85,0x07,0xB2,0x85,0x86,
-  0x8A,0xD0,0xD0,0x32,0x53,0xA4,0xDF,0xD2,0x85,0xC2,0xA9,0x8F,0x8E,0x75,0x89,0xAA,
-  0xC2,0x89,0xC2,0x8B,0x75,0x8A,0x00,0xD2,0xA8,0xD2,0xAA,0xC2,0x28,0xD0,0xD0,0x32,
-  0xC2,0xA8,0xC2,0x8E,0x85,0x58,0x8B,0xC0,0xD0,0x75,0xD0,0x08,0xC0,0xE0,0xC0,0xF0,
-  0xC2,0xCA,0xA9,0xCC,0xAA,0xCD,0xD2,0xCA,0xC3,0xE9,0x95,0x59,0xF9,0xEA,0x95,0x5A,
-  0x70,0x49,0xC3,0xE9,0x95,0x5B,0x40,0x43,0x95,0x5B,0x50,0x3F,0xB8,0x10,0x3C,0x78,
-  0x00,0xA9,0x57,0x7D,0x00,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x2E,0x99,0xEC,0x33,
-  0xFC,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0x21,0x99,0xEC,0x33,0xFC,0x08,0xE2,
-  0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x14,0x99,0xEC,0x33,0xFC,0x08,0xE2,0xFD,0xC3,0x9E,
-  0xC3,0x99,0x40,0x07,0x99,0xEC,0x33,0xFC,0x08,0x80,0x02,0x80,0x6A,0xE2,0xFE,0xC3,
-  0x9D,0xC3,0x99,0x40,0x62,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,
-  0x40,0x55,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x48,0x99,
-  0xEB,0x33,0xFB,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0x3B,0x99,0xEB,0x33,0xFB,
-  0x08,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0x2E,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFD,
-  0xC3,0x9E,0xC3,0x99,0x40,0x21,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFE,0xC3,0x9D,0xC3,
-  0x99,0x40,0x14,0x99,0xEB,0x33,0xFB,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0x07,
-  0x99,0xEB,0x33,0xFB,0x08,0x80,0x1E,0x05,0x30,0xE5,0x30,0x70,0x02,0x15,0x30,0xC3,
-  0xE5,0x30,0x94,0x32,0x40,0x0A,0xD2,0x25,0x75,0x5C,0x00,0x75,0x5D,0x00,0x41,0xE3,
-  0x75,0x31,0x0A,0x41,0xE3,0xE2,0xFE,0xC3,0x9D,0xC3,0x99,0x40,0xDA,0x99,0xEA,0x33,
-  0xFA,0x08,0xE2,0xFD,0xC3,0x9E,0xC3,0x99,0x40,0xCD,0x99,0xEA,0x33,0xFA,0x08,0xE2,
-  0xFE,0xC3,0x9D,0xC3,0x99,0x40,0xC0,0x99,0xEA,0x33,0xFA,0x08,0xE2,0xFD,0xC3,0x9E,
-  0xC3,0x99,0x40,0xB3,0x99,0xEA,0x33,0xFA,0x08,0xEB,0xC4,0x6B,0x6C,0x6A,0x30,0x27,
-  0x01,0xF4,0x54,0x0F,0x70,0xA1,0xC3,0xEB,0xF4,0xFA,0x94,0x60,0xFB,0xEC,0xF4,0x54,
-  0x0F,0x94,0x00,0xFC,0x50,0x18,0xEA,0x7C,0x00,0x7B,0x00,0x60,0x0C,0xC3,0x13,0x50,
-  0x07,0xB5,0x5C,0x05,0x05,0x5D,0x80,0x06,0xE4,0xF5,0x5C,0x75,0x5D,0x00,0x30,0x22,
-  0x1B,0xC3,0xEB,0x94,0xD0,0xF5,0xF0,0xEC,0x94,0x07,0x40,0x03,0xAB,0xF0,0xFC,0x30,
-  0x21,0x01,0xB3,0x92,0x26,0xC3,0xEB,0x33,0xFB,0xEC,0x33,0xFC,0xEB,0x54,0xF0,0x4C,
-  0xC4,0x75,0xF0,0x05,0x84,0xFA,0xEC,0x13,0xFC,0xEB,0x13,0x2A,0xFB,0xEC,0x34,0x00,
-  0xFC,0x30,0xE3,0x04,0x7B,0xFF,0x7C,0x07,0x20,0x1C,0x27,0x30,0x11,0x24,0xEC,0x70,
-  0x0C,0x79,0x81,0x87,0xF0,0xC3,0xEB,0x95,0xF0,0x50,0x02,0xAB,0xF0,0xE5,0x37,0x60,
-  0x11,0x75,0xF0,0x28,0xA4,0x2B,0xFB,0xEC,0x34,0x00,0xFC,0x30,0xE3,0x04,0x7B,0xFF,
-  0x7C,0x07,0xEB,0x54,0xF8,0x4C,0xC4,0x23,0xF9,0x70,0x07,0xEB,0x70,0x04,0xD2,0x25,
-  0x80,0x05,0x75,0x32,0x00,0xC2,0x25,0xE5,0x30,0x60,0x02,0x15,0x30,0xC3,0xE5,0x4D,
-  0xFD,0x95,0x4E,0x40,0x02,0xAD,0x4E,0xC3,0xED,0x99,0x50,0x02,0xED,0xF9,0xE9,0xF4,
-  0xF9,0x7A,0x00,0xC3,0xE9,0x94,0x19,0xFB,0xEA,0x94,0x00,0xFC,0x50,0x05,0xE4,0xFB,
-  0xFC,0x80,0x0D,0xC3,0xEB,0x95,0x50,0xEC,0x95,0x51,0x40,0x04,0xAB,0x50,0xAC,0x51,
-  0x89,0xFC,0x8B,0xEA,0x75,0x31,0x0A,0x30,0x27,0x19,0x30,0x28,0x16,0x75,0x8E,0x01,
-  0x75,0x89,0xA2,0xD2,0x85,0x43,0xA4,0x20,0x78,0x00,0x85,0x64,0x8A,0xC2,0x8D,0xD2,
-  0xA9,0x80,0x09,0x78,0x00,0x75,0x8A,0x00,0xD2,0xA8,0xD2,0xAA,0xD0,0xF0,0xD0,0xE0,
-  0xD0,0xD0,0x32,0xC0,0xE0,0xC2,0xCF,0x05,0x3C,0xD2,0x23,0xE5,0x31,0x70,0x04,0xD2,
-  0x25,0x80,0x02,0x15,0x31,0x30,0x25,0x07,0xE5,0x32,0x04,0x60,0x02,0x05,0x32,0xD0,
-  0xE0,0x32,0xC2,0xAF,0x53,0xE6,0x7F,0x53,0x91,0x7F,0x75,0x92,0xFA,0x75,0x93,0xFF,
-  0xC2,0x18,0xD2,0xAF,0x32,0xC0,0xE0,0xE5,0x8A,0x85,0x58,0x8B,0xC0,0xD0,0x75,0xD0,
-  0x08,0xF2,0x08,0xD0,0xD0,0xD0,0xE0,0x32,0xC2,0xAA,0xD2,0x8E,0xC2,0xCA,0x85,0xCC,
-  0x59,0x85,0xCD,0x5A,0xD2,0xCA,0x32,0x32,0x7A,0x00,0x79,0x01,0x80,0x1E,0x7A,0x00,
-  0x79,0x05,0x80,0x18,0x7A,0x00,0x79,0x0A,0x80,0x12,0x7A,0x00,0x79,0x64,0x80,0x0C,
-  0x7A,0x00,0x79,0xC8,0x80,0x06,0x7A,0x00,0x79,0xFA,0x80,0x00,0x09,0x0A,0x80,0x09,
-  0x78,0x18,0x74,0xFF,0xD5,0xE0,0xFD,0xD8,0xF9,0xD9,0xF5,0xDA,0xF3,0x22,0x7A,0x42,
-  0x7B,0x35,0x80,0x24,0x7A,0x2D,0x7B,0x4D,0x80,0x1E,0x7A,0x26,0x7B,0x5C,0x80,0x18,
-  0x7A,0x19,0x7B,0x8C,0x80,0x12,0x7A,0x14,0x7B,0xAF,0x80,0x0C,0x7A,0x42,0x7B,0x1E,
-  0x80,0x06,0x7A,0x2D,0x7B,0x2C,0x80,0x00,0xE5,0x54,0x70,0x01,0x22,0x79,0x02,0xE4,
-  0xC2,0x93,0xD5,0xE0,0xFD,0xD2,0x92,0xD5,0xE0,0xFD,0xC2,0x92,0xD5,0xE0,0xFD,0xD2,
-  0x93,0xD5,0xE0,0xFD,0xE9,0x20,0xE0,0x02,0xD2,0x90,0x30,0xE0,0x02,0xD2,0x94,0xE5,
-  0x54,0xD5,0xE0,0xFD,0xE9,0x20,0xE0,0x02,0xC2,0x90,0x30,0xE0,0x02,0xC2,0x94,0x74,
-  0x96,0xD5,0xE0,0xFD,0xD9,0xC9,0xEA,0x78,0xC8,0xD8,0xFE,0xD5,0xE0,0xF9,0xDB,0xBD,
-  0xC2,0x93,0x22,0x71,0x7E,0x71,0x84,0x71,0x8A,0x22,0x71,0xA2,0x71,0x7E,0x22,0x71,
-  0x8A,0x71,0x84,0x71,0x7E,0x22,0x71,0xA2,0x71,0x9C,0x22,0x79,0x99,0x87,0x54,0xB8,
-  0x01,0x04,0x71,0x7E,0x80,0x17,0xB8,0x02,0x04,0x71,0x84,0x80,0x10,0xB8,0x03,0x04,
-  0x71,0x8A,0x80,0x09,0xB8,0x04,0x04,0x71,0x90,0x80,0x02,0x71,0x96,0x79,0x98,0x87,
-  0x54,0x22,0x90,0x1A,0x70,0xE4,0x93,0xF4,0x60,0x1D,0x7C,0x3E,0x90,0x1A,0x74,0xE4,
-  0x93,0xA3,0xFB,0x60,0x12,0xE4,0x93,0xFA,0x60,0x04,0x71,0xA8,0x80,0x06,0xEB,0xF9,
-  0x7A,0x00,0x71,0x6C,0xA3,0xDC,0xE8,0x22,0x78,0xA5,0xE6,0xF9,0x54,0x03,0x70,0x00,
-  0xE9,0x54,0x0C,0x70,0x00,0xE9,0x54,0x30,0x70,0x00,0xE9,0x54,0xC0,0x70,0x00,0x22,
-  0xC2,0x90,0xC2,0x92,0xC2,0x94,0xC2,0x91,0xC2,0x93,0xC2,0x95,0x75,0xD5,0xFF,0x22,
-  0x20,0x1E,0x32,0xA8,0x4F,0x20,0x10,0x2A,0x78,0xFF,0xE5,0x3B,0x60,0x24,0xE5,0x43,
-  0x60,0x20,0x74,0xFF,0x30,0x11,0x02,0x74,0x7F,0x85,0x43,0xF0,0x84,0x85,0x3B,0xF0,
-  0xA4,0xF8,0xC5,0xF0,0x60,0x04,0x75,0x4E,0xFF,0x22,0xC3,0xE8,0x95,0x4F,0x50,0x02,
-  0xA8,0x4F,0x88,0x4E,0x22,0xC3,0xE5,0x42,0x94,0xA0,0xE5,0x43,0x94,0x00,0xE5,0x4E,
-  0x50,0x03,0x14,0x80,0x01,0x04,0x60,0x02,0xF5,0x4E,0x22,0x10,0x23,0x01,0x22,0x05,
-  0x67,0xE5,0x67,0x54,0x07,0x60,0x01,0x22,0xE5,0x67,0x20,0xE3,0x35,0xE5,0x52,0x60,
-  0x26,0x75,0x53,0xFF,0xE5,0xBE,0x60,0x1F,0xE5,0xBD,0xC3,0x95,0x52,0x40,0x18,0x75,
-  0x53,0xC8,0x94,0x04,0x40,0x11,0x75,0x53,0x96,0x94,0x04,0x40,0x0A,0x75,0x53,0x64,
-  0x94,0x04,0x40,0x03,0x75,0x53,0x32,0x20,0x24,0x01,0x22,0x85,0x38,0x65,0x75,0x66,
-  0x0C,0x22,0xE5,0x52,0x60,0x0F,0xC3,0xE5,0x4D,0x95,0x53,0x60,0x08,0x40,0x04,0x15,
-  0x4D,0x80,0x02,0x05,0x4D,0x30,0x24,0x73,0xE5,0x67,0x54,0x38,0xB4,0x08,0x29,0xC3,
-  0xE5,0x39,0x94,0x78,0x50,0x03,0xE4,0x80,0x04,0x75,0xF0,0x09,0x84,0xA2,0x13,0x92,
-  0xE7,0xA2,0x14,0x92,0xE6,0xA2,0x15,0x92,0xE5,0xC2,0x13,0xC2,0x14,0xC2,0x15,0xF5,
-  0x65,0x75,0x66,0x0E,0x75,0xE8,0x90,0x22,0xB4,0x18,0x0A,0x75,0x65,0x88,0x75,0x66,
-  0x08,0x75,0xE8,0x90,0x22,0xB4,0x28,0x0A,0x75,0x65,0xAA,0x75,0x66,0x0A,0x75,0xE8,
-  0x90,0x22,0x78,0xA6,0xB6,0x01,0x0D,0xE5,0xBE,0x70,0x03,0xE4,0x80,0x18,0xE5,0xBD,
-  0x94,0x14,0x80,0x12,0xE5,0xBE,0x70,0x0A,0xE5,0xBD,0xC3,0x94,0xEB,0x50,0x07,0xE4,
-  0x80,0x04,0xE5,0xBD,0x24,0x14,0xF5,0x65,0x75,0x66,0x02,0x75,0xE8,0x90,0x22,0x75,
-  0x42,0x00,0x75,0x43,0xF0,0x22,0xC2,0xAF,0xC2,0xCA,0xA8,0xCC,0xA9,0xCD,0xAA,0x3C,
-  0x30,0xCF,0x01,0x0A,0xD2,0xCA,0xD2,0xAF,0xC3,0xEA,0x13,0xFA,0xE9,0x13,0xF9,0xE8,
-  0x13,0xF8,0x20,0x10,0x14,0xC3,0xE8,0x95,0x3D,0x88,0x3D,0xF8,0xE9,0x95,0x3E,0x89,
-  0x3E,0x54,0x7F,0xF9,0x30,0x1E,0x36,0xC1,0xC0,0xAB,0x3D,0xAC,0x3E,0xAD,0x3F,0x88,
-  0x3D,0x89,0x3E,0x8A,0x3F,0xC3,0xE8,0x9B,0xE9,0x9C,0xEA,0x9D,0x54,0x7F,0x60,0x08,
-  0x75,0x42,0xFF,0x75,0x43,0xFF,0xC1,0x8F,0xAE,0x40,0xAF,0x41,0x8B,0x40,0x8C,0x41,
-  0xC3,0xE8,0x9E,0xF8,0xE9,0x9F,0xF9,0xAA,0x42,0xAB,0x43,0x80,0x11,0xAA,0x42,0xAB,
-  0x43,0xC3,0xEB,0x94,0x04,0x40,0x48,0x94,0x04,0x40,0x13,0x20,0x11,0x26,0xC3,0xEB,
-  0x13,0xFD,0xEA,0x13,0xFC,0xC3,0xED,0x13,0xFD,0xEC,0x13,0xFC,0x80,0x4A,0xEB,0xC4,
-  0x23,0xFC,0xEA,0xC4,0x23,0x54,0x1F,0x4C,0xFC,0x7D,0x00,0xC3,0xE9,0x13,0xF9,0xE8,
-  0x13,0xF8,0x80,0x34,0xEB,0xC4,0x23,0xFC,0x54,0x1F,0xFD,0xEC,0x54,0xE0,0xFC,0xEA,
-  0xC4,0x23,0x54,0x1F,0x4C,0xFC,0xC3,0xE9,0x13,0xF9,0xE8,0x13,0xF8,0x80,0x19,0xEB,
-  0xC4,0xFC,0xEA,0xC4,0x54,0x0F,0x4C,0xFC,0x7D,0x00,0xC3,0xE9,0x13,0xF9,0xE8,0x13,
-  0xF8,0xC3,0xE9,0x13,0xF9,0xE8,0x13,0xF8,0xC3,0xEA,0x9C,0xFA,0xEB,0x9D,0xFB,0xEA,
-  0x28,0xF5,0x42,0xEB,0x39,0xF5,0x43,0x50,0x06,0x75,0x42,0xFF,0x75,0x43,0xFF,0xC3,
-  0xE5,0x43,0x94,0x02,0x50,0x02,0xD2,0x1E,0xE5,0x43,0xC4,0xFA,0x54,0x0F,0xFB,0xEA,
-  0x54,0xF0,0xFA,0xE5,0x42,0xC4,0x54,0x0F,0x4A,0xFA,0xC3,0xEA,0x94,0x02,0xFA,0xEB,
-  0x94,0x00,0xFB,0x40,0x05,0x70,0x48,0xEA,0x70,0x45,0x7A,0x01,0x7B,0x00,0x80,0x3F,
-  0xAA,0x42,0xAB,0x43,0xEB,0xC4,0xFC,0xEA,0xC4,0x54,0x0F,0x4C,0xFC,0xC3,0xEA,0x9C,
-  0xFA,0xEB,0x94,0x00,0xFB,0xE8,0x03,0x03,0x54,0x3F,0x2A,0xFA,0xEB,0x34,0x00,0xFB,
-  0x8A,0x42,0x8B,0x43,0xC3,0x94,0x02,0x40,0x02,0xC2,0x1E,0xEB,0xC4,0xFE,0x7B,0x00,
-  0xEA,0xC4,0x54,0x0F,0x4E,0xC3,0x94,0x02,0xFA,0x40,0x02,0x70,0x02,0x7A,0x01,0x20,
-  0x28,0x06,0x30,0x18,0x08,0x12,0x0A,0xE1,0x30,0x18,0x02,0x80,0xFB,0x85,0x49,0x92,
-  0x85,0x4A,0x93,0xD2,0x18,0x43,0xE6,0x80,0x78,0x92,0xE6,0xFF,0xC3,0xE4,0x9A,0xF8,
-  0xE4,0x9B,0xF9,0xC3,0xE8,0x33,0xF8,0xE9,0x33,0xF9,0x20,0x1E,0x7F,0x30,0x10,0x04,
-  0x7F,0x03,0x80,0x15,0xC3,0xE5,0x38,0x94,0x82,0x40,0x0E,0x0F,0x94,0x1E,0x40,0x01,
-  0x0F,0xC3,0xEF,0x94,0x06,0x40,0x02,0x7F,0x05,0xE8,0xFA,0xE9,0xFB,0xD3,0xE9,0x13,
-  0xFD,0xE8,0x13,0xFC,0x8C,0x47,0x8D,0x48,0x88,0x49,0x89,0x4A,0xC3,0xEF,0x94,0x03,
-  0x60,0x2B,0xEF,0x20,0xE0,0x0C,0xE8,0x2C,0xF8,0xE9,0x3D,0xF9,0xEC,0xFA,0xED,0xFB,
-  0x80,0x0B,0xE8,0xD3,0x38,0xF8,0xE9,0x39,0xF9,0x7A,0xFF,0x7B,0xFF,0xC3,0xEF,0x94,
-  0x03,0x40,0x0A,0x8A,0x4B,0x8B,0x4C,0x88,0x45,0x89,0x46,0x80,0x50,0x88,0x4B,0x89,
-  0x4C,0x8A,0x45,0x8B,0x46,0x30,0x10,0x45,0x75,0x4B,0xF0,0x75,0x4C,0xFF,0x75,0x47,
-  0xF0,0x75,0x48,0xFF,0x75,0x49,0xF0,0x75,0x4A,0xFF,0x80,0x31,0xE8,0xFA,0xD3,0x13,
-  0xFC,0x8C,0x47,0x88,0x49,0xC3,0xEF,0x94,0x03,0x60,0x1E,0xEF,0x20,0xE0,0x07,0xE8,
-  0x2C,0xF8,0xEC,0xFA,0x80,0x07,0xE8,0x28,0x24,0x01,0xF8,0x7A,0xFF,0xC3,0xEF,0x94,
-  0x03,0x40,0x06,0x8A,0x4B,0x88,0x45,0x80,0x04,0x88,0x4B,0x8A,0x45,0x20,0x28,0x06,
-  0x30,0x18,0x08,0x12,0x0A,0xE1,0x30,0x18,0x02,0x80,0xFB,0x75,0x35,0x02,0xD2,0x18,
-  0x43,0xE6,0x80,0x30,0x11,0x2D,0xA8,0x42,0xA9,0x43,0xC3,0xE9,0x13,0xF9,0xE8,0x13,
-  0xF8,0x30,0x10,0x04,0xE9,0x24,0x40,0xF9,0xC2,0xAF,0x53,0xE6,0x7F,0x75,0x91,0x00,
-  0xC3,0xE4,0x98,0xF5,0x94,0xE4,0x99,0xF5,0x95,0x75,0x91,0x04,0xD2,0x18,0x43,0xE6,
-  0x80,0xD2,0xAF,0x22,0x75,0xF0,0x00,0x30,0x1D,0x0E,0x75,0xF0,0x40,0x80,0x09,0x75,
-  0xF0,0x40,0x30,0x1D,0x03,0x75,0xF0,0x00,0xD2,0x19,0x75,0x44,0x00,0x7A,0x02,0x7B,
-  0x02,0x20,0x1E,0x1D,0x30,0x11,0x02,0xC2,0x19,0x30,0x10,0x06,0x7A,0x36,0x7B,0x36,
-  0x80,0x0F,0x7B,0x28,0xE5,0x43,0x70,0x01,0x04,0xFA,0xC3,0x94,0x28,0x40,0x02,0x7A,
-  0x28,0x20,0x18,0x11,0xE5,0x44,0x60,0x0D,0x30,0x10,0x03,0xD5,0x35,0x04,0xD2,0x1A,
-  0x80,0x67,0x12,0x07,0xEE,0x05,0x44,0xE5,0x9B,0x54,0x40,0xB5,0xF0,0x0D,0xE5,0x34,
-  0x60,0xBB,0x20,0x19,0xB8,0xDA,0xDA,0xC2,0x1A,0x80,0x4E,0x20,0x10,0x0B,0x20,0x19,
-  0x11,0x0A,0xC3,0xEA,0x9B,0x40,0xCA,0x80,0xA4,0x0A,0xC3,0xEA,0x9B,0x40,0x01,0x1A,
-  0x80,0xBF,0xC2,0x19,0x53,0xE6,0x7F,0x75,0x91,0x00,0x30,0x1E,0x11,0x75,0x94,0x00,
-  0x75,0x95,0xF0,0x75,0x91,0x04,0xD2,0x18,0x43,0xE6,0x80,0x02,0x08,0x3D,0xE5,0x43,
-  0x7E,0xFF,0xC3,0x33,0x40,0x09,0xC3,0x33,0x40,0x05,0xC3,0x33,0x40,0x01,0xFE,0xC3,
-  0xE4,0x9E,0x75,0x94,0x00,0xF5,0x95,0x80,0xDA,0xC2,0xAF,0x53,0xE6,0x7F,0x85,0x45,
-  0x92,0x85,0x46,0x93,0x75,0x91,0x00,0x85,0x4B,0x94,0x85,0x4C,0x95,0x75,0x91,0x04,
-  0xD2,0x18,0x43,0xE6,0x80,0xD2,0xAF,0x20,0x10,0x18,0x30,0x1A,0x17,0x20,0x11,0x14,
-  0x20,0x1D,0x11,0x20,0x19,0x0E,0xC2,0xAF,0x12,0x04,0x70,0x15,0x81,0x15,0x81,0x02,
-  0x12,0x4A,0x05,0x34,0x22,0xE5,0x38,0x75,0xF0,0x07,0xA4,0x30,0x19,0x04,0x05,0xF0,
-  0xD2,0x13,0xA2,0xF0,0x13,0xA2,0xF1,0x13,0xA2,0xF2,0x13,0xF5,0x38,0xC3,0x94,0x78,
-  0x50,0x03,0x75,0x38,0x78,0xC3,0xE5,0x38,0x95,0x39,0x40,0x03,0x85,0x38,0x39,0xC3,
-  0xE5,0x38,0x95,0x3A,0x40,0x0B,0xD2,0x14,0xC2,0x90,0xC2,0x92,0xC2,0x94,0x75,0xD5,
-  0xFF,0x20,0x28,0x05,0x30,0x18,0x07,0x51,0xE1,0x30,0x18,0x02,0x80,0xFB,0x85,0x47,
-  0x92,0x85,0x48,0x93,0xD2,0x18,0x43,0xE6,0x80,0x22,0x20,0x12,0x0F,0xC2,0xAF,0xC2,
-  0x93,0xD2,0x91,0x75,0xD5,0xCF,0xD2,0xAF,0x75,0x9F,0x20,0x22,0xC2,0xAF,0xC2,0x93,
-  0xD2,0x95,0x75,0xD5,0xFC,0xD2,0xAF,0x75,0x9F,0x20,0x22,0x20,0x12,0x0F,0xC2,0xAF,
-  0xC2,0x94,0x75,0xD5,0xF3,0xD2,0x91,0xD2,0xAF,0x75,0x9F,0x30,0x22,0xC2,0xAF,0xC2,
-  0x90,0x75,0xD5,0xF3,0xD2,0x95,0xD2,0xAF,0x75,0x9F,0x10,0x22,0x20,0x12,0x0F,0xC2,
-  0xAF,0xC2,0x91,0xD2,0x95,0x75,0xD5,0xF3,0xD2,0xAF,0x75,0x9F,0x10,0x22,0xC2,0xAF,
-  0xC2,0x95,0xD2,0x91,0x75,0xD5,0xF3,0xD2,0xAF,0x75,0x9F,0x30,0x22,0x20,0x12,0x0F,
-  0xC2,0xAF,0xC2,0x92,0x75,0xD5,0xFC,0xD2,0x95,0xD2,0xAF,0x75,0x9F,0x20,0x22,0xC2,
-  0xAF,0xC2,0x92,0x75,0xD5,0xCF,0xD2,0x91,0xD2,0xAF,0x75,0x9F,0x20,0x22,0x20,0x12,
-  0x0F,0xC2,0xAF,0xC2,0x95,0xD2,0x93,0x75,0xD5,0xFC,0xD2,0xAF,0x75,0x9F,0x30,0x22,
-  0xC2,0xAF,0xC2,0x91,0xD2,0x93,0x75,0xD5,0xCF,0xD2,0xAF,0x75,0x9F,0x10,0x22,0x20,
-  0x12,0x0F,0xC2,0xAF,0xC2,0x90,0x75,0xD5,0xCF,0xD2,0x93,0xD2,0xAF,0x75,0x9F,0x10,
-  0x22,0xC2,0xAF,0xC2,0x94,0x75,0xD5,0xFC,0xD2,0x93,0xD2,0xAF,0x75,0x9F,0x30,0x22,
-  0x74,0x32,0xA2,0x85,0x40,0x03,0x20,0x85,0xF7,0x50,0x03,0x30,0x85,0xF2,0xD5,0xE0,
-  0xF3,0x92,0x27,0x22,0xE5,0x5C,0x70,0x01,0x22,0xF8,0xC3,0x94,0x06,0x50,0x0F,0xC2,
-  0xAF,0x12,0x04,0x70,0x12,0x04,0x0B,0x12,0x03,0x60,0xD2,0xAF,0x80,0x7C,0xC3,0xE5,
-  0x5D,0x94,0x06,0x40,0x7B,0xB8,0x07,0x04,0xC2,0x21,0x80,0x6E,0xB8,0x08,0x04,0xD2,
-  0x21,0x80,0x67,0xB8,0x09,0x04,0xC2,0x22,0x80,0x60,0xB8,0x0A,0x04,0xD2,0x22,0x80,
-  0x59,0xB8,0x0D,0x0A,0x75,0x65,0x00,0x75,0x66,0x0E,0xD2,0x24,0x80,0x4C,0xB8,0x0E,
-  0x0A,0x75,0x65,0xFF,0x75,0x66,0x0E,0xC2,0x24,0x80,0x3F,0xB8,0x14,0x0C,0x79,0x88,
-  0xE7,0x14,0xA2,0xE0,0x92,0x21,0xC2,0x2A,0x80,0x30,0xB8,0x15,0x0D,0x79,0x88,0xE7,
-  0x14,0xA2,0xE0,0xB3,0x92,0x21,0xD2,0x2A,0x80,0x20,0xB8,0x0C,0x1D,0xE4,0xA2,0x21,
-  0x92,0xE0,0xA2,0x22,0x92,0xE1,0x04,0x79,0x88,0xF7,0x75,0x55,0xA5,0x75,0x56,0xF1,
-  0xB1,0x56,0x75,0x55,0x00,0x75,0x56,0x00,0xD2,0xAF,0x75,0x5C,0x00,0x75,0x5D,0x00,
-  0x22,0xC0,0xD0,0x75,0xD0,0x10,0xBE,0x00,0x39,0xE5,0x66,0x70,0x2E,0xC2,0xAF,0xE5,
-  0x42,0x85,0x43,0x27,0xD2,0xAF,0xA2,0x38,0x13,0xF9,0xA2,0x39,0x13,0x29,0xFA,0xE5,
-  0x27,0x03,0xC2,0xE7,0xF9,0x03,0xC2,0xE7,0x39,0xFB,0xE5,0x27,0x23,0x23,0x54,0xFC,
-  0xFC,0xC3,0xEA,0x9C,0xF5,0x26,0xEB,0x94,0x00,0xF5,0x27,0x0E,0x20,0x18,0x03,0xD0,
-  0xD0,0x22,0xBE,0x01,0x24,0xE5,0x66,0x70,0x10,0xE5,0x27,0x70,0x5D,0xE5,0x26,0x70,
-  0x11,0x75,0x27,0x0F,0x75,0x26,0xFF,0x80,0x09,0x85,0x65,0x26,0x85,0x66,0x27,0x75,
-  0x66,0x00,0x0E,0x20,0x18,0x03,0xD0,0xD0,0x22,0xBE,0x02,0x15,0xE5,0x26,0xC4,0x65,
-  0x26,0x65,0x27,0xF4,0x78,0xD0,0xA6,0x5E,0x91,0x07,0x0E,0x20,0x18,0x03,0xD0,0xD0,
-  0x22,0xBE,0x03,0x0B,0xE5,0x26,0x91,0x07,0x0E,0x20,0x18,0x03,0xD0,0xD0,0x22,0xBE,
-  0x04,0x0C,0xE5,0x26,0xC4,0x91,0x07,0x0E,0x20,0x18,0x03,0xD0,0xD0,0x22,0xE5,0x27,
-  0x91,0x07,0x08,0x7E,0x00,0xD0,0xD0,0xD2,0x28,0x22,0x20,0xE7,0x16,0x20,0xE6,0x1D,
-  0x20,0xE5,0x27,0x20,0xE4,0x34,0x20,0xE3,0x41,0x20,0xE2,0x50,0x20,0xE1,0x5C,0xE5,
-  0x26,0x80,0x9F,0xA2,0x37,0x33,0xF5,0x26,0x75,0x27,0x0F,0x80,0x95,0xA2,0x37,0x33,
-  0xA2,0x36,0x33,0xF5,0x26,0x75,0x27,0x0D,0x80,0x88,0xA2,0x37,0x33,0xA2,0x36,0x33,
-  0xA2,0x35,0x33,0xF5,0x26,0x75,0x27,0x0B,0x61,0x42,0xE5,0x26,0x54,0xF0,0xC2,0x3C,
-  0x45,0x27,0xC4,0xF5,0x26,0x75,0x27,0x09,0x61,0x42,0xE5,0x26,0xA2,0x38,0x13,0xA2,
-  0x39,0x13,0xA2,0x3A,0x13,0xF5,0x26,0x75,0x27,0x07,0x61,0x42,0xE5,0x26,0xA2,0x38,
-  0x13,0xA2,0x39,0x13,0xF5,0x26,0x75,0x27,0x05,0x61,0x42,0xE5,0x26,0xA2,0x38,0x13,
-  0xF5,0x26,0x75,0x27,0x03,0x61,0x42,0x54,0x0F,0x23,0x90,0x0C,0x0E,0x73,0x81,0x2E,
-  0x81,0x38,0x81,0x45,0x81,0x56,0x81,0x60,0x81,0x6D,0x81,0x77,0x81,0x8B,0x81,0x98,
-  0x81,0xAC,0x81,0xB3,0x81,0xC4,0x81,0xCE,0x81,0xE5,0x81,0xEF,0xA1,0x03,0x08,0xA6,
-  0x60,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x08,0xA6,
-  0x5E,0x08,0xA6,0x5E,0x22,0x86,0xF0,0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,
-  0xA6,0x60,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5E,0x08,0xA6,0x60,0x08,0xA6,0x5E,0x22,
-  0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5F,
-  0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x22,0x86,0xF0,0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,
-  0xF6,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5E,0x08,0xA6,
-  0x5E,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x22,0x86,0xF0,0xE5,0x5F,0xB5,0xF0,0x02,0xE5,
-  0x60,0xF6,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x60,0x08,
-  0xA6,0x5F,0x22,0x86,0xF0,0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,0xA6,0x5F,
-  0x08,0xA6,0x5F,0x22,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x08,0xA6,0x5F,0x22,0x86,0xF0,
-  0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,0xA6,
-  0x5E,0x08,0xA6,0x5E,0x22,0x08,0xA6,0x5F,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x22,0x86,
-  0xF0,0xE5,0x5F,0xB5,0xF0,0x02,0xE5,0x60,0xF6,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,
-  0xA6,0x5F,0x22,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,0xA6,0x5E,0x08,0xA6,0x5F,0x22,
-  0x90,0x1A,0x0D,0x78,0x20,0xB1,0x96,0xE5,0x20,0xB4,0x55,0x0A,0xA3,0xB1,0x96,0xE5,
-  0x20,0xB4,0xAA,0x02,0x80,0x12,0x75,0x55,0xA5,0x75,0x56,0xF1,0xD1,0x1D,0xB1,0x56,
-  0x75,0x55,0x00,0x75,0x56,0x00,0x80,0x1D,0x90,0x1A,0x03,0x78,0x80,0x7B,0x0A,0xB1,
-  0x96,0xA3,0x08,0xDB,0xFA,0x90,0x1A,0x0F,0x78,0x8C,0x7B,0x1C,0xB1,0x96,0xA3,0x08,
-  0xDB,0xFA,0x90,0x1A,0x2B,0x22,0xC2,0xAF,0xB1,0xD9,0xB1,0xFB,0xB1,0xB6,0x90,0x1A,
-  0x00,0x74,0x00,0xB1,0x9B,0xA3,0x74,0x15,0xB1,0x9B,0xA3,0x74,0xD0,0xB1,0x9B,0x90,
-  0x1A,0x03,0x78,0x80,0x7B,0x0A,0xB1,0x9A,0xA3,0x08,0xDB,0xFA,0x90,0x1A,0x0F,0x78,
-  0x8C,0x7B,0x1C,0xB1,0x9A,0xA3,0x08,0xDB,0xFA,0xB1,0xEC,0xD1,0x0E,0xB1,0xCA,0x90,
-  0x1A,0x2B,0x12,0x03,0x60,0x22,0xE4,0x93,0xF6,0x22,0xE6,0x43,0x8F,0x01,0x53,0x8F,
-  0xFD,0xFF,0xC3,0xE5,0x83,0x94,0x1C,0x40,0x01,0x22,0xEF,0x85,0x55,0xB7,0x85,0x56,
-  0xB7,0xF0,0x53,0x8F,0xFE,0x22,0x43,0x8F,0x02,0x43,0x8F,0x01,0x85,0x55,0xB7,0x85,
-  0x56,0xB7,0x90,0x1A,0x0D,0xF0,0x53,0x8F,0xFC,0x22,0x90,0x1A,0x0D,0x74,0x55,0xB1,
-  0x9B,0x90,0x1A,0x0E,0x74,0xAA,0xB1,0x9B,0x22,0x7A,0x30,0x79,0xD0,0x78,0x20,0x90,
-  0x1A,0x40,0xB1,0x96,0xE5,0x20,0xF7,0x09,0xA3,0xDA,0xF7,0x22,0x7A,0x30,0x79,0xD0,
-  0x90,0x1A,0x40,0xE7,0xB1,0x9B,0x09,0xA3,0xDA,0xF9,0x22,0x7A,0x8C,0x79,0x00,0x78,
-  0x20,0x90,0x1A,0x70,0xB1,0x96,0xE5,0x20,0xF3,0x09,0xA3,0xDA,0xF7,0x22,0x7A,0x8C,
-  0x79,0x00,0x90,0x1A,0x70,0xE3,0xB1,0x9B,0x09,0xA3,0xDA,0xF9,0x22,0x78,0x80,0x76,
-  0xFF,0x08,0x76,0x15,0x08,0x76,0x01,0x08,0x76,0xFF,0x08,0x76,0x05,0x08,0x76,0xFF,
-  0x08,0x76,0x09,0x08,0x76,0x60,0x08,0x76,0x01,0x08,0x76,0xFF,0x08,0x08,0x08,0x76,
-  0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,
-  0x08,0x76,0x04,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,
-  0x76,0xFF,0x08,0x76,0x28,0x08,0x76,0x50,0x08,0x76,0x04,0x08,0x76,0xFF,0x08,0x76,
-  0x02,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0x00,0x08,0x76,0xFF,
-  0x08,0x76,0xFF,0x08,0x76,0xFF,0x08,0x76,0x00,0x08,0x76,0x00,0x08,0x76,0x02,0x08,
-  0x76,0x00,0x22,0x78,0x88,0xE6,0x14,0xA2,0xE1,0x92,0x22,0xA2,0xE0,0x92,0x21,0x78,
-  0x84,0x74,0x50,0x96,0x50,0x02,0x76,0x50,0x78,0x86,0x74,0x0D,0x96,0x50,0x02,0x76,
-  0x0D,0x86,0x3B,0x78,0x9C,0xE6,0x75,0x3A,0xFF,0xB4,0x02,0x03,0x75,0x3A,0xA0,0xB4,
-  0x03,0x03,0x75,0x3A,0x82,0x75,0x52,0x00,0x78,0xA0,0xE6,0xF9,0x60,0x0F,0x78,0xA6,
-  0xB6,0x01,0x04,0x74,0x53,0x80,0x02,0x74,0x28,0x24,0x09,0xD9,0xFC,0xF5,0x52,0x78,
-  0x98,0x86,0x54,0x78,0x8D,0xE6,0x75,0x51,0x00,0xF5,0x50,0xB6,0xFF,0x03,0x75,0x50,
-  0xFF,0x22,0x75,0x55,0x00,0x75,0x56,0x00,0x75,0x97,0xDE,0x75,0x97,0xAD,0x75,0x81,
-  0xB0,0x43,0xFF,0x80,0x75,0xEF,0x06,0x75,0xA9,0x00,0x12,0x04,0x70,0x75,0x80,0xFF,
-  0x75,0xF1,0xF0,0x75,0xA4,0x00,0x75,0x80,0xFF,0x75,0xD4,0xFF,0x75,0x90,0x00,0x75,
-  0xF2,0x3F,0x75,0xA5,0x3F,0x75,0x90,0x00,0x75,0xD5,0xFF,0x75,0xA6,0x01,0x75,0xA7,
-  0x20,0x75,0xF3,0x01,0x75,0xCC,0x01,0x75,0xA7,0x00,0x75,0xE3,0x40,0x75,0xE2,0x02,
-  0x12,0x04,0x70,0xE4,0xF8,0xF6,0xD8,0xFD,0xD1,0x1D,0xB1,0x10,0xD1,0x93,0xC2,0xAF,
-  0x12,0x03,0x5A,0x12,0x04,0x32,0x12,0x04,0x58,0x12,0x03,0x5A,0xC2,0xAF,0x75,0x55,
-  0x00,0x75,0x56,0x00,0x12,0x04,0x70,0x75,0xA9,0x13,0x75,0xA7,0x10,0x75,0xC1,0x00,
-  0x75,0xA7,0x00,0x78,0x09,0x79,0x00,0x7A,0x00,0x30,0x85,0x0C,0xDA,0xFB,0xD9,0xF9,
-  0xD8,0xF7,0x12,0x03,0xFA,0x02,0x1C,0x00,0x30,0x29,0x0E,0x12,0x03,0xF3,0x12,0x03,
-  0x66,0x12,0x03,0x66,0x12,0x03,0x66,0xC2,0x29,0x75,0x88,0x51,0x75,0x8E,0x01,0x75,
-  0x89,0xAA,0x75,0x8C,0x00,0x75,0x8D,0x00,0x75,0xC8,0x04,0x75,0x91,0x04,0x75,0xD8,
-  0x40,0x75,0xD9,0x08,0x75,0xF7,0x80,0x75,0x9E,0x07,0x75,0x96,0x02,0x75,0xDA,0x42,
-  0x75,0xDB,0x42,0x75,0x9B,0x80,0x75,0x9D,0x00,0x78,0xA6,0xB6,0x01,0x05,0x75,0xD1,
-  0x1C,0x80,0x03,0x75,0xD1,0x0C,0x75,0xBC,0xB9,0x75,0xBB,0x10,0x75,0xE8,0x80,0x75,
-  0xB2,0x01,0x12,0x03,0x48,0x51,0x30,0x75,0xE4,0xD5,0x30,0x27,0x03,0x75,0xE4,0x5D,
-  0xC2,0x13,0xC2,0x14,0xC2,0x15,0xC2,0x28,0xC2,0x24,0x75,0xA8,0x2D,0x75,0xE6,0x80,
-  0x75,0xB8,0x03,0xD2,0xAF,0x75,0x8E,0x0C,0x75,0x58,0x80,0x75,0x57,0x10,0x75,0x5B,
-  0x50,0x75,0x5E,0xF7,0x75,0x5F,0xE7,0x75,0x60,0xD6,0x75,0x64,0xE1,0x75,0x61,0xEB,
-  0x75,0x62,0xCA,0x75,0x63,0xA9,0x75,0x30,0x0A,0x12,0x03,0x5A,0xE5,0x30,0x60,0x2B,
-  0x75,0x58,0xC0,0x75,0x57,0x08,0x75,0x5B,0x28,0x75,0x5E,0xFF,0x75,0x5F,0xF7,0x75,
-  0x60,0xEF,0x75,0x64,0xE1,0x75,0x61,0xFB,0x75,0x62,0xEB,0x75,0x63,0xDA,0x75,0x30,
-  0x0A,0x12,0x03,0x5A,0xE5,0x30,0x60,0x03,0x02,0x0F,0x5C,0xC0,0xD0,0x75,0xD0,0x10,
-  0xAF,0x8E,0xD0,0xD0,0xD2,0x29,0x75,0x37,0x00,0xC2,0xAF,0x12,0x03,0x9C,0xD2,0xAF,
-  0xC3,0xE5,0x32,0x94,0x0A,0x40,0xF9,0xC2,0xAF,0x12,0x03,0xA2,0xD2,0xAF,0xE4,0xF5,
-  0x42,0xF5,0x43,0xF5,0x5C,0xF5,0x5D,0xF5,0x33,0xF5,0x3C,0xC3,0xE5,0x3C,0x94,0x5E,
-  0x40,0x33,0x75,0x3C,0x00,0x05,0x33,0x78,0x9A,0xE6,0x78,0x14,0x14,0x60,0x12,0x78,
-  0x28,0x14,0x60,0x0D,0x78,0x64,0x14,0x60,0x08,0x78,0xC8,0x14,0x60,0x03,0x75,0x33,
-  0x00,0xC3,0xE5,0x33,0x98,0x40,0x0E,0x15,0x33,0x78,0x04,0xC2,0xAF,0x12,0x04,0x70,
-  0x12,0x04,0x0B,0xD2,0xAF,0x20,0x28,0x06,0x12,0x0A,0xE1,0x12,0x04,0xCB,0x30,0x25,
-  0x0C,0xE5,0x31,0x70,0x03,0x02,0x0F,0x5C,0x12,0x0A,0x44,0x80,0xAE,0x12,0x03,0x5A,
-  0x20,0x25,0xA8,0x78,0xA7,0xB6,0x01,0x08,0x20,0x24,0x05,0x12,0x04,0x06,0x80,0x9B,
-  0xC2,0xAF,0x12,0x04,0x70,0xE4,0x75,0x22,0x00,0x75,0x23,0x00,0x75,0x38,0x00,0x75,
-  0x39,0x00,0x75,0x66,0x00,0x79,0x84,0x87,0x4F,0x85,0x4F,0x4E,0x85,0x4F,0x4D,0x85,
-  0x4F,0x53,0x75,0xA7,0x10,0x75,0xC1,0x30,0x75,0xA7,0x00,0x75,0xA9,0x03,0xC3,0xE5,
-  0x58,0x33,0xF5,0x58,0xC3,0xE5,0x5B,0x33,0xF5,0x5B,0xC3,0xE5,0x57,0x33,0xF5,0x57,
-  0xE5,0x5E,0xC5,0x61,0xF5,0x5E,0xE5,0x5F,0xC5,0x62,0xF5,0x5F,0xE5,0x60,0xC5,0x63,
-  0xF5,0x60,0x75,0x64,0x3C,0xA2,0x21,0x92,0x12,0x30,0x22,0x04,0xA2,0x26,0x92,0x12,
-  0xD2,0x10,0xD2,0x11,0x75,0x34,0x00,0x75,0x36,0x0C,0x12,0x09,0xEE,0x12,0x0A,0x0F,
-  0x12,0x05,0x9F,0x12,0x05,0xA6,0x12,0x05,0x9F,0x12,0x05,0xA6,0x12,0x05,0x9F,0xD2,
-  0xAF,0x12,0x08,0x2F,0x12,0x09,0x15,0x12,0x09,0x6A,0x12,0x05,0xA6,0x12,0x08,0x24,
-  0x12,0x04,0x80,0x12,0x09,0x15,0x12,0x09,0x8B,0x12,0x05,0xA6,0x12,0x08,0x2F,0x12,
-  0x09,0x15,0x12,0x09,0xAC,0x12,0x05,0xA6,0x12,0x08,0x24,0x12,0x09,0x15,0x12,0x09,
-  0xCD,0x12,0x05,0xA6,0x12,0x08,0x2F,0x12,0x09,0x15,0x12,0x09,0xEE,0x12,0x05,0xA6,
-  0x12,0x08,0x24,0x12,0x09,0x15,0x12,0x0A,0x0F,0x12,0x05,0xA6,0x12,0x04,0xCB,0x30,
-  0x11,0x35,0x30,0x10,0x14,0x85,0x4F,0x4D,0x85,0x4F,0x4E,0xC3,0xE5,0x34,0x94,0x18,
-  0x50,0x05,0x30,0x25,0x9C,0x80,0x78,0xC2,0x10,0x20,0x1D,0x1B,0xE5,0x36,0x14,0x60,
-  0x0A,0xF5,0x36,0x30,0x25,0x8B,0x20,0x22,0x88,0x80,0x64,0xC2,0x11,0x75,0x4D,0xFF,
-  0x75,0x53,0xFF,0xD2,0x1C,0x21,0x71,0x75,0x37,0x00,0xD2,0x1B,0x30,0x25,0x13,0x20,
-  0x22,0x0C,0x79,0xA4,0xE7,0x60,0x07,0xC3,0xE5,0x32,0x94,0x03,0x50,0x41,0xE5,0x31,
-  0x60,0x3D,0x20,0x22,0x09,0xC3,0xE5,0x43,0x94,0xF0,0x50,0x33,0x21,0x71,0x20,0x1D,
-  0x12,0x20,0x12,0x05,0x20,0x26,0x05,0x80,0xEC,0x20,0x26,0xE9,0xD2,0x1D,0x85,0x4F,
-  0x4E,0x21,0x98,0x85,0x4F,0x4E,0xC3,0xE5,0x43,0x94,0x40,0x40,0x0B,0xC2,0x1D,0xA2,
-  0x26,0x92,0x12,0xD2,0x11,0x75,0x36,0x12,0x21,0x71,0x20,0x1B,0x02,0x05,0x37,0xC2,
-  0xAF,0x12,0x04,0x70,0x75,0x22,0x00,0x75,0x23,0x00,0x75,0xA9,0x13,0x75,0xA7,0x10,
-  0x75,0xC1,0x00,0x75,0xA7,0x00,0xD3,0xE5,0x58,0x13,0xF5,0x58,0xC3,0xE5,0x5B,0x13,
-  0xF5,0x5B,0xC3,0xE5,0x57,0x13,0xF5,0x57,0xE5,0x5E,0xC5,0x61,0xF5,0x5E,0xE5,0x5F,
-  0xC5,0x62,0xF5,0x5F,0xE5,0x60,0xC5,0x63,0xF5,0x60,0x75,0x64,0xE1,0x20,0x25,0x20,
-  0xD2,0x15,0xC3,0xE5,0x37,0x94,0x03,0x50,0x06,0x12,0x03,0x5A,0x02,0x10,0xF0,0xD2,
-  0xAF,0x20,0x2A,0x02,0xC2,0x24,0xC2,0xAF,0x12,0x03,0xFF,0xD2,0xAF,0x02,0x10,0x5B,
-  0xD2,0xAF,0x20,0x2A,0x02,0xC2,0x24,0x75,0x37,0x00,0x78,0xA4,0xE6,0x60,0x06,0xD2,
-  0x91,0xD2,0x93,0xD2,0x95,0x02,0x10,0x7E,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x02,0x0E,0xF2,
-  0x00,0x15,0xD0,0xFF,0x15,0x01,0xFF,0x19,0xFF,0x09,0x60,0x01,0xFF,0x55,0xAA,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0x04,0xFF,0xFF,0xFF,0xFF,0xFF,0x28,0x50,0x05,0xFF,0x02,
-  0xFF,0xFF,0xFF,0x00,0xFF,0xFF,0xFF,0x00,0x00,0x02,0x00,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0x23,0x41,0x5F,0x48,0x5F,0x32,0x35,0x23,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
-  0x23,0x42,0x4C,0x48,0x45,0x4C,0x49,0x24,0x45,0x46,0x4D,0x38,0x42,0x32,0x31,0x23,
-  0x42,0x6C,0x75,0x65,0x6A,0x61,0x79,0x20,0x28,0x2E,0x30,0x29,0x20,0x20,0x20,0x20,
-  0x00,0x3A,0x04,0x20,0x34,0x42,0x0D,0x00,0x45,0x2D,0x0D,0x00,0x34,0x42,0x0D,0x00,
-  0x4E,0x27,0xD3,0x00,0x45,0x2D,0xD0,0x19,0x34,0x19,0x00,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-  0xC2,0xAF,0xC2,0xD3,0x75,0x97,0xDE,0x75,0x97,0xAD,0x75,0x81,0xC0,0x75,0xA9,0x00,
-  0x43,0xFF,0x80,0x75,0x24,0x38,0x75,0x25,0x03,0xB1,0xDB,0x75,0x29,0xA5,0x75,0x2A,
-  0xF1,0x43,0xF1,0x20,0x53,0xA4,0xDF,0xD2,0x85,0x75,0xD4,0xFF,0x75,0xE3,0x40,0x7D,
-  0xFA,0x78,0x03,0x79,0xE6,0x7C,0x10,0x75,0x22,0x00,0x75,0x23,0x00,0x90,0x1D,0xE8,
-  0x7B,0x06,0x75,0x24,0x98,0x75,0x25,0x01,0x30,0x85,0x02,0x81,0x48,0x20,0x85,0x08,
-  0xD8,0xFB,0xD9,0xF9,0xDC,0xF7,0x81,0xBA,0x30,0x85,0x08,0xD8,0xFB,0xD9,0xF9,0xDC,
-  0xF7,0x81,0xBA,0xB1,0x9B,0xE4,0x93,0xA3,0xC3,0x9A,0x60,0x04,0xDD,0xC3,0x81,0xBA,
-  0xDB,0xDB,0xB1,0x8D,0x60,0x02,0x81,0x31,0x7B,0x08,0xE4,0x93,0xFA,0xA3,0xB1,0x6E,
-  0xDB,0xF8,0x7A,0x30,0xB1,0x6E,0x75,0x22,0x00,0x75,0x23,0x00,0xB1,0x8D,0xEA,0xFC,
-  0xEB,0xFD,0xC3,0xED,0x94,0xFE,0x40,0x0E,0xB1,0x8D,0x8A,0x27,0x8B,0x28,0xED,0x30,
-  0xE0,0x04,0x8A,0x82,0x8B,0x83,0xB1,0x8D,0x7A,0xC2,0x70,0xD8,0xC3,0xED,0x94,0xFE,
-  0x60,0x19,0x50,0xCE,0xBD,0x00,0x29,0xEC,0x60,0x0F,0x75,0x20,0x00,0x75,0x21,0xFF,
-  0x75,0x29,0x00,0x75,0x2A,0x00,0x02,0x00,0x00,0x81,0x00,0xA8,0x27,0xA9,0x28,0x08,
-  0x09,0xD8,0x04,0xD9,0x02,0x81,0xDD,0xB1,0x91,0xEA,0xF2,0x81,0xD1,0x0D,0x81,0xA6,
-  0xC3,0xED,0x94,0x03,0x50,0x51,0xED,0xA2,0xE0,0x92,0x00,0x7A,0xC5,0xC3,0xE5,0x82,
-  0x94,0x00,0xE5,0x83,0x94,0x1C,0x50,0x8C,0x20,0x00,0x10,0x43,0x8F,0x02,0x43,0x8F,
-  0x01,0x85,0x29,0xB7,0x85,0x2A,0xB7,0xF0,0x30,0x00,0x27,0xA8,0x27,0xA9,0x28,0x08,
-  0x09,0x43,0x8F,0x01,0x53,0x8F,0xFD,0xD8,0x04,0xD9,0x02,0xA1,0x32,0xC3,0xE5,0x83,
-  0x94,0x1C,0x40,0x03,0xA3,0xA1,0x17,0xE2,0x85,0x29,0xB7,0x85,0x2A,0xB7,0xF0,0xA3,
-  0xA1,0x17,0x53,0x8F,0xFC,0x81,0x82,0x7A,0xC1,0xBD,0x03,0x0C,0xE4,0x93,0xA3,0xFA,
-  0xB1,0x52,0xDC,0xF8,0xB1,0x4A,0x81,0x82,0x81,0x84,0xAA,0x22,0xAB,0x23,0xB1,0x6E,
-  0xEB,0xFA,0xEA,0x62,0x22,0x75,0x26,0x08,0xC3,0xE5,0x23,0x13,0xF5,0x23,0xE5,0x22,
-  0x13,0xF5,0x22,0x50,0x06,0x63,0x23,0xA0,0x63,0x22,0x01,0xD5,0x26,0xEA,0xB1,0xDB,
-  0xB1,0xDB,0x75,0x26,0x0A,0xEA,0xF4,0x20,0x01,0x02,0xD2,0x85,0x30,0x01,0x02,0xC2,
-  0x85,0xB1,0xDB,0xC3,0x13,0x40,0x02,0xC2,0x01,0xD5,0x26,0xEB,0x22,0xB1,0x91,0xEA,
-  0xFB,0x20,0x85,0x02,0xA1,0x91,0x30,0x85,0x02,0xA1,0x96,0x75,0x26,0x08,0xAE,0x24,
-  0xAF,0x25,0xC3,0xEF,0x13,0xFF,0xEE,0x13,0xFE,0xB1,0xDF,0xB1,0xDB,0xC3,0xEA,0x13,
-  0x30,0x85,0x02,0x44,0x80,0xFA,0x30,0xE7,0x03,0x63,0x22,0x01,0xC3,0xE5,0x23,0x13,
-  0xF5,0x23,0xE5,0x22,0x13,0xF5,0x22,0x50,0x06,0x63,0x23,0xA0,0x63,0x22,0x01,0xD5,
-  0x26,0xD9,0xE5,0x22,0x65,0x23,0x65,0x23,0xF5,0x22,0x22,0xAE,0x24,0xAF,0x25,0x0E,
-  0x0F,0xDE,0xFE,0xDF,0xFC,0xD2,0x01,0x22,0x42,0x4C,0x48,0x65,0x6C,0x69,0x34,0x37,
-  0x31,0x64,0xE8,0xB2,0x06,0x01,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
-};
-
-static void c2BusBegin(bool swap = false) {
-  g_dshotHold = true;
-  delay(5);
-  C2_PIN_CK = swap ? GPIO_NUM_40 : GPIO_NUM_41;
-  C2_PIN_D  = swap ? GPIO_NUM_41 : GPIO_NUM_40;
-  Wire.end();
-  delay(2);
-  gpio_reset_pin(GPIO_NUM_40);
-  gpio_reset_pin(GPIO_NUM_41);
-  gpio_config_t ck = {};
-  ck.pin_bit_mask = (1ULL << C2_PIN_CK);
-  ck.mode = GPIO_MODE_OUTPUT;
-  ck.pull_up_en = GPIO_PULLUP_ENABLE;
-  ck.pull_down_en = GPIO_PULLDOWN_DISABLE;
-  ck.intr_type = GPIO_INTR_DISABLE;
-  gpio_set_level(C2_PIN_CK, 1);
-  gpio_config(&ck);
-
-  gpio_config_t cd = {};
-  cd.pin_bit_mask = (1ULL << C2_PIN_D);
-  cd.mode = GPIO_MODE_INPUT_OUTPUT_OD;
-  cd.pull_up_en = GPIO_PULLUP_ENABLE;
-  cd.pull_down_en = GPIO_PULLDOWN_DISABLE;
-  cd.intr_type = GPIO_INTR_DISABLE;
-  gpio_set_level(C2_PIN_D, 1);
-  gpio_config(&cd);
-  esp_rom_delay_us(60);
-}
-
-static void c2ResetPulse() {
-  portENTER_CRITICAL(&g_c2Mux);
-  gpio_set_level(C2_PIN_CK, 0);
-  esp_rom_delay_us(35);
-  gpio_set_level(C2_PIN_CK, 1);
-  portEXIT_CRITICAL(&g_c2Mux);
-  esp_rom_delay_us(15);
-}
-
-static void c2BusEnd() {
-  c2ResetPulse();
-  delay(3);
-  gpio_set_level(C2_PIN_CK, 1);
-  gpio_set_level(C2_PIN_D, 1);
-  gpio_set_direction(C2_PIN_CK, GPIO_MODE_INPUT);
-  gpio_set_direction(C2_PIN_D, GPIO_MODE_INPUT);
-  Wire.begin(PIN_SDA, PIN_SCL, 400000);
-  g_dshotHold = false;
-}
-
-static inline void c2Strobe() {
-  portENTER_CRITICAL(&g_c2Mux);
-  gpio_set_level(C2_PIN_CK, 0);
-  esp_rom_delay_us(1);
-  gpio_set_level(C2_PIN_CK, 1);
-  portEXIT_CRITICAL(&g_c2Mux);
-  esp_rom_delay_us(15);
-}
-
-static inline void c2WriteBit(uint8_t b) {
-  gpio_set_level(C2_PIN_D, b ? 1 : 0);
-  if (b) esp_rom_delay_us(20);
-  c2Strobe();
-}
-
-static inline uint8_t c2ReadBit() {
-  gpio_set_level(C2_PIN_D, 1);
-  esp_rom_delay_us(10);
-  c2Strobe();
-  return gpio_get_level(C2_PIN_D) ? 1 : 0;
-}
-
-static void c2WriteAddr(uint8_t addr) {
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-  c2WriteBit(1); c2WriteBit(1);
-  for (int i = 0; i < 8; i++) c2WriteBit((addr >> i) & 1);
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-}
-
-static uint8_t c2ReadAddr() {
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-  c2WriteBit(0); c2WriteBit(1);
-  uint8_t v = 0;
-  for (int i = 0; i < 8; i++) v |= (c2ReadBit() << i);
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-  return v;
-}
-
-static bool c2WriteData(uint8_t val) {
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-  c2WriteBit(1); c2WriteBit(0);
-  c2WriteBit(0); c2WriteBit(0);
-  for (int i = 0; i < 8; i++) c2WriteBit((val >> i) & 1);
-  bool ok = false;
-  for (int w = 0; w < 200; w++) {
-    if (c2ReadBit()) { ok = true; break; }
-  }
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-  return ok;
-}
-
-static bool c2ReadData(uint8_t &out) {
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-  c2WriteBit(0); c2WriteBit(0);
-  c2WriteBit(0); c2WriteBit(0);
-  bool ok = false;
-  for (int w = 0; w < 200; w++) {
-    if (c2ReadBit()) { ok = true; break; }
-  }
-  uint8_t v = 0;
-  for (int i = 0; i < 8; i++) v |= (c2ReadBit() << i);
-  gpio_set_level(C2_PIN_D, 1);
-  c2Strobe();
-  out = v;
-  return ok;
-}
-
-static bool c2PollInBusy() {
-  for (int i = 0; i < 5000; i++) {
-    if ((c2ReadAddr() & 0x02) == 0) return true;
-    esp_rom_delay_us(10);
-  }
-  return false;
-}
-
-static bool c2PollOutReady() {
-  for (int i = 0; i < 15000; i++) {
-    if ((c2ReadAddr() & 0x01) != 0) return true;
-    esp_rom_delay_us(10);
-  }
-  return false;
-}
-
-static bool c2FpWrite(uint8_t b) {
-  c2WriteAddr(C2_FPDAT);
-  if (!c2WriteData(b)) return false;
-  return c2PollInBusy();
-}
-
-static bool c2FpRead(uint8_t &out) {
-  if (!c2PollOutReady()) return false;
-  c2WriteAddr(C2_FPDAT);
-  return c2ReadData(out);
-}
-
-static bool c2InitPI(uint8_t &dev, uint8_t &rev) {
-  c2ResetPulse();
-  c2WriteAddr(0x00);
-  if (!c2ReadData(dev)) return false;
-  c2WriteAddr(0x01);
-  if (!c2ReadData(rev)) return false;
-  if (dev != 0x32) return false;
-  c2WriteAddr(0x02);
-  c2WriteData(0x02);
-  c2WriteData(0x04);
-  c2WriteData(0x01);
-  delay(25);
-  return true;
-}
-
-static bool c2ReadFlashBlock(uint16_t addr, uint8_t *dst, uint8_t len) {
-  if (!c2FpWrite(0x06)) return false;
-  uint8_t st = 0;
-  if (!c2FpRead(st) || st != 0x0D) return false;
-  if (!c2FpWrite((addr >> 8) & 0xFF)) return false;
-  if (!c2FpWrite(addr & 0xFF)) return false;
-  if (!c2FpWrite(len)) return false;
-  if (!c2FpRead(st) || st != 0x0D) return false;
-  for (uint8_t i = 0; i < len; i++) {
-    if (!c2FpRead(dst[i])) return false;
-  }
-  return true;
-}
-
-static bool c2EraseAll() {
-  if (!c2FpWrite(0x03)) return false;
-  uint8_t st = 0;
-  if (!c2FpRead(st) || st != 0x0D) return false;
-  if (!c2FpWrite(0xDE)) return false;
-  if (!c2FpWrite(0xAD)) return false;
-  if (!c2FpWrite(0xA5)) return false;
-  if (!c2FpRead(st) || st != 0x0D) return false;
-  return true;
-}
-
-static bool c2WriteFlashBlock(uint16_t addr, const uint8_t *src, uint8_t len) {
-  if (!c2FpWrite(0x07)) return false;
-  uint8_t st = 0;
-  if (!c2FpRead(st) || st != 0x0D) return false;
-  if (!c2FpWrite((addr >> 8) & 0xFF)) return false;
-  if (!c2FpWrite(addr & 0xFF)) return false;
-  if (!c2FpWrite(len)) return false;
-  if (!c2FpRead(st) || st != 0x0D) return false;
-  for (uint8_t i = 0; i < len; i++) {
-    if (!c2FpWrite(src[i])) return false;
-  }
-  if (!c2FpRead(st) || st != 0x0D) return false;
-  return true;
-}
-
 static WebServer server(80);
 static DNSServer dns;
 
-// ---------------------------------------------------------------- 联网（v2）
-// 热点 DroneBench 一直开着（兜底）；另外连一个保存的 WiFi，电脑在同一网络就能无线调试 / 刷固件。
-static String netSsid, netPass;
-static uint32_t netTry = 0, netChk = 0;
-static bool netWasUp = false, mdnsOn = false;
-static void netLoad() { prefs.begin("net", true); netSsid = prefs.getString("ssid", ""); netPass = prefs.getString("pass", ""); prefs.end(); }
-static void netSave() { prefs.begin("net", false); prefs.putString("ssid", netSsid); prefs.putString("pass", netPass); prefs.end(); }
-static void netBegin() { if (netSsid.length()) { WiFi.begin(netSsid.c_str(), netPass.c_str()); netTry = millis(); } }
-static void netStatus() {
-  const bool up = WiFi.status() == WL_CONNECTED;
-  Serial.printf("#NET,%s,%d,%s\n", up ? "ok" : (netSsid.length() ? "wait" : "none"), up ? (int)WiFi.RSSI() : 0,
-                up ? WiFi.localIP().toString().c_str() : "-");
-}
-static String hexDec(const char* h) {
-  String o; int n = strlen(h);
-  for (int i = 0; i + 1 < n; i += 2) { char b[3] = {h[i], h[i + 1], 0}; o += (char)strtol(b, nullptr, 16); }
-  return o;
-}
-static void netLoop() {
-  const uint32_t now = millis();
-  if (now - netChk < 1000) return;
-  netChk = now;
-  const bool up = WiFi.status() == WL_CONNECTED;
-  if (up != netWasUp) {
-    netWasUp = up;
-    if (up && !mdnsOn) { mdnsOn = MDNS.begin("minidrone"); if (mdnsOn) MDNS.addService("http", "tcp", 80); }
-    netStatus();
-  }
-  if (!up && netSsid.length() && now - netTry > 20000) netBegin();
-}
-// 电脑每 40 ms 发一包：U,<seq>,<live>,<thr>,<r>,<p>,<y>
-// live=1 且已解锁 → 更新油门/杆位并喂心跳；不管怎样都回一包遥测：
-// T,<seq>,<vb>,<arm>,<fault>,<roll>,<pitch>,<gr>,<gp>,<gy>,<o1>,<o2>,<o3>,<o4>,<ax>,<ay>,<az>,<rssi>,<pg>
 static WiFiUDP udp;
-static void udpTask(void*) {
-  char b[128], o[220];
-  for (;;) {
-    int n = udp.parsePacket();
-    while (n > 0) {
-      int l = udp.read(b, sizeof(b) - 1);
-      b[l < 0 ? 0 : l] = 0;
-      unsigned seq = 0; int live = 0, t = 0; float r = 0, p = 0, y = 0;
-      if (b[0] == 'X') {             // 急停也走 UDP，不等网页服务
-        disarm(0);
-        for (int k = 0; k < 4; k++) g_jogPm[k] = 0;
-        g_spin = 0;
-      }
-      else if (b[0] == 'U' && sscanf(b, "U,%u,%d,%d,%f,%f,%f", &seq, &live, &t, &r, &p, &y) == 6) {
-        if (live && g_armed) {
-          if (t < 0) t = 0; if (t > 1000) t = 1000;
-          g_thr = t;
-          g_stkRoll  = r < -1 ? -1 : (r > 1 ? 1 : r);
-          g_stkPitch = p < -1 ? -1 : (p > 1 ? 1 : p);
-          g_stkYaw   = y < -1 ? -1 : (y > 1 ? 1 : y);
-          g_lastStick = millis();
-        }
-        snprintf(o, sizeof(o), "T,%u,%lu,%d,%lu,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%.2f,%.2f,%.2f,%d,%d,%.0f",
-                 seq, (unsigned long)vbatMv, g_armed ? 1 : 0, (unsigned long)g_fault,
-                 (double)g_roll, (double)g_pitch, (double)g_gr, (double)g_gp, (double)g_gy,
-                 (int)g_out[0], (int)g_out[1], (int)g_out[2], (int)g_out[3],
-                 (double)g_ax, (double)g_ay, (double)g_az, (int)WiFi.RSSI(), digitalRead(PIN_PGOOD), (double)g_yaw);
-        udp.beginPacket(udp.remoteIP(), udp.remotePort());
-        udp.write((const uint8_t*)o, strlen(o));
-        udp.endPacket();
-      }
-      n = udp.parsePacket();
-    }
-    vTaskDelay(pdMS_TO_TICKS(2));
-  }
-}
-
-static void netScan() {
-  if (g_armed || g_mode == M_SPIN) { Serial.println("#ERR,ARMED"); return; }
-  const int n = WiFi.scanNetworks(false, false);
-  for (int i = 0; i < n && i < 25; i++) {
-    String s = WiFi.SSID(i), h;
-    for (size_t k = 0; k < s.length(); k++) { char b[3]; snprintf(b, 3, "%02X", (uint8_t)s[k]); h += b; }
-    Serial.printf("#SCAN,%d,%d,%d,%s\n", (int)WiFi.RSSI(i), (int)WiFi.channel(i), (int)WiFi.encryptionType(i), h.c_str());
-    delay(2);
-  }
-  WiFi.scanDelete();
-  Serial.println("#SCAN,end");
-}
-
 static void sendJson(const char* s) {
   // iOS Safari 对 GET 缓存很激进，API 一律 no-store
   server.sendHeader("Cache-Control", "no-store");
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+
   server.send(200, "application/json; charset=utf-8", s);
 }
 
 // 状态 / 参数的 JSON 由 HTTP 与串口共用，保证"本地页和手机页看到的是同一份数据"
+static bool canArm(String& why);
 static void buildStateJson(char* j, size_t n) {
+  String reason;
+  if (!g_armed) canArm(reason);
   snprintf(j, n,
-           "{\"vb\":%lu,\"arm\":%d,\"mode\":%d,\"thr\":%d,\"sp\":%d,"
+           "{\"ver\":\"" FW_VER "\",\"vb\":%lu,\"arm\":%d,\"mode\":%d,\"thr\":%d,\"sp\":%d,"
            "\"d\":[%d,%d,%d,%d],"
            "\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.0f,"
            "\"gr\":%.1f,\"gp\":%.1f,\"gy\":%.1f,"
            "\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,"
            "\"hz\":%lu,\"dt\":%.1f,\"f\":%lu,\"imu\":%d,"
-           "\"rpm\":[%lu,%lu,%lu,%lu],\"tlm\":[%lu,%lu,%lu,%lu]}",
+           "\"rpm\":[%lu,%lu,%lu,%lu],\"tlm\":[%lu,%lu,%lu,%lu],\"tlmMiss\":[%lu,%lu,%lu,%lu],\"still\":%d,\"block\":\"%s\","
+           "\"guard\":6,\"boot\":%lu,\"tick\":%lu,\"challenge\":%lu,\"ack\":%lu,\"yp\":%.2f,\"sat\":%d,"
+           "\"tof\":%d,\"rs\":%u,\"rn\":%lu,\"fx\":%d,\"fy\":%d,\"fn\":%lu,\"fq\":%u,"
+           "\"bb\":%lu,\"frames\":%d,\"why\":%lu,\"drops\":%lu,\"zeroAt\":%lu,"
+           "\"cal\":%d,\"tries\":%lu,\"maxUs\":%lu,\"late\":%lu,\"pg\":%d,\"present\":%d,\"quiet\":%d,\"waking\":%d,\"altOn\":%d,\"posOn\":%d,\"altAct\":%d,\"posAct\":%d,\"baroMm\":%d,\"altEst\":%d,\"rst\":%d,\"px\":%.2f,\"py\":%.2f,\"low\":%d,\"al\":%d,\"alEn\":%d,\"lp\":%u,\"ln\":%lu,\"wl\":%lu,\"idx\":%d,\"idr\":%d,\"idt\":%d,\"bp\":%d}",
            (unsigned long)vbatMv, g_armed ? 1 : 0, (int)g_mode, (int)g_thr, (int)g_spin,
            (int)g_out[0], (int)g_out[1], (int)g_out[2], (int)g_out[3],
            (double)g_roll, (double)g_pitch, (double)g_yaw,
@@ -3401,27 +2822,58 @@ static void buildStateJson(char* j, size_t n) {
            (unsigned long)g_loopHz, g_loopHz ? (1000.0 / (double)g_loopHz) : 0.0,
            (unsigned long)g_fault, imuOK ? 1 : 0,
            (unsigned long)g_rpm[0], (unsigned long)g_rpm[1], (unsigned long)g_rpm[2], (unsigned long)g_rpm[3],
-           (unsigned long)g_tlmOk[0], (unsigned long)g_tlmOk[1], (unsigned long)g_tlmOk[2], (unsigned long)g_tlmOk[3]);
+           (unsigned long)g_tlmOk[0], (unsigned long)g_tlmOk[1], (unsigned long)g_tlmOk[2], (unsigned long)g_tlmOk[3],
+           (unsigned long)g_tlmMiss[0], (unsigned long)g_tlmMiss[1], (unsigned long)g_tlmMiss[2], (unsigned long)g_tlmMiss[3], gyroReady(millis())?1:0, reason.c_str(),
+           (unsigned long)bootId,(unsigned long)millis(),(unsigned long)armChallenge,(unsigned long)lastSeq,(double)P.yp,mixLimited?1:0,
+           rangeValue(millis()),tofStatus,(unsigned long)tofSeq,flowX,flowY,(unsigned long)flowSeq,flowQuality,
+           (unsigned long)bbSeq,(int)bbCount,(unsigned long)bbReason,(unsigned long)i2cFail,(unsigned long)g_zeroMs,
+           calibrating?1:0,(unsigned long)calTries,(unsigned long)maxPeriod,(unsigned long)longPeriods,
+           digitalRead(PIN_PGOOD),imuPresent?1:0,escQuiet?1:0,escWaking?1:0,
+           g_altHold?1:0,g_posHold?1:0,g_altActive?1:0,g_posActive?1:0,
+           hasBaro?(int)lrintf(baroAltMm):-9999,(int)lrintf(altFiltMm),(int)esp_reset_reason(),(double)posEstX,(double)posEstY,(int)g_lowBatSt,(int)g_autoLandSt,(int)g_autoLandEn,(unsigned)g_longStage,(unsigned long)g_longCnt,(unsigned long)g_wakeLongCnt,(int)ident168.info(),(int)ident168.reason,(int)((ident168.state==1||ident168.state==2)?((millis()-ident168.start)/1000u):0),((millis()-lastBbpAt)<4000u)?1:0);
 }
 
 static void buildParamsJson(char* j, size_t n) {
   snprintf(j, n,
-           "{\"angP\":%.2f,\"rp\":%.2f,\"ri\":%.3f,\"rd\":%.2f,"
-           "\"pp\":%.2f,\"pi\":%.3f,\"pd\":%.2f,\"yp\":%.2f,"
+           "{\"angP\":%.2f,\"rp\":%.2f,\"ri\":%.3f,\"rd\":%.3f,"
+           "\"pp\":%.2f,\"pi\":%.3f,\"pd\":%.3f,\"yp\":%.2f,\"yi\":%.3f,"
            "\"idle\":%d,\"mthr\":%d,\"mang\":%.0f,\"trMax\":%.0f,"
            "\"trimR\":%.2f,\"trimP\":%.2f,"
-           "\"sgR\":%d,\"sgP\":%d,\"sgY\":%d,\"rot\":%.1f}",
+           "\"altOn\":%d,\"posOn\":%d,\"stkOn\":%d,\"altMm\":%.0f,\"altP\":%.2f,\"altD\":%.2f,"
+           "\"flowP\":%.3f,\"flowSR\":%.0f,\"flowSP\":%.0f,"
+           "\"sgR\":%d,\"sgP\":%d,\"sgY\":%d,\"rot\":%.1f,\"autoLand\":%d,\"ident\":%d}",
            (double)P.angP,
            (double)P.rp, (double)P.ri, (double)P.rd,
            (double)P.pp, (double)P.pi, (double)P.pd,
-           (double)P.yp, P.idle, P.mthr, (double)P.mang, (double)P.trMax,
+           (double)P.yp, (double)g_yi,
+           P.idle, P.mthr, (double)P.mang, (double)P.trMax,
            (double)P.trimR, (double)P.trimP,
-           P.sgR, P.sgP, P.sgY, (double)g_rot);
+           g_altHold ? 1 : 0, g_posHold ? 1 : 0, g_stkHoriz ? 1 : 0,
+           (double)g_altTargetMm, (double)g_altP, (double)g_altD,
+           (double)g_flowP, (double)g_flowSignR, (double)g_flowSignP,
+           P.sgR, P.sgP, P.sgY, (double)g_rot, g_autoLandEn, g_identEn);
 }
 
 static void handleState() {
-  char j[512];
+  // Extend only HTTP state; UDP and WebSocket packet sizes stay unchanged.
+  { const uint32_t gn=millis(); if (g_lastGAt) { const uint32_t gap=gn-g_lastGAt; g_gGap=(uint16_t)constrain((float)gap,0.0f,2000.0f); } g_lastGAt=gn; }
+  char j[1280];
   buildStateJson(j, sizeof(j));
+  const size_t len = strlen(j);
+  if (!len || j[len-1] != '}') { server.send(500,"text/plain","state truncated"); return; }
+  uint32_t last[4];
+  for(int i=0;i<4;i++) last[i]=lastEscAt[i];
+  const uint32_t now=millis();
+  const size_t room=sizeof(j)-len+1;
+  const IPAddress lip = WiFi.localIP();
+  // v12.14: sta (connected?), sip (our STA address), rssi (dBm) so remote users see where/how strong the company link is
+  const int used=snprintf(j+len-1,room,",\"escAgeMs\":[%u,%u,%u,%u],\"stations\":%d,\"sta\":%d,\"sip\":\"%u.%u.%u.%u\",\"rssi\":%d,\"kr\":%.1f,\"kp\":%.1f,\"cr\":%.2f,\"cp\":%.2f}",
+    (unsigned)escAgeMs(now,last[0]),(unsigned)escAgeMs(now,last[1]),
+    (unsigned)escAgeMs(now,last[2]),(unsigned)escAgeMs(now,last[3]),
+    (int)WiFi.softAPgetStationNum(), (WiFi.status()==WL_CONNECTED)?1:0,
+    (unsigned)lip[0],(unsigned)lip[1],(unsigned)lip[2],(unsigned)lip[3], (int)WiFi.RSSI(),
+    0.0,(double)0.0,1.0,(double)1.0);
+  if (used<0 || (size_t)used>=room) { server.send(500,"text/plain","state overflow"); return; }
   sendJson(j);
 }
 
@@ -3432,205 +2884,512 @@ static void handleParams() {
 }
 
 // 解锁条件（对应成熟飞控的 arm check）
-static float yawJog(int i, int pm, int ms) {
-  jogStart(i, pm, ms);
-  float s = 0; const uint32_t t0 = millis();
-  while (millis() - t0 < (uint32_t)ms) { s += g_gy * 0.004f; delay(4); }
-  jogStart(i, 0, 100);
-  delay(500);
-  return s;
+// Sealed pages only. The current partial page is exported at rest with CSV.
+static Page164 view164;
+static void handlePages164(){
+  lastBbpAt=millis();
+  if(!bbReady || xSemaphoreTake(bbLock,0)!=pdTRUE){server.send(503,"text/plain","busy");return;}
+  uint32_t first=ring164.first(), last=ring164.last;
+  uint32_t id=strtoul(server.arg("id").c_str(),nullptr,10);
+  if(!id)id=first;
+  bool tail=bbFrozen && !g_armed && !pending164.load();
+  bool valid=id>=first && (id<last || (id==last && tail));
+  if(valid)view164=ring164.page(id);
+  xSemaphoreGive(bbLock);
+  server.sendHeader("Cache-Control","no-store");
+  server.sendHeader("X-Boot",String(bootId));
+  server.sendHeader("X-First",String(first));
+  server.sendHeader("X-Last",String(last));
+  server.sendHeader("X-Frozen",String((int)tail));
+  server.sendHeader("X-Lost",String(lost164.load()));
+  if(!valid){server.send(id<first?410:204,"text/plain","");return;}
+  server.setContentLength(8+view164.used);
+  server.send(200,"application/octet-stream","");
+  server.client().write((const uint8_t*)&view164,8+view164.used);
 }
-static void handleYawTest() {
-  if (g_armed) { server.send(409, "text/plain", "armed"); return; }
-  int pm = server.arg("pm").toInt(); if (pm <= 0) pm = 250; if (pm > 300) pm = 300;
-  int ms = server.arg("ms").toInt(); if (ms <= 0) ms = 700; if (ms > 1500) ms = 1500;
-  const float a1 = yawJog(0, pm, ms);
-  const float a2 = yawJog(1, pm, ms);
-  const float a3 = yawJog(2, pm, ms);
-  const float a4 = yawJog(3, pm, ms);
-  char j[140];
-  snprintf(j, sizeof(j), "{\"m1\":%.2f,\"m2\":%.2f,\"m3\":%.2f,\"m4\":%.2f,\"sgY\":%d}", a1, a2, a3, a4, P.sgY);
-  sendJson(j);
-}
-
 static void handleBB() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+
   server.sendHeader("Cache-Control", "no-store");
+  if(!bbReady || pending164.load() || !bbFrozen || g_armed) { server.send(409, "text/plain", "recording"); return; }
+  char head[768];
+  const uint32_t epoch=bbFlights;
+  if(xSemaphoreTake(bbLock,0)!=pdTRUE){server.send(503,"text/plain","busy");return;}
+  const int n=ring164.count;
+  uint32_t id=ring164.first(), last=ring164.last, removed=ring164.evicted;
+  xSemaphoreGive(bbLock);
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  char head[160];
-  snprintf(head, sizeof(head), "# seq=%lu reason=%lu frozen=%d n=%d angP=%.2f rp=%.2f ri=%.3f rd=%.3f iThr=%d yp=%.2f sgY=%d probeD=%.1f\n",
-           (unsigned long)bbSeq, (unsigned long)bbReason, bbFrozen ? 1 : 0, bbCount, P.angP, P.rp, P.ri, P.rd, g_iThr, P.yp, P.sgY, (double)g_probeD);
+  const Params& cfg = bbParams;
+  snprintf(head, sizeof(head), "# ver=" FW_VER " seq=%lu reason=%lu frozen=%d n=%d flights=%lu curFlight=%u angP=%.2f rp=%.2f ri=%.3f rd=%.3f iThr=%d yp=%.2f sgY=%d probeD=%.1f pp=%.3f pi=%.3f pd=%.4f yi=%.3f angI=%.3f mthr=%d idle=%d atArm=1 hz=500 attempts=%u lost=%u evicted=%u peak=%u maxSubmitUs=%u pages=%d\n",
+           (unsigned long)bbSeq, (unsigned long)bbReason, bbFrozen ? 1 : 0, n, (unsigned long)bbFlights, (unsigned)bbCurFlight, cfg.angP, cfg.rp, cfg.ri, cfg.rd, bbIThr, fmaxf(cfg.yp, 1.05f), cfg.sgY, 0.0, cfg.pp, cfg.pi, cfg.pd, bbYi, bbAngI, cfg.mthr, cfg.idle, (unsigned)attempts164.load(),(unsigned)lost164.load(),(unsigned)removed,(unsigned)peak164.load(),(unsigned)cost164.load(),ring164.cap);   // v12.4: print effective yaw kp
   server.send(200, "text/plain", head);
-  server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,oY,az,yaw\n");
-  if (!bb) return;
+
+  // v12.6: optional ?from=<row>&count=<rows> paging. The console archives a finished flight in small pages
+  // (150 rows each) with pauses in between, so /api/state and /api/arm stay responsive on Wi-Fi.
+
+  int from = 0, count = n;
+  if (server.hasArg("from") || server.hasArg("count")) {
+    from = server.hasArg("from") ? atoi(server.arg("from").c_str()) : 0;
+    count = server.hasArg("count") ? atoi(server.arg("count").c_str()) : n;
+  }
+  if (from < 0) from = 0; if (from > n) from = n;
+  if (count < 0) count = 0; if (count > n - from) count = n - from;
+  if (from == 0) server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,stY,oY,az,yaw,spY,itY,vb,cmd,age,seq,rpm1,rpm2,rpm3,rpm4,rangeMm,rangeSeq,dx,dy,flowSeq,dtUs,flags,escAge1,escAge2,escAge3,escAge4,baroMm,altEst,px,py,terrOff,fq,flight,chirpR,chirpP,identInfo,logTick\n");
   String chunk;
-  const int n = bbCount, start = (bbHead - n + BBN) % BBN;
-  for (int i = 0; i < n; i++) {
-    const BBRec& r = bb[(start + i) % BBN];
-    char l[170];
-    snprintf(l, sizeof(l), "%lu,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%.3f,%.1f\n",
+  int skip=from,pos=0,left=0;
+  Codec164 reader;
+  for(int i=0;i<count;){
+    while(!left){
+      if(id>last || g_armed || !bbFrozen || epoch!=bbFlights || xSemaphoreTake(bbLock,pdMS_TO_TICKS(5))!=pdTRUE){server.client().stop();return;}
+      const auto& pg=ring164.page(id);
+      bool valid=pg.id==id && epoch==bbFlights;
+      if(valid && skip>=pg.rows)skip-=pg.rows;
+      else if(valid){view164=pg;left=pg.rows;pos=0;reader=Codec164{};}
+      xSemaphoreGive(bbLock);
+      if(!valid){server.client().stop();return;}
+      ++id;
+    }
+    BBRec r;
+    if(!reader.read(view164,pos,r)){server.client().stop();return;}
+    --left;if(skip){--skip;continue;}++i;
+    char l[512];
+    snprintf(l, sizeof(l), "%lu,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%d,%.3f,%.1f,%.1f,%.1f,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%d,%d,%d,%u,%.2f,%.2f,%u,%lu\n",
              (unsigned long)r.ms, r.thr, r.roll / 10.0, r.pitch / 10.0, r.gr / 10.0, r.gp / 10.0, r.gy / 10.0,
-             r.spR, r.spP, r.oR, r.oP, r.o1, r.o2, r.o3, r.o4, r.itR, r.itP, r.stR / 100.0, r.stP / 100.0,
-             r.oY, r.az / 1000.0, r.yaw / 10.0);
+             r.spR, r.spP, r.oR, r.oP, r.o1, r.o2, r.o3, r.o4, r.itR, r.itP, r.stR / 100.0, r.stP / 100.0, r.stY / 100.0,
+             r.oY, r.az / 1000.0, r.yaw / 10.0, r.spY / 10.0, r.itY/10.0, r.vb,r.cmd,r.age,r.seq,
+             r.rpm[0],r.rpm[1],r.rpm[2],r.rpm[3],r.rangeMm,r.rangeSeq,r.dx,r.dy,r.flowSeq,r.dtUs,r.flags,
+             r.escAge[0],r.escAge[1],r.escAge[2],r.escAge[3],r.baroMm,r.altEst,r.px,r.py,r.terrOff,r.fq,r.flight, r.chirpR / 100.0, r.chirpP / 100.0, (unsigned)r.identInfo,(unsigned long)r.logTick);
     chunk += l;
-    if (chunk.length() > 1800) { server.sendContent(chunk); chunk = ""; }
+    if (chunk.length() > 1800) {
+      if (!server.client().connected() || g_armed || !bbFrozen) { server.client().stop(); return; }
+      server.sendContent(chunk); chunk = "";
+    }
   }
   if (chunk.length()) server.sendContent(chunk);
+  server.sendContent("");
 }
 
 static bool canArm(String& why) {
+  if (!chimeDone || otaOpen || stopPending || millis()<3500) { why="等待启动完成"; return false; }
+  if (!imuPresent) { why="IMU 初始化失败"; return false; }
+  if (calibrating || zeroReq) { why="正在采集陀螺零偏"; return false; }
+  if (!imuOK) { why="请放稳，等待自动校准"; return false; }
+  if (!bbReady) { why="黑匣子分配失败"; return false; }
+  if (g_loopHz < 450 || g_loopHz>550) { why="等待控制频率稳定"; return false; }
+  if (!attSeeded || !isfinite(g_roll) || !isfinite(g_pitch) ||
+      !(g_az>0.90f && g_az<1.10f) || fabsf(g_roll)>6 || fabsf(g_pitch)>6) {
+    why="请水平放置，倾角需在 6° 内"; return false;
+  }
+  if (P.sgR!=1 || P.sgP!=-1 || P.sgY!=-1 || g_rot!=90 ||
+      P.idle!=0 || P.mthr<650 || P.mthr>990 ||
+      !(P.angP>=2 && P.angP<=8 && P.rp>0 && P.rp<=1.5f && P.pp>0 && P.pp<=1.5f &&
+        P.ri>=0 && P.ri<=1.5f && P.pi>=0 && P.pi<=1.5f &&
+        P.rd>=0 && P.rd<=.025f && P.pd>=0 && P.pd<=.025f &&
+        P.yp>=0 && P.yp<=1.5f && g_yi>=0 && g_yi<=2 && g_angI==0 &&
+        P.mang>=5 && P.mang<=45 && P.trMax>=30 && P.trMax<=500 &&
+        fabsf(P.trimR)<=5 && fabsf(P.trimP)<=5 && g_iThr>=400 && g_iThr<=650)) {
+    why="检查机体方向、怠速或控制参数"; return false;
+  }
+  if (levelReq || !imuOK || g_fault&F_IMU) { why="等待 IMU 校准"; return false; }
+  const uint32_t now=millis();
+  const uint32_t sampled=batteryAt, mv=vbatMv;
+  const uint32_t stale=millis()-sampled;
+  if (!sampled || stale>500) { why="电压采样未更新，暂缓解锁"; return false; }
+  if (mv<3250) { why="电池电压不足，静置需 ≥3.25 V"; return false; }
+  if (mv>4400) { why="电压读数超过 4.40 V，请检查电池和采样"; return false; }
+  // Bidir-DShot RPM telemetry is diagnostic-only and must not block flight arming.
+  if (g_armed) { why="已解锁"; return false; }
+  if (!accCal) { why="加速度计校准不匹配"; return false; }
+  if (dirPending>=0) { why="电调临时方向待确认"; return false; }
+  if (!(P.yp > 0.001f)) { why = "偏航环未启用"; return false; }
+  if (g_dshotHold || g_mode != M_IDLE) { why = "请先退出测试"; return false; }
+  for (int i=0;i<4;i++) if (g_jogPm[i] || g_out[i] || (lastEscAt[i] && (int32_t)(now-lastEscAt[i])<250 && g_rpm[i])) { why="请先停转"; return false; }
   if (!imuOK) { why = "IMU 未就绪"; return false; }
   if (digitalRead(PIN_PGOOD)) { why = "座子/USB 有电，禁止解锁"; return false; }
   if (g_mode == M_SPIN) { why = "起转测试中"; return false; }
+  if (g_bumpCh >= 0) { why = "单路点动中"; return false; }
   if (g_thr > 0) { why = "油门不在 0"; return false; }
-  if (fabsf(g_roll) > 20.0f || fabsf(g_pitch) > 20.0f) { why = "机身没放平（倾角需 <20°）"; return false; }
-  if (fabsf(g_gr) > 25.0f || fabsf(g_gp) > 25.0f) { why = "机身还在动"; return false; }
-  if (vbatMv > 1000 && vbatMv < 3300) { why = "电池低于 3.3V"; return false; }
+  if (!gyroReady(millis())) { why="请静置一秒，若仍异常请校准陀螺仪"; return false; }
+  // v12.23 optical-flow health gate: the 20:14 flight had flowQuality ~0 throughout (lens obstructed / no floor texture),
+  // which silently disabled position hold (posConf=0) and the quad drifted into an obstacle. Refuse to arm without flow.
+  if (!flowVerified()) { why = "光流未就绪或数据不连续，请检查镜头与地面纹理"; return false; }
   return true;
 }
 
-static void handleArm() {
-  const int on = server.arg("on").toInt();
-  if (on) {
-    String why;
-    if (!canArm(why)) {
-      char j[128];
-      snprintf(j, sizeof(j), "{\"ok\":0,\"why\":\"%s\"}", why.c_str());
-      sendJson(j);
-      return;
-    }
-    g_thr = 0;
-    g_stkRoll = g_stkPitch = g_stkYaw = 0;
-    g_fault = 0;
-    pidR.reset(g_gr); pidP.reset(g_gp); pidY.reset(g_gy);
-    g_lastStick = millis();
-    g_armMs = millis(); bbStart();
-    g_mode = M_FLY;
-    g_armed = true;
-    Serial.println("#ACK,ARM");
+static bool paired() {
+  return true;
+}
+static bool stoppedForUpgrade() {
+  if(g_armed || g_mode!=M_IDLE || g_thr || g_spin || g_bumpCh>=0 || g_dshotHold || !chimeDone || stopPending) return false;
+  for(int i=0;i<4;i++) if(g_out[i] || g_rpm[i] || g_jogPm[i]) return false;
+  return true;
+}
+// Sleep, wake and arm requests are serialized on the HTTP loop. A polling
+// browser, a new connection, or an emergency stop cannot wake the ESCs.
+static bool freshStoppedEsc(uint32_t now) {
+  if(!stoppedForUpgrade() || lease) return false;
+  for(int i=0;i<4;i++) if(!lastEscAt[i] || (int32_t)(now-lastEscAt[i])>150) return false;
+  return true;
+}
+static void sleepEsc(){
+  armChallenge=esp_random()|1u;
+  escQuiet=true;
+  escWaking=false;
+  idleStart=0;
+}
+static void pollEscIdle(){
+  const uint32_t now=millis();
+  if(escQuiet) return;
+  if(escWaking && now-wakeStart>=1800) escWaking=false;
+  if(!g_armed && g_mode==M_IDLE && !lease && !otaOpen && chimeDone && !calibrating && !zeroReq){
+    if(!idleStart) idleStart=now;
+    else if(now-idleStart>=20000) sleepEsc();
   } else {
-    disarm(0);
-    Serial.println("#ACK,DISARM");
+    idleStart=0;
   }
+}
+static void handleQuiet(){
+  if(!paired() || otaOpen || calibrating || zeroReq || !stoppedForUpgrade() || lease) {
+    server.send(409,"text/plain","busy"); return;
+  }
+  sleepEsc();
   sendJson("{\"ok\":1}");
 }
-
+static void handleWake(){
+  if(!paired() || !escQuiet || !stoppedForUpgrade() || lease || otaOpen || calibrating || zeroReq){
+    server.send(409,"text/plain","busy");return;
+  }
+  for(int i=0;i<4;i++) lastEscAt[i]=0;
+  idleStart=wakeStart=millis();
+  armChallenge=esp_random()|1u;
+  escWaking=true;
+  escQuiet=false;
+  sendJson("{\"ok\":1}");
+}
+// Probe can only echo a timestamp and a status frame. Never calls an arming or output function.
+static void handleProbe(){
+  if(!paired() || g_armed || g_mode!=M_IDLE) {server.send(403,"text/plain","unavailable");return;}
+  handleState();
+}
+static bool parseUint(const String& v, uint32_t& out) {
+  if (!v.length() || v.length()>10) return false;
+  uint64_t n=0;
+  for(size_t i=0;i<v.length();i++){
+    if(v[i]<'0' || v[i]>'9') return false;
+    n=n*10+(v[i]-'0'); if(n>UINT32_MAX) return false;
+  }
+  out=(uint32_t)n; return true;
+}
+static bool parseDecimal(const String& v,float lo,float hi,float& out) {
+  if (!v.length() || v.length()>12) return false;
+  bool point=false,digit=false;
+  for (size_t i=0;i<v.length();i++) {
+    if (i==0 && v[i]=='-') continue;
+    if (v[i]=='.' && !point) { point=true; continue; }
+    if (v[i]<'0' || v[i]>'9') return false;
+    digit=true;
+  }
+  if(!digit) return false;
+  out=v.toFloat();
+  return isfinite(out) && out>=lo && out<=hi;
+}
+static void handleArm() {
+  if(server.arg("on")=="0"){stopPending=true;sendJson("{\"ok\":1}");return;}
+  uint32_t challenge=0,stamp=0;
+  if(!paired() || server.method()!=HTTP_POST || server.arg("on")!="1" ||
+      !parseUint(server.arg("challenge"),challenge) || challenge!=armChallenge ||
+      !parseUint(server.arg("tick"),stamp) || millis()-stamp>400) {
+    sendJson("{\"ok\":0,\"why\":\"操控页已过期，请刷新\"}");return;
+  }
+  String why;
+  if(g_armed || lease || !canArm(why)){
+    char msg[192]; snprintf(msg,sizeof(msg),"{\"ok\":0,\"why\":\"%s\"}",why.c_str());
+    sendJson(msg); return;
+  }
+  const uint32_t nextLease=esp_random()|1u;
+  armChallenge=esp_random()|1u;
+  // v12.9: do NOT touch flight state from this (core 0) task. Hand the arming request to the control task
+  // (core 1) and wait briefly for it to apply the reset and arm; it sets lease/g_armed/lastSeq itself.
+  armReqLease = nextLease; armReqMs = millis(); armReq = true;
+  const uint32_t t0 = millis();
+  while (armReq && (uint32_t)(millis() - t0) < ARM_REQ_TIMEOUT_MS) delay(1);
+  if (armReq || armDoneLease != nextLease || !g_armed || lease != nextLease) {
+    sendJson("{\"ok\":0,\"why\":\"解锁未执行\"}"); return;
+  }
+  char j[96];
+  snprintf(j,sizeof(j),"{\"ok\":1,\"lease\":%lu,\"tick\":%lu}",(unsigned long)nextLease,(unsigned long)millis());
+  sendJson(j);
+}
+static bool applyStick(uint32_t id,uint32_t seq,uint32_t tick,uint32_t t,float r,float p,float y) {
+  const uint32_t now=millis();
+  // v12.10 (Noah review): while the link has been silent > 900 ms the pilot page's own state.tick is stale, so the
+  // FIRST packet after recovery would be rejected by the tick check -> page shows ok:0 and stops the motors mid-air.
+  // When we are already in link-loss (last accepted packet older than 900 ms), accept a fresh next-seq packet
+  // regardless of the old tick; in normal operation the 900 ms tick check still applies.
+  const bool relinking = (now - g_lastStick) > 900u;
+  if(!id || id!=lease || !seq || (seq!=lastSeq+1 && seq!=lastSeq) || ((now-tick>900) && !relinking) || t>1000 ||   // v11.0: same-seq retry allowed (idempotent re-apply)
+     !(fabsf(r)<=1 && fabsf(p)<=1 && fabsf(y)<=1) ||
+     !g_armed || stopPending || g_mode!=M_FLY ||
+     (!lastSeq && (t || r || p || y))) return false;
+  g_stkRoll=r; g_stkPitch=p; g_stkYaw=y; g_thr=t;
+  g_lastStick=now; lastSeq=seq;
+  if(!g_armed || lease!=id) { g_thr=0;return false; }
+  return true;
+}
 static void handleStick() {
-  if (!g_armed) { sendJson("{\"ok\":0}"); return; }
-  int t = server.arg("thr").toInt();
-  if (t < 0) t = 0; if (t > 1000) t = 1000;
-  g_thr = t;
-  float r = server.arg("r").toFloat();
-  float p = server.arg("p").toFloat();
-  float y = server.arg("y").toFloat();
-  g_stkRoll  = r < -1 ? -1 : (r > 1 ? 1 : r);
-  g_stkPitch = p < -1 ? -1 : (p > 1 ? 1 : p);
-  g_stkYaw   = y < -1 ? -1 : (y > 1 ? 1 : y);
-  g_lastStick = millis();
+  uint32_t id=0,seq=0,t=0,tick=0;
+  float r=0,p=0,y=0;
+  if(!paired() || server.method()!=HTTP_POST ||
+     !parseUint(server.arg("lease"),id) || !parseUint(server.arg("seq"),seq) ||
+     !parseUint(server.arg("tick"),tick) || !parseUint(server.arg("thr"),t) ||
+     !parseDecimal(server.arg("r"),-1,1,r) || !parseDecimal(server.arg("p"),-1,1,p) ||
+     !parseDecimal(server.arg("y"),-1,1,y) || !applyStick(id,seq,tick,t,r,p,y)) {
+    sendJson("{\"ok\":0}");return;
+  }
+  // v12.17: lightweight stick ack includes vb so /api/stick never blocks waiting on /api/state
+  char ack[192];
+  snprintf(ack, sizeof(ack), "{\"ok\":1,\"seq\":%lu,\"tick\":%lu,\"arm\":%d,\"altEst\":%d,\"tof\":%d,\"f\":%lu,\"vb\":%u,\"td\":%d}",
+           (unsigned long)lastSeq, (unsigned long)millis(), g_armed ? 1 : 0, (int)lrintf(altFiltMm),
+           (int)rangeValue(millis()), (unsigned long)g_fault, (unsigned)vbatMv, (int)(altKfReady && touchOk && softLanding && !g_altActive));
+  sendJson(ack);
+}
+struct __attribute__((packed)) PilotPacket {
+  char kind[4], key[32];
+  uint32_t nonce, boot, id, seq, tick;
+  uint16_t throttle;
+  int8_t r,p,y;
+};
+static_assert(sizeof(PilotPacket)==61,"wire format");
+static bool acceptPacket(const PilotPacket& v){
+  if(sizeof(PILOT_KEY)!=33 || memcmp(v.key,PILOT_KEY,32) || !v.nonce) return false;
+  if(!memcmp(v.kind,"G6Q0",4))
+    return !(v.boot || v.id || v.seq || v.tick || v.throttle || v.r || v.p || v.y);
+  if(memcmp(v.kind,"G6C1",4) || !v.boot || v.boot!=bootId || !v.id || v.id!=lease ||
+     !v.seq || !g_armed || stopPending || g_mode!=M_FLY || millis()-v.tick>350) return false;
+  // A duplicate acknowledges the previous packet without extending its lifetime.
+  if(v.seq==lastSeq)
+    return v.throttle==g_thr && v.r==g_stkRoll && v.p==g_stkPitch && v.y==g_stkYaw;
+  return applyStick(v.id,v.seq,v.tick,v.throttle,v.r,v.p,v.y);
+}
+
+// ---------------------------------------------------------------- v12.10 WebSocket control channel (port 82)
+// One long-lived TCP connection carries stick frames (text "S lease seq tick thr r p y") and full state requests
+// ("G") - no per-frame TCP handshake, no Connection: close, and it runs on its OWN esp_http_server instance
+// (the port-81 camera stream handler loops forever, so sharing that instance would starve WS).
+// The existing HTTP endpoints stay untouched as automatic fallback.
+static httpd_handle_t g_wsHttpd = nullptr;
+static esp_err_t wsSendText(httpd_req_t* req, const char* s, size_t n){
+  httpd_ws_frame_t f; memset(&f, 0, sizeof(f));
+  f.final = true; f.type = HTTPD_WS_TYPE_TEXT; f.payload = (uint8_t*)s; f.len = n;
+  return httpd_ws_send_frame(req, &f);
+}
+static void wsBuildFullState(char* j, size_t n){
+  buildStateJson(j, n);
+  const size_t len = strlen(j);
+  if (!len || j[len-1] != '}' || len + 300 >= n) return;
+  uint32_t last[4]; for (int i = 0; i < 4; i++) last[i] = lastEscAt[i];
+  const uint32_t now = millis();
+  char tail[300];
+  const IPAddress lip = WiFi.localIP();
+  snprintf(tail, sizeof(tail), ",\"escAgeMs\":[%u,%u,%u,%u],\"stations\":%d,\"sta\":%d,\"sip\":\"%u.%u.%u.%u\",\"rssi\":%d,\"kr\":%.1f,\"kp\":%.1f,\"cr\":%.2f,\"cp\":%.2f}",
+    (unsigned)escAgeMs(now,last[0]),(unsigned)escAgeMs(now,last[1]),(unsigned)escAgeMs(now,last[2]),(unsigned)escAgeMs(now,last[3]),(int)WiFi.softAPgetStationNum(),
+    (WiFi.status()==WL_CONNECTED)?1:0,(unsigned)lip[0],(unsigned)lip[1],(unsigned)lip[2],(unsigned)lip[3],(int)WiFi.RSSI(),
+    0.0,(double)0.0,1.0,(double)1.0);
+  memcpy(j + len - 1, tail, strlen(tail) + 1);
+}
+static esp_err_t wsHandler(httpd_req_t* req){
+  if (req->method == HTTP_GET) {
+    // v12.11 (Wi-Fi bench finding): the WS reply is sent as header + payload by esp_http_server; without
+    // TCP_NODELAY Nagle + delayed-ACK added ~45-60 ms to EVERY reply although ICMP was 4 ms. Set it on the socket.
+    int fd = httpd_req_to_sockfd(req);
+    if (fd >= 0) { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
+    return ESP_OK;   // handshake
+  }
+  httpd_ws_frame_t fr; memset(&fr, 0, sizeof(fr));
+  esp_err_t r = httpd_ws_recv_frame(req, &fr, 0);
+  if (r != ESP_OK) return r;
+  if (fr.type == HTTPD_WS_TYPE_CLOSE || fr.type == HTTPD_WS_TYPE_PING || fr.type == HTTPD_WS_TYPE_PONG) return ESP_OK;
+  if (fr.len == 0 || fr.len > 160) return ESP_OK;
+  char buf[161]; fr.payload = (uint8_t*)buf;
+  if (httpd_ws_recv_frame(req, &fr, fr.len) != ESP_OK) return ESP_OK;
+  buf[fr.len] = 0;
+  char j[1400];
+  if (buf[0] == 'G') {
+    const uint32_t gn=millis();
+    if (g_lastGAt) { const uint32_t gap=gn-g_lastGAt; g_gGap=(uint16_t)constrain((float)gap,0.0f,2000.0f); }
+    g_lastGAt=gn;
+    wsBuildFullState(j, sizeof(j)); return wsSendText(req, j, strlen(j));
+  }
+  unsigned id=0, seq=0, tick=0; int thr=0; float rr=0, pp=0, yy=0;
+  if (buf[0] == 'S' && sscanf(buf, "S %u %u %u %d %f %f %f", &id, &seq, &tick, &thr, &rr, &pp, &yy) == 7) {
+    const bool ok = applyStick(id, seq, tick, (uint32_t)(thr < 0 ? 0 : (thr > 1000 ? 1000 : thr)),
+                               constrain(rr,-1.f,1.f), constrain(pp,-1.f,1.f), constrain(yy,-1.f,1.f));
+    char ack[192];
+    snprintf(ack, sizeof(ack), "{\"ok\":%d,\"req\":%u,\"seq\":%lu,\"tick\":%lu,\"arm\":%d,\"altEst\":%d,\"tof\":%d,\"f\":%lu,\"td\":%d}",
+      ok ? 1 : 0, seq, (unsigned long)lastSeq, (unsigned long)millis(), g_armed ? 1 : 0, (int)lrintf(altFiltMm),
+      (int)rangeValue(millis()), (unsigned long)g_fault, (int)(altKfReady && touchOk && softLanding && !g_altActive));
+    return wsSendText(req, ack, strlen(ack));
+  }
+  snprintf(j, sizeof(j), "{\"ok\":0}");
+  return wsSendText(req, j, strlen(j));
+}
+static void startWsServer(){
+  if (g_wsHttpd) return;
+  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+  cfg.server_port = 82; cfg.ctrl_port = 32770;
+  cfg.core_id = 0; cfg.task_priority = 3; cfg.stack_size = 6144;
+  cfg.max_open_sockets = 3; cfg.lru_purge_enable = true;
+  cfg.recv_wait_timeout = 1; cfg.send_wait_timeout = 1;
+  if (httpd_start(&g_wsHttpd, &cfg) != ESP_OK) { g_wsHttpd = nullptr; Serial.println("#ERR,WS_START"); return; }
+  httpd_uri_t uri; memset(&uri, 0, sizeof(uri));
+  uri.uri = "/ws"; uri.method = HTTP_GET; uri.handler = wsHandler;
+  uri.is_websocket = true;   // supported_subprotocol stays NULL (memset above): a non-NULL empty string makes the
+                             // esp_http_server answer with an empty Sec-WebSocket-Protocol header and browsers reject it
+  if (httpd_register_uri_handler(g_wsHttpd, &uri) != ESP_OK) Serial.println("#ERR,WS_REG");
+  else Serial.println("#WS,ok,port=82");
+}
+
+#ifndef R7I_TEST_HTTP
+static void udpTask(void*) {
+  uint8_t buf[sizeof(PilotPacket)+1];
+  char reply[1028];
+  for (;;) {
+    const int n=udp.parsePacket();
+    if(n>0) {
+      const int got=udp.read(buf,sizeof(buf));
+      while(udp.available()) udp.read();
+      if(n==1 && got==1 && buf[0]=='X') stopPending=true;
+      else if(n==(int)sizeof(PilotPacket) && got==n) {
+        PilotPacket packet;
+        memcpy(&packet,buf,sizeof(packet));
+        if(acceptPacket(packet)) {
+          memcpy(reply,&packet.nonce,4);
+          buildStateJson(reply+4,sizeof(reply)-4);
+          udp.beginPacket(udp.remoteIP(), udp.remotePort());
+          udp.write((const uint8_t*)reply,4+strlen(reply+4));
+          udp.endPacket();
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+#endif
+
+static void handleParamsSet() {
+  if (!paired() || g_armed || g_mode != M_IDLE || lease || otaOpen) {
+    server.send(409, "text/plain", "busy"); return;
+  }
+  float v = 0;
+  if (server.hasArg("angP")  && parseDecimal(server.arg("angP"),  2.0f,  8.0f,   v)) P.angP  = v;
+  if (server.hasArg("rp")    && parseDecimal(server.arg("rp"),    0.05f, 1.5f,   v)) P.rp    = v;
+  if (server.hasArg("ri")    && parseDecimal(server.arg("ri"),    0.0f,  1.5f,   v)) P.ri    = v;
+  if (server.hasArg("rd")    && parseDecimal(server.arg("rd"),    0.0f,  0.025f, v)) P.rd    = v;
+  if (server.hasArg("pp")    && parseDecimal(server.arg("pp"),    0.05f, 1.5f,   v)) P.pp    = v;
+  if (server.hasArg("pi")    && parseDecimal(server.arg("pi"),    0.0f,  1.5f,   v)) P.pi    = v;
+  if (server.hasArg("pd")    && parseDecimal(server.arg("pd"),    0.0f,  0.025f, v)) P.pd    = v;
+  if (server.hasArg("yp")    && parseDecimal(server.arg("yp"),    0.05f, 1.5f,   v)) P.yp    = v;
+  if (server.hasArg("yi")    && parseDecimal(server.arg("yi"),    0.0f,  2.0f,   v)) g_yi    = v;
+  if (server.hasArg("mthr")  && parseDecimal(server.arg("mthr"),  650.0f,990.0f, v)) P.mthr  = (int)lrintf(v);
+  if (server.hasArg("mang")  && parseDecimal(server.arg("mang"),  5.0f,  45.0f,  v)) P.mang  = v;
+  if (server.hasArg("trMax") && parseDecimal(server.arg("trMax"), 30.0f, 500.0f, v)) P.trMax = v;
+  if (server.hasArg("trimR") && parseDecimal(server.arg("trimR"), -5.0f, 5.0f,   v)) P.trimR = v;
+  if (server.hasArg("trimP") && parseDecimal(server.arg("trimP"), -5.0f, 5.0f,   v)) P.trimP = v;
+  if (server.hasArg("altOn") && parseDecimal(server.arg("altOn"), 0.0f,  1.0f,   v)) g_altHold = (v >= 0.5f);
+  if (server.hasArg("posOn") && parseDecimal(server.arg("posOn"), 0.0f,  1.0f,   v)) g_posHold = (v >= 0.5f);
+  if (server.hasArg("stkOn") && parseDecimal(server.arg("stkOn"), 0.0f,  1.0f,   v)) g_stkHoriz = (v >= 0.5f);
+  if (server.hasArg("altMm") && parseDecimal(server.arg("altMm"), 100.0f,2000.0f, v)) g_altTargetMm = v;
+  if (server.hasArg("altP")  && parseDecimal(server.arg("altP"),  0.0f,  1.5f,   v)) g_altP = v;
+  if (server.hasArg("altD")  && parseDecimal(server.arg("altD"),  0.0f,  1.0f,   v)) g_altD = v;
+  if (server.hasArg("flowP") && parseDecimal(server.arg("flowP"), 0.0f,  0.20f,  v)) g_flowP = v;
+  if (server.hasArg("flowSR")&& parseDecimal(server.arg("flowSR"),-1.0f, 1.0f,   v)) g_flowSignR = (v < 0 ? -1.0f : 1.0f);
+  if (server.hasArg("flowSP")&& parseDecimal(server.arg("flowSP"),-1.0f, 1.0f,   v)) g_flowSignP = (v < 0 ? -1.0f : 1.0f);
+  if (server.hasArg("autoLand")) g_autoLandEn = (server.arg("autoLand") == "0") ? 0 : 1;
+  // v12.29: excitation request (disarmed only; handler already rejects armed/busy). Never saved to NVS.
+  if (server.hasArg("axis")) { uint32_t a=0; g_identAxis = (parseUint(server.arg("axis"),a) && (a==1u||a==2u)) ? (int)a : 0; }
+  if (server.hasArg("ident")) g_identEn = (server.arg("ident") == "0") ? 0 : 1;
+  if (server.arg("save") == "1") paramsSave();
+  handleParams();
+}
+static void handleStop(){
+  g_bumpCh=-1; g_bumpThr=0;
+  stopPending=true;
+  sendJson("{\"ok\":1,\"pending\":1}");
+}
+static void handleZero(){
+  if(!paired() || !stoppedForUpgrade() || !imuPresent || calibrating || zeroReq) {
+    server.send(409,"text/plain","busy");return;
+  }
+  zeroReq=true;
   sendJson("{\"ok\":1}");
 }
 
-static void handleSpin() {
-  if (g_armed) { server.send(409, "text/plain", "armed"); return; }
-  int pm = server.arg("pm").toInt();
-  if (pm < 0) pm = 0;
-  if (pm > 1000) pm = 1000;    // 放开到 100% 台架无桨全油门测试
-  g_spin = pm;
-  g_mode = pm > 0 ? M_SPIN : M_IDLE;
-  g_lastStick = millis();
-  sendJson("{\"ok\":1}");
+static const char MOTOR_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>R7i 单路点动查转向</title>
+<style>
+body{margin:0;background:#0b1320;color:#e6f0fa;font:14px -apple-system,"PingFang SC",sans-serif;padding:16px;max-width:520px}
+h1{font-size:17px;margin:0 0 8px;color:#38bdf8}
+.warn{background:#2d1a1a;border:1px solid #ef4444;border-radius:10px;padding:10px 12px;margin:0 0 12px;color:#fecaca;font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+button{padding:14px 10px;border-radius:12px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:15px;font-weight:600;cursor:pointer}
+button:active{background:#0284c7}
+.stop{width:100%;background:#dc2626;border-color:#ef4444;margin-top:6px}
+.box{background:#111c2e;border:1px solid #1e293b;border-radius:10px;padding:10px 12px;font-family:Consolas,monospace;font-size:13px;line-height:1.6}
+</style></head><body>
+<h1>R7i 单路低速点动（点动会让电机实际转动 · 不写电调设置）</h1>
+<div class="warn">仅限<b>已拆四桨</b>台架使用！打开/刷新页面不触发转动；点击按钮后先发 0.25 s 唤醒零帧，再单路 18% 低油门转 0.40 s 自动停，其余三路硬锁为 0，绝不改写电调设置。俯视（镜头朝前）：M1 前左 CW / M2 前右 CCW / M3 后左 CCW / M4 后右 CW。</div>
+<div class="grid">
+  <button onclick="bump(1)">点动 M1 (前左 FL)</button>
+  <button onclick="bump(2)">点动 M2 (前右 FR)</button>
+  <button onclick="bump(3)">点动 M3 (后左 RL)</button>
+  <button onclick="bump(4)">点动 M4 (后右 RR)</button>
+</div>
+<button class="stop" onclick="fetch('/api/stop',{method:'POST'})">立即急停</button>
+<div class="box" id="st" style="margin-top:12px">读取状态中...</div>
+<script>
+async function bump(m){
+  const r=await fetch('/api/bump?m='+m+'&thr=180&ms=400',{method:'POST'});
+  const t=await r.text();
+  document.getElementById('st').textContent='M'+m+' 点动返回: '+t;
+  setTimeout(poll,420);
+  setTimeout(poll,750);
+}
+async function poll(){
+  try{
+    const d=await (await fetch('/api/state')).json();
+    document.getElementById('st').textContent=
+      'vbat='+(d.vbat||0).toFixed(3)+'V  arm='+d.arm+'  hz='+d.hz+'  late='+d.late+'\n'+
+      'rpm='+JSON.stringify(d.rpm)+'  tlm='+JSON.stringify(d.tlm)+'\n'+
+      'escAgeMs='+JSON.stringify(d.escAgeMs);
+  }catch(e){}
+}
+poll();
+</script></body></html>)HTML";
+
+static void handleBump() {
+  if (!paired() || g_armed || g_mode != M_IDLE || lease || otaOpen || stopPending || !chimeDone) {
+    server.send(409, "text/plain", "busy"); return;
+  }
+  uint32_t m = 0, thr = 180, ms = 400;
+  if (!parseUint(server.arg("m"), m) || m < 1 || m > 4) {
+    server.send(400, "text/plain", "bad motor 1..4"); return;
+  }
+  if (server.hasArg("thr")) parseUint(server.arg("thr"), thr);
+  if (server.hasArg("ms"))  parseUint(server.arg("ms"), ms);
+  if (thr < 80) thr = 80; if (thr > 260) thr = 260;
+  if (ms < 100) ms = 100; if (ms > 500) ms = 500;
+  const uint32_t now = millis();
+  const uint32_t lead = escQuiet ? 250u : 50u;
+  escQuiet = false; escWaking = false; idleStart = 0;
+  g_bumpThr = (int)thr;
+  g_bumpStart = now + lead;
+  g_bumpUntil = now + lead + ms;
+  g_bumpCh = (int)(m - 1);
+  char j[112];
+  snprintf(j, sizeof(j), "{\"ok\":1,\"m\":%u,\"thr\":%u,\"lead\":%u,\"ms\":%u}", (unsigned)m, (unsigned)thr, (unsigned)lead, (unsigned)ms);
+  sendJson(j);
 }
 
-// 单路点动：i = 0..3 指定某一路，i = -1 四路同开。到点自停，不需要再发停止。
-static void jogStart(int i, int pm, int ms) {
-  if (pm > 0 && !g_jogForce && digitalRead(PIN_PGOOD)) { Serial.println("#ERR,DOCKED"); return; }
-  if (pm < 0) pm = 0;
-  if (pm > 1000) pm = 1000;
-  if (ms < 100) ms = 100;
-  if (ms > 4000) ms = 4000;
-  if (g_mode == M_SPIN) { g_spin = 0; g_mode = M_IDLE; }
-  for (int k = 0; k < 4; k++) g_jogPm[k] = 0;
-  if (pm == 0) return;
-  const uint32_t end = millis() + (uint32_t)ms;
-  if (i < 0) { for (int k = 0; k < 4; k++) { g_jogPm[k] = pm; g_jogEnd[k] = end; } }
-  else if (i < 4) { g_jogPm[i] = pm; g_jogEnd[i] = end; }
-}
-
-static void handleJog() {
-  if (g_armed) { server.send(409, "text/plain", "armed"); return; }
-  const int i = server.arg("i").toInt();
-  g_jogForce = (server.arg("force").toInt() != 0);
-  int pg = digitalRead(PIN_PGOOD);
-  jogStart(i, server.arg("pm").toInt(), server.arg("ms").toInt());
-  char jb[96];
-  snprintf(jb, sizeof(jb), "{\"ok\":1,\"pg\":%d,\"force\":%d,\"pm\":[%d,%d,%d,%d]}",
-           pg, g_jogForce ? 1 : 0, (int)g_jogPm[0], (int)g_jogPm[1], (int)g_jogPm[2], (int)g_jogPm[3]);
-  sendJson(jb);
-}
-
-static void handleStop() {
-  disarm(0);
-  for (int k = 0; k < 4; k++) g_jogPm[k] = 0;
-  Serial.println("#ACK,STOP");
-  sendJson("{\"ok\":1}");
-}
-
-static void handleZero() {
-  if (g_armed) { server.send(409, "text/plain", "armed"); return; }
-  zeroReq = true;
-  sendJson("{\"ok\":1}");
-}
-
-static void handleLevel() {
-  if (g_armed) { server.send(409, "text/plain", "armed"); return; }
-  levelReq = true;
-  sendJson("{\"ok\":1}");
-}
-
-static void handleParam() {
-  const String k = server.arg("k");
-  const float v = server.arg("v").toFloat();
-  if (k == "angP") P.angP = v;
-  else if (k == "rp") P.rp = v;
-  else if (k == "ri") P.ri = v;
-  else if (k == "rd") P.rd = v;
-  else if (k == "pp") P.pp = v;
-  else if (k == "pi") P.pi = v;
-  else if (k == "pd") P.pd = v;
-  else if (k == "yp") P.yp = v;
-  else if (k == "idle") P.idle = (int)v;
-  else if (k == "mthr") P.mthr = (int)v;
-  else if (k == "mang") P.mang = v;
-  else if (k == "trMax") P.trMax = v;
-  else if (k == "trimR") P.trimR = v;
-  else if (k == "trimP") P.trimP = v;
-  else if (k == "sgR") P.sgR = (v < 0) ? -1 : 1;
-  else if (k == "sgP") P.sgP = (v < 0) ? -1 : 1;
-  else if (k == "sgY") P.sgY = (v < 0) ? -1 : 1;
-  else if (k == "iThr") g_iThr = (int)v;
-  else if (k == "angI") g_angI = v;
-  else if (k == "yi") g_yi = v;
-  else if (k == "yprobe") g_yawProbe = (int)v;
-  else if (k == "vcomp") g_vcomp = (int)v;
-  else if (k == "rot") { g_rot = v; attSeeded = false; }
-  else { server.send(400, "text/plain", "bad key"); return; }
-
-  // 边界收敛
-  if (P.angP < 0) P.angP = 0; if (P.angP > 20) P.angP = 20;
-  if (P.idle < 0) P.idle = 0; if (P.idle > 300) P.idle = 300;
-  if (P.mthr < 100) P.mthr = 100; if (P.mthr > 1000) P.mthr = 1000;
-  if (P.idle > P.mthr) P.idle = P.mthr;
-  if (P.mang < 5) P.mang = 5; if (P.mang > 45) P.mang = 45;
-  if (P.trMax < 30) P.trMax = 30; if (P.trMax > 500) P.trMax = 500;
-  sendJson("{\"ok\":1}");
-}
-
-static void handleSave() { paramsSave(); sendJson("{\"ok\":1}"); }
-static void handleLoad() { paramsLoad(); sendJson("{\"ok\":1}"); }
-static void handleDefs() { paramsDefault(); sendJson("{\"ok\":1}"); }
-
-// ---------------------------------------------------------------- 网页 OTA
-// 手机连热点后打开 /update 选 .bin 就能刷。第一次刷机仍要 USB（空片没有网页）。
 static const char OTA_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -3674,6 +3433,7 @@ go.onclick=()=>{
   go.disabled=true; bar.style.display='block'; msg.textContent='上传中…';
   const x=new XMLHttpRequest();
   x.open('POST','/api/update');
+  x.setRequestHeader('X-Pilot',sessionStorage.getItem('r7i-key')||'');
   x.upload.onprogress=e=>{
     if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);
       inn.style.width=p+'%'; msg.textContent='已上传 '+p+'%';}
@@ -3690,7 +3450,8 @@ static void handleOtaPage() {
 }
 
 static void handleOtaDone() {
-  const bool ok = !Update.hasError();
+  const bool ok = otaFinished && !Update.hasError() && stoppedForUpgrade();
+  otaFinished=false; otaOpen=false;
   server.sendHeader("Connection", "close");
   // 失败必须回非 200，页面才能显示"失败"而不是"刷写完成"
   server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "FLASH_FAIL");
@@ -3703,19 +3464,21 @@ static void handleOtaDone() {
 
 static void handleOtaUpload() {
   HTTPUpload& up = server.upload();
-  if (up.status == UPLOAD_FILE_START) {
-    disarm(0);
-    Serial.printf("#OTA,start,%s,%u\n", up.filename.c_str(), (unsigned)up.totalSize);
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
-  } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
-  } else if (up.status == UPLOAD_FILE_END) {
-    if (Update.end(true)) Serial.printf("#OTA,done,%u\n", (unsigned)up.totalSize);
-    else Update.printError(Serial);
-  }
+  if (up.status==UPLOAD_FILE_START) {
+    otaFinished=false;
+    if (!paired() || !stoppedForUpgrade()) return;
+    otaOpen=Update.begin(UPDATE_SIZE_UNKNOWN);
+  } else if (otaOpen && up.status==UPLOAD_FILE_WRITE) {
+    if (Update.write(up.buf,up.currentSize)!=up.currentSize) {Update.abort(); otaOpen=false;}
+  } else if (otaOpen && up.status==UPLOAD_FILE_END) {
+    if(stoppedForUpgrade()) otaFinished=Update.end(true);
+    else Update.abort();
+    otaOpen=false;
+  } else if (otaOpen && up.status==UPLOAD_FILE_ABORTED) {Update.abort(); otaOpen=false;}
 }
 
 static void handleNotFound() {
+  if (server.uri().startsWith("/api/")) {server.send(404,"text/plain","unavailable");return;}
   server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   server.send(302, "text/plain", "");
@@ -3728,264 +3491,32 @@ static void sendVer() {
   Serial.printf("#VER,%s,%02X:%02X:%02X:%02X:%02X:%02X,imu=0x%02X,div=1.0,dutymax=%d,hz=%d\n",
                 FW_VER, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                 (unsigned)IMU, DUTY_MAX, (int)CTRL_HZ);
-  Serial.printf("#WIFI,ssid=%s,open,ip=%s,http://%s/\n",
+  Serial.printf("#WIFI,ssid=%s,ip=%s,http://%s/\n",
                 AP_SSID, WiFi.softAPIP().toString().c_str(), WiFi.softAPIP().toString().c_str());
 }
 
 static void handleLine(char* s) {
   if (!s[0]) return;
-  const char c = s[0];
-  if (c == 'N') {   // 联网：N? 状态 / NS 扫描 / NX 忘记 / N,<hex ssid>,<hex pass>
-    if (s[1] == '?') { netStatus(); return; }
-    if (s[1] == 'S') { netScan(); return; }
-    if (s[1] == 'X') { netSsid = ""; netPass = ""; netSave(); WiFi.disconnect(false); Serial.println("#ACK,NX"); netStatus(); return; }
-    if (s[1] == ',') {
-      char* p2 = strchr(s + 2, ',');
-      if (!p2) { Serial.println("#ERR,NET_FMT"); return; }
-      *p2 = 0;
-      netSsid = hexDec(s + 2); netPass = hexDec(p2 + 1);
-      netSave(); WiFi.disconnect(false); delay(50); netBegin(); netWasUp = false;
-      Serial.println("#ACK,NET");
-    }
-    return;
-  }
-  if (c == 'V') { sendVer(); return; }
-  if (c == 'Q') {   // Q? 外设自检 / Q,0,<0|1> 舵机 5 V / Q,<1-8>,<us> 舵机脉宽（0 = 不出脉冲）
-    if (s[1] == '?') { periphProbe(); return; }
-    int ch = 0, us = 0;
-    if (sscanf(s + 1, ",%d,%d", &ch, &us) != 2) { Serial.println("#ERR,Q_FMT"); return; }
-    if (ch == 0) servoPower(us != 0); else servoWrite(ch - 1, us);
-    Serial.printf("#ACK,Q,%d,%d\n", ch, us);
-    return;
-  }
-  // O —— OTA 能力自检：报告当前运行分区 / 下一个可写分区 / 最大可刷字节
-  if (c == 'O') {
-    const esp_partition_t* run = esp_ota_get_running_partition();
-    const esp_partition_t* nxt = esp_ota_get_next_update_partition(NULL);
-    Serial.printf("#OTA,run=%s,addr=0x%X,next=%s,nextaddr=0x%X,nextsize=%u,can=%d\n",
-                  run ? run->label : "?", run ? (unsigned)run->address : 0,
-                  nxt ? nxt->label : "none", nxt ? (unsigned)nxt->address : 0,
-                  nxt ? (unsigned)nxt->size : 0,
-                  (nxt && nxt->size >= 900 * 1024) ? 1 : 0);
-    return;
-  }
-  if (c == 'K') { g_lastStick = millis(); return; }
-  if (c == 'X') { disarm(0); Serial.println("#ACK,STOP"); return; }
-  if (c == 'R') { if (g_armed) { Serial.println("#ERR,ARMED"); return; } zeroReq = true; return; }
-  if (c == 'L') { levelReq = true; return; }
+  if(!strcmp(s,"X") || !strcmp(s,"A,0")) { stopPending=true; return; }
+  if(!strcmp(s,"V")) sendVer();
+  else Serial.println("#ERR,FLIGHT_PROFILE");
+}
 
-  if (c == 'A') {
-    int on = 0;
-    if (sscanf(s, "A,%d", &on) == 1) {
-      if (on) {
-        String why;
-        if (!canArm(why)) { Serial.printf("#ERR,ARM_FAIL,%s\n", why.c_str()); return; }
-        g_thr = 0; g_stkRoll = g_stkPitch = g_stkYaw = 0; g_fault = 0;
-        pidR.reset(g_gr); pidP.reset(g_gp); pidY.reset(g_gy);
-        g_lastStick = millis(); g_armMs = millis(); bbStart();
-        g_mode = M_FLY; g_armed = true;
-        Serial.println("#ACK,ARM");
-      } else { disarm(0); Serial.println("#ACK,DISARM"); }
+static void batterySampler(void*) {
+  for (;;) {
+    uint32_t sum=0;
+    for(int j=0;j<5;++j) {
+      vTaskDelay(pdMS_TO_TICKS(20));
+      sum+=analogReadMilliVolts(PIN_VBAT);
     }
-    return;
-  }
-  if (c == 'G') {
-    int pm = 0;
-    if (sscanf(s, "G,%d", &pm) == 1) {
-      if (pm < 0) pm = 0; if (pm > 1000) pm = 1000;
-      g_thr = pm;
-      g_lastStick = millis();
-      Serial.printf("#ACK,G,%d,arm=%d\n", pm, g_armed ? 1 : 0);
-    }
-    return;
-  }
-  if (c == 'E') {   // E,<name>,<val> 在线改参数（不写 Flash），桌面调参用
-    char k[12] = {0};
-    float v = 0;
-    if (sscanf(s, "E,%11[^,],%f", k, &v) == 2) {
-      if (!strcmp(k, "rp")) P.rp = v;
-      else if (!strcmp(k, "ri")) P.ri = v;
-      else if (!strcmp(k, "rd")) P.rd = v;
-      else if (!strcmp(k, "pp")) P.pp = v;
-      else if (!strcmp(k, "pi")) P.pi = v;
-      else if (!strcmp(k, "pd")) P.pd = v;
-      else if (!strcmp(k, "yp")) P.yp = v;
-      else if (!strcmp(k, "angP")) P.angP = v;
-      else if (!strcmp(k, "idle")) P.idle = (int)v;
-      else if (!strcmp(k, "mthr")) P.mthr = (int)v;
-      else if (!strcmp(k, "mang")) P.mang = v;
-      else if (!strcmp(k, "trMax")) P.trMax = v;
-      else if (!strcmp(k, "trimR")) P.trimR = v;
-      else if (!strcmp(k, "trimP")) P.trimP = v;
-      else if (!strcmp(k, "sgR")) P.sgR = v < 0 ? -1 : 1;
-      else if (!strcmp(k, "sgP")) P.sgP = v < 0 ? -1 : 1;
-      else if (!strcmp(k, "sgY")) P.sgY = v < 0 ? -1 : 1;
-      else if (!strcmp(k, "iThr")) g_iThr = (int)v;
-      else if (!strcmp(k, "angI")) g_angI = v;
-      else if (!strcmp(k, "yi")) g_yi = v;
-      else if (!strcmp(k, "yprobe")) g_yawProbe = (int)v;
-      else if (!strcmp(k, "vcomp")) g_vcomp = (int)v;
-      else if (!strcmp(k, "rot")) { g_rot = v; attSeeded = false; }
-      else { Serial.printf("#ERR,NO_KEY,%s\n", k); return; }
-      Serial.printf("#ACK,E,%s=%.2f\n", k, (double)v);
-    }
-    return;
-  }
-  if (c == 'Q') {   // Q,<roll>,<pitch>,<yaw>  -1..1，桌面验证混控方向用
-    float r = 0, p = 0, y = 0;
-    if (sscanf(s, "Q,%f,%f,%f", &r, &p, &y) == 3) {
-      if (r < -1) r = -1; if (r > 1) r = 1;
-      if (p < -1) p = -1; if (p > 1) p = 1;
-      if (y < -1) y = -1; if (y > 1) y = 1;
-      g_stkRoll = r; g_stkPitch = p; g_stkYaw = y;
-      g_lastStick = millis();
-      Serial.printf("#ACK,Q,%.2f,%.2f,%.2f\n", (double)r, (double)p, (double)y);
-    }
-    return;
-  }
-  if (c == 'S') {
-    int pm = 0;
-    if (sscanf(s, "S,%d", &pm) == 1) {
-      if (g_armed) { Serial.println("#ERR,ARMED"); return; }
-      if (pm > 0 && !g_jogForce && digitalRead(PIN_PGOOD)) { Serial.println("#ERR,DOCKED"); return; }
-      if (pm < 0) pm = 0; if (pm > 250) pm = 250;
-      g_spin = pm;
-      g_mode = pm > 0 ? M_SPIN : M_IDLE;
-      g_lastStick = millis();
-      Serial.printf("#ACK,S,%d\n", pm);
-    }
-    return;
-  }
-  if (c == 'P') {   // 环内状态回读
-    Serial.printf("#DBG,roll=%.2f,pitch=%.2f,gr=%.2f,gp=%.2f,spR=%.1f,spP=%.1f,"
-                  "oR=%.1f,oP=%.1f,oY=%.1f,itR=%.1f,itP=%.1f,thr=%.0f,k=%.2f\n",
-                  (double)rollF, (double)pitchF, (double)g_gr, (double)g_gp,
-                  (double)dbg.spR, (double)dbg.spP,
-                  (double)dbg.oR, (double)dbg.oP, (double)dbg.oY,
-                  (double)pidR.it, (double)pidP.it, (double)dbg.thr, (double)dbg.auth);
-    return;
-  }
-  if (c == 'J') {   // J,<ch 0-4>,<pm>,<ms>  ch=0 表示四路同开
-    int ch = 0, pm = 0, ms = 0;
-    if (sscanf(s, "J,%d,%d,%d", &ch, &pm, &ms) == 3) {
-      if (g_armed) { Serial.println("#ERR,ARMED"); return; }
-      jogStart(ch - 1, pm, ms);
-      Serial.printf("#ACK,J,%d,%d,%d\n", ch, pm, ms);
-    }
-    return;
-  }
-  if (c == 'T') {   // 兼容旧点动：T,<ch>,<pm>,<ms> —— 走起转测试通道（四路同值，简化）
-    int pm = 0, ms = 0;
-    if (sscanf(s, "T,%*d,%d,%d", &pm, &ms) == 2) {
-      if (g_armed) { Serial.println("#ERR,ARMED"); return; }
-      if (pm > 0 && !g_jogForce && digitalRead(PIN_PGOOD)) { Serial.println("#ERR,DOCKED"); return; }
-      if (pm < 0) pm = 0; if (pm > 250) pm = 250;      // 原来没限幅
-      g_spin = pm; g_mode = M_SPIN; g_lastStick = millis();
-      Serial.printf("#ACK,T,%d,%d\n", pm, ms);
-    }
-    return;
-  }
-  // C —— 打印当前全部参数（本地 Web Serial 页读参数用，内容同 /api/params）
-  if (c == 'C') {
-    char j[512];
-    buildParamsJson(j, sizeof(j));
-    Serial.printf("#PARAMS,%s\n", j);
-    return;
-  }
-  if (c == 'W') { paramsSave();    Serial.println("#ACK,SAVE"); return; }
-  if (c == 'U') { paramsLoad();    Serial.println("#ACK,LOAD"); return; }
-  if (c == 'F') { paramsDefault(); Serial.println("#ACK,DEFS"); return; }
-
-  if (c == 'Z') {
-    // ---- 自检：全部调用真实运行的那套函数，不另写一份"看起来对"的 ----
-    int pass = 0, fail = 0;
-    int o[4];
-
-    // 1) 抬头(+) 应当后两路加速、前两路减速
-    mixOutput(300, 0, 100, 0, o);
-    {
-      bool g = (o[2] > o[0]) && (o[3] > o[1]) && (o[0] == o[1]) && (o[2] == o[3]);
-      Serial.printf("#TEST,mix_pitch,%s,%d,%d,%d,%d\n", g ? "PASS" : "FAIL", o[0], o[1], o[2], o[3]);
-      g ? pass++ : fail++;
-    }
-    // 2) 右滚(+) 应当左侧（M1 M3）加速
-    mixOutput(300, 100, 0, 0, o);
-    {
-      bool g = (o[0] > o[1]) && (o[2] > o[3]) && (o[0] == o[2]) && (o[1] == o[3]);
-      Serial.printf("#TEST,mix_roll,%s,%d,%d,%d,%d\n", g ? "PASS" : "FAIL", o[0], o[1], o[2], o[3]);
-      g ? pass++ : fail++;
-    }
-    // 3) 机头右转(+) 应当 M1 M4 加速（这两路是逆时针桨，加速 → 机头右）
-    mixOutput(300, 0, 0, 100, o);
-    {
-      bool g = (o[0] > o[1]) && (o[3] > o[2]);
-      Serial.printf("#TEST,mix_yaw,%s,%d,%d,%d,%d\n", g ? "PASS" : "FAIL", o[0], o[1], o[2], o[3]);
-      g ? pass++ : fail++;
-    }
-    // 4) 全行程扫描：任何油门/任何控制量下输出都必须落在 [0, mthr]
-    {
-      bool bad = false;
-      int worst = 0;
-      const float cs[3] = {-600.0f, 0.0f, 600.0f};
-      for (int t = 0; t <= P.mthr; t += 20) {
-        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) for (int d = 0; d < 3; d++) {
-          mixOutput(t, cs[a], cs[b], cs[d], o);
-          for (int i = 0; i < 4; i++) {
-            if (o[i] < 0 || o[i] > P.mthr) { bad = true; }
-            if (o[i] > worst) worst = o[i];
-          }
-        }
-      }
-      Serial.printf("#TEST,range,%s,max=%d,thr_max=%d\n", bad ? "FAIL" : "PASS", worst, P.mthr);
-      bad ? fail++ : pass++;
-    }
-    // 5) 速率环方向：正误差应产生正输出
-    {
-      Pid t; t.kp = P.rp; t.ki = P.ri; t.kd = P.rd;
-      t.reset(0);
-      const float u = t.step(50.0f, 0.0f, 0.004f, IMAX, DFC);
-      bool g = (u > 0);
-      Serial.printf("#TEST,pid_dir,%s,out=%.1f\n", g ? "PASS" : "FAIL", (double)u);
-      g ? pass++ : fail++;
-    }
-    // 6) 闭环仿真：给 20° 滚转目标，用真实 PID 跑 2.4 秒，看是否稳定收敛到目标
-    {
-      Pid t; t.kp = P.rp; t.ki = P.ri; t.kd = P.rd;
-      t.reset(0);
-      float ang = 0, rate = 0, sp = 0;
-      const float dt = 0.004f;
-      for (int i = 0; i < 600; i++) {
-        sp = P.angP * (20.0f - ang);
-        if (sp >  P.trMax) sp =  P.trMax;
-        if (sp < -P.trMax) sp = -P.trMax;
-        const float u = t.step(sp, rate, dt, IMAX, DFC);
-        rate += (u * 0.2f - rate) * (dt * 10.0f);   // 执行机构一阶滞后
-        ang  += rate * dt;
-      }
-      const bool g = (ang > 15.0f && ang < 25.0f) && (fabsf(rate) < 25.0f);
-      Serial.printf("#TEST,closed_loop,%s,ang=%.1f,rate=%.1f\n", g ? "PASS" : "FAIL", (double)ang, (double)rate);
-      g ? pass++ : fail++;
-    }
-    // 7) 零控制时必须四路等值（台面上不该有差速；也是"解锁后不抖"的保证）
-    {
-      bool g = true;
-      const int ts[3] = {0, P.idle, P.mthr};
-      for (int k = 0; k < 3; k++) {
-        mixOutput(ts[k], 0, 0, 0, o);
-        if (!(o[0] == ts[k] && o[1] == ts[k] && o[2] == ts[k] && o[3] == ts[k])) g = false;
-      }
-      Serial.printf("#TEST,mix_zero,%s,%d,%d,%d,%d\n", g ? "PASS" : "FAIL", o[0], o[1], o[2], o[3]);
-      g ? pass++ : fail++;
-    }
-    Serial.printf("#TEST,SUMMARY,pass=%d,fail=%d\n", pass, fail);
-    return;
+    vbatMv=(uint32_t)(sum/5.0f*VBAT_DIV);
+    batteryAt=millis();
   }
 }
 
-// ---------------------------------------------------------------- setup
 void setup() {
   boardInit();
-  bb = (BBRec*)malloc(sizeof(BBRec) * BBN);
+  // Allocate after camera and network startup.
   Serial.setTxBufferSize(2048);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);   // USB 插着但没人读时绝不等待，否则主循环卡死、WiFi 断
@@ -3993,10 +3524,12 @@ void setup() {
 
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
   Wire.setClock(400000);
-  imuOK = imuInit();
+  Wire.setTimeOut(6);
+  imuOK = imuPresent = imuInit();
   servoInit();
   periphProbe();
   camInit();
+  initMeasurements();
 
   pinMode(PIN_PGOOD, INPUT);
   pinMode(PIN_VBAT, INPUT);
@@ -4004,12 +3537,20 @@ void setup() {
   analogSetAttenuation(ADC_11db);
 
   paramsLoad();
-
+  // v12.16: REMOVED the v12.6 compiled-in override (P.angP=5.5, rp/pp=0.45, ri/pi=0.28, rd/pd=0.018) that silently
+  // replaced the v12.15 locked baseline gains after paramsLoad (v12.15 flew the old unstable 0.45 gains: bb header
+  // rp=0.45 -> same 1.4 s roll limit cycle as v12.13) and the legacy v3/v4/v5 -> v6 migration block.
+  // paramsLoad/paramsDefault (with NVS pver=2) is now the single source of truth for the PID parameters.
+  bootId=esp_random()|1u; armChallenge=esp_random()|1u;
+  uint8_t calMac[6]={};
+  const uint8_t expectedMac[]={0x10,0xbd,0xa3,0x10,0x69,0x88};
+  accCal=esp_efuse_mac_get_default(calMac)==ESP_OK && memcmp(calMac,expectedMac,6)==0;
   // 开机陀螺零偏：能稳定读到数据且偏置合理才算 IMU 就绪。
   // （只信 WHO_AM_I 不够；偏置采歪了姿态环会一直满舵，比不飞更危险）
   {
-    bool ok = calibBias(500, 250);
-    if (!ok) { delay(150); ok = calibBias(500, 100); }
+    bool ok = imuOK && calibBias(1000, 500);
+    if (imuOK && !ok) ok = calibBias(1000, 500);
+    retryBootZero=imuOK && !ok;
     imuOK = ok;
     Serial.printf("#IMU,ok=%d,bias=%.2f,%.2f,%.2f\n",
                   imuOK ? 1 : 0, (double)gb[0], (double)gb[1], (double)gb[2]);
@@ -4025,59 +3566,80 @@ void setup() {
 
   // ---- 热点 ----
   WiFi.persistent(false);
-  WiFi.mode(WIFI_AP_STA);
+  // v12.10: pick the least crowded 2.4 GHz channel (1/6/11) with a quick scan while still in STA mode.
+  // Order matters (KingKing review): scanDelete -> mode(AP) -> setSleep(false) -> softAPConfig -> softAP -> power.
+  int apCh = 6;
+  {
+    WiFi.mode(WIFI_STA); WiFi.disconnect();
+    const int nn = WiFi.scanNetworks(false, false);
+    if (nn > 0) {
+      int busy[3] = {0, 0, 0};
+      for (int i = 0; i < nn; i++) {
+        const int ch = WiFi.channel(i);
+        const int rssi = WiFi.RSSI(i);
+        const int k = (ch >= 2 && ch <= 5) ? 0 : ((ch >= 6 && ch <= 8) ? 1 : ((ch >= 9 && ch <= 11) ? 2 : -1));
+        if (k >= 0) busy[k] += (rssi > -80 ? 2 : 1);   // stronger neighbours weigh double
+      }
+      if (busy[0] + busy[1] + busy[2] > 0) {   // all empty -> keep channel 6
+        int best = 1; if (busy[0] <= busy[best] && busy[0] <= busy[2]) best = 0; else if (busy[2] < busy[best]) best = 2;
+        apCh = (best == 0) ? 1 : (best == 1 ? 6 : 11);
+      }
+      Serial.printf("#AP,scan=%d,busy=%d/%d/%d,ch=%d\n", nn, busy[0], busy[1], busy[2], apCh);
+    }
+    WiFi.scanDelete();
+  }
+  const bool wantSta = (IOT_SSID[0] != 0);
+  WiFi.mode(wantSta ? WIFI_AP_STA : WIFI_AP);
   WiFi.setSleep(false);
   IPAddress ip(192, 168, 4, 1), gw(192, 168, 4, 1), mask(255, 255, 255, 0);
   WiFi.softAPConfig(ip, gw, mask);
-  WiFi.softAP(AP_SSID, NULL, AP_CH, 0, 4);
-  netLoad();
-  netBegin();
+  WiFi.softAP("R7i-Drone", nullptr, (uint8_t)apCh, 0, 4);
+  // v12.11: keep 802.11b (1/2/5.5/11 Mbps) off the AP so no slow legacy frames stretch airtime; g/n only.
+  esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  if (wantSta) {
+    // v12.14 (KingKing): auto-reconnect on AP loss + no STA power-save (multi-room roaming watchdog drops otherwise)
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(IOT_SSID, IOT_PASS);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    Serial.printf("#NET,sta_try=%s\n", IOT_SSID);   // background, non-blocking; AP stays
+  }
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);   // v11.0: explicit max TX power
   delay(150);
   dns.setErrorReplyCode(DNSReplyCode::NoError);
   dns.start(53, "*", WiFi.softAPIP());
 
-  server.on("/", []() { server.send_P(200, "text/html; charset=utf-8", PAGE_HTML); });
+  server.on("/", []() { server.sendHeader("Cache-Control","no-store"); server.send_P(200, "text/html; charset=utf-8", PAGE_HTML); });
   // favicon 不许落进 302，否则浏览器每次都拉一遍整页
   server.on("/favicon.ico", []() { server.send(204, "text/plain", ""); });
   server.on("/api/state", handleState);
-  server.on("/api/servo", []() {        // /api/servo?ch=1..8&us=500..2500  或  ?ch=0&us=0|1（5 V 开关）
-    const int ch = server.arg("ch").toInt(), us = server.arg("us").toInt();
-    if (ch == 0) servoPower(us != 0); else servoWrite(ch - 1, us);
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    server.send(200, "application/json", String("{\"ok\":1,\"pwr\":") + (svPower ? 1 : 0) + "}");
-  });
-  server.on("/api/bb", handleBB);
-  server.on("/api/yawtest", handleYawTest);
-  server.on("/api/params", handleParams);
-  server.on("/api/arm", handleArm);
-  server.on("/api/stick", handleStick);
-  server.on("/api/spin", handleSpin);
-  server.on("/api/jog", handleJog);
+  server.on("/api/bb", HTTP_GET, handleBB);
+  server.on("/api/bbl", HTTP_GET, handleBB); // full-rate CSV alias
+  server.on("/api/bbp",HTTP_GET,handlePages164);
+  server.on("/api/params", HTTP_GET, handleParams);
+  server.on("/api/params", HTTP_POST, handleParamsSet);
+  server.on("/api/arm", HTTP_POST, handleArm);
+  server.on("/api/stick", HTTP_POST, handleStick);
+  server.on("/api/probe", HTTP_POST, handleProbe);
+  server.on("/motor", []() { server.sendHeader("Cache-Control","no-store"); server.send_P(200, "text/html; charset=utf-8", MOTOR_HTML); });
+  server.on("/api/bump", HTTP_POST, handleBump);
   server.on("/api/stop", handleStop);
-  server.on("/api/zero", handleZero);
-  server.on("/api/level", handleLevel);
-  server.on("/api/param", handleParam);
-  server.on("/api/save", handleSave);
-  server.on("/api/load", handleLoad);
-  server.on("/api/defs", handleDefs);
+  server.on("/api/zero", HTTP_POST, handleZero);
+  server.on("/api/wake", HTTP_POST, handleWake);
+  server.on("/api/quiet", HTTP_POST, handleQuiet);
   server.on("/update", handleOtaPage);
   server.on("/api/update", HTTP_POST, handleOtaDone, handleOtaUpload);
   server.onNotFound(handleNotFound);
   server.on("/cam", []() { server.send_P(200, "text/html; charset=utf-8", CAM_HTML); });
   server.on("/api/cam/status", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
+  
     char buf[160];
     snprintf(buf, sizeof(buf), "{\"ok\":%d,\"err\":\"0x%x\",\"psram\":%d,\"frames\":%u}",
              g_camOK ? 1 : 0, (unsigned)g_camErr, psramFound() ? 1 : 0, (unsigned)g_camFrames);
     server.send(200, "application/json", buf);
   });
-  server.on("/api/cam/reinit", []() {
-    bool ok = camInit();
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    server.send(200, "application/json", String("{\"ok\":") + (ok ? 1 : 0) + "}");
-  });
   server.on("/api/cam/jpg", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
+    // v9.7: allow low-rate FPV snapshot while armed (Core 0)
+  
     if (!g_camOK) { server.send(503, "text/plain", "cam not ready"); return; }
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { server.send(503, "text/plain", "capture failed"); return; }
@@ -4085,515 +3647,55 @@ void setup() {
     esp_camera_fb_return(fb);
     g_camFrames++;
   });
-  server.on("/api/cam/config", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    sensor_t* s = g_camOK ? esp_camera_sensor_get() : nullptr;
-    if (!s) { server.send(503, "application/json", "{\"ok\":0}"); return; }
-    String sz = server.arg("size");
-    if (sz == "qqvga") s->set_framesize(s, FRAMESIZE_QQVGA);
-    else if (sz == "qvga") s->set_framesize(s, FRAMESIZE_QVGA);
-    else if (sz == "cif") s->set_framesize(s, FRAMESIZE_CIF);
-    else if (sz == "vga") s->set_framesize(s, FRAMESIZE_VGA);
-    if (server.hasArg("q")) s->set_quality(s, constrain(server.arg("q").toInt(), 8, 50));
-    server.send(200, "application/json", "{\"ok\":1}");
+  server.on("/api/sensors",HTTP_GET,[](){
+    const uint32_t cache = probeSnapshot;
+    char body[192];
+    snprintf(body,sizeof(body),
+      "{\"probed\":%s,\"baroId\":%s,\"tofId\":%s,\"flowId\":%s,\"measurements\":null}",
+      cache&256?"true":"false",
+      !cache?"null":cache&2?"true":"false",
+      !cache?"null":cache&4?"true":"false",
+      !cache?"null":cache&8?"true":"false");
+    server.sendHeader("Cache-Control","no-store");
+    server.send(200,"application/json",body);
   });
-  server.on("/api/c2/diag", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    Wire.end();
-    delay(2);
-    gpio_reset_pin(GPIO_NUM_40);
-    gpio_reset_pin(GPIO_NUM_41);
-    gpio_set_direction(GPIO_NUM_40, GPIO_MODE_INPUT);
-    gpio_set_direction(GPIO_NUM_41, GPIO_MODE_INPUT);
-    delay(1);
-    int idle40 = gpio_get_level(GPIO_NUM_40);
-    int idle41 = gpio_get_level(GPIO_NUM_41);
-    // Drive 41 low, check both
-    gpio_set_direction(GPIO_NUM_41, GPIO_MODE_INPUT_OUTPUT);
-    gpio_set_level(GPIO_NUM_41, 0);
-    esp_rom_delay_us(50);
-    int d41_41 = gpio_get_level(GPIO_NUM_41);
-    int d41_40 = gpio_get_level(GPIO_NUM_40);
-    gpio_set_direction(GPIO_NUM_41, GPIO_MODE_INPUT);
-    esp_rom_delay_us(50);
-    // Drive 40 low, check both
-    gpio_set_direction(GPIO_NUM_40, GPIO_MODE_INPUT_OUTPUT);
-    gpio_set_level(GPIO_NUM_40, 0);
-    esp_rom_delay_us(50);
-    int d40_40 = gpio_get_level(GPIO_NUM_40);
-    int d40_41 = gpio_get_level(GPIO_NUM_41);
-    gpio_set_direction(GPIO_NUM_40, GPIO_MODE_INPUT);
-    esp_rom_delay_us(50);
-    // Also check I2C0 scan after restoring Wire
-    Wire.begin(PIN_SDA, PIN_SCL, 400000);
-    delay(2);
-    int has77 = 0, has29 = 0;
-    Wire.beginTransmission(0x77); if (Wire.endTransmission() == 0) has77 = 1;
-    Wire.beginTransmission(0x29); if (Wire.endTransmission() == 0) has29 = 1;
-    char out[240];
-    snprintf(out, sizeof(out),
-      "{\"idle\":[%d,%d],\"drv41L\":[%d,%d],\"drv40L\":[%d,%d],\"i2c77\":%d,\"i2c29\":%d}",
-      idle40, idle41, d41_40, d41_41, d40_40, d40_41, has77, has29);
-    server.send(200, "application/json", out);
+  server.on("/api/feedback",HTTP_GET,[](){
+    if(g_armed || g_mode!=M_IDLE){server.send(409,"text/plain","busy");return;}
+    int o[4];
+    float r=-P.rp*(P.angP*g_roll+g_gr);
+    float p=-P.pp*(P.angP*g_pitch+g_gp);
+    float y=-P.yp*g_gy;
+    mixOutput(450,r,p,y,o);
+    char out[256];
+    snprintf(out,sizeof(out),"{\"revision\":\"r7i-fb1\",\"build\":\"fb2\",\"uiGuard\":6,\"accCal\":%d,\"previewOnly\":true,\"mix\":[%d,%d,%d,%d],\"axis\":[%.2f,%.2f,%.2f]}",accCal?1:0,o[0],o[1],o[2],o[3],r,p,y);
+    sendJson(out);
   });
-  server.on("/api/c2/id", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    bool sw = server.arg("swap").toInt() != 0;
-    c2BusBegin(sw);
-    uint8_t dev = 0, rev = 0;
-    bool ok = c2InitPI(dev, rev);
-    uint8_t b0[16] = {0}, b1[16] = {0};
-    bool r0 = ok && c2ReadFlashBlock(0x0000, b0, 16);
-    bool r1 = ok && c2ReadFlashBlock(0x1A00, b1, 16);
-    c2BusEnd();
-    char h0[40] = "", h1[40] = "";
-    for (int i = 0; i < 16; i++) {
-      snprintf(h0 + i * 2, 3, "%02X", b0[i]);
-      snprintf(h1 + i * 2, 3, "%02X", b1[i]);
-    }
-    char out[260];
-    snprintf(out, sizeof(out), "{\"ok\":%d,\"sw\":%d,\"dev\":\"0x%02X\",\"rev\":\"0x%02X\",\"r0\":%d,\"f0\":\"%s\",\"r1\":%d,\"f1a\":\"%s\"}",
-             ok ? 1 : 0, sw ? 1 : 0, dev, rev, r0 ? 1 : 0, h0, r1 ? 1 : 0, h1);
-    server.send(200, "application/json", out);
-  });
-  server.on("/api/c2/reset", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    c2BusBegin(server.arg("swap").toInt() != 0);
-    c2BusEnd();
-    server.send(200, "application/json", "{\"ok\":1}");
-  });
-  server.on("/api/c2/flash", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    uint32_t t0 = millis();
-    c2BusBegin(server.arg("swap").toInt() != 0);
-    uint8_t dev = 0, rev = 0;
-    if (!c2InitPI(dev, rev)) {
-      c2BusEnd();
-      char e[96];
-      snprintf(e, sizeof(e), "{\"ok\":0,\"err\":\"no_target\",\"dev\":\"0x%02X\",\"rev\":\"0x%02X\"}", dev, rev);
-      server.send(500, "application/json", e);
-      return;
-    }
-    if (!c2EraseAll()) {
-      c2BusEnd();
-      server.send(500, "application/json", "{\"ok\":0,\"err\":\"erase_fail\"}");
-      return;
-    }
-    int pmin_ov = server.hasArg("pmin") ? server.arg("pmin").toInt() : -1;
-    int pmax_ov = server.hasArg("pmax") ? server.arg("pmax").toInt() : -1;
-    int freq_khz = (server.hasArg("freq") && server.arg("freq").toInt() == 96) ? 96 : 48;
-    const uint8_t *imgPtr = (freq_khz == 96) ? C2_BLUEJAY_96_IMG : C2_BLUEJAY_IMG;
-    if (pmin_ov >= 0 && (pmin_ov < 5 || pmin_ov > 40)) { server.send(400, "application/json", "{\"ok\":0,\"err\":\"pmin_range_5_40\"}"); return; }
-    if (pmax_ov >= 0 && (pmax_ov < 5 || pmax_ov > 50)) { server.send(400, "application/json", "{\"ok\":0,\"err\":\"pmax_range_5_50\"}"); return; }
-    auto getImgByte = [&](uint32_t idx) -> uint8_t {
-      if (idx == 0x1A04u && pmin_ov >= 0) return (uint8_t)pmin_ov;
-      if (idx == 0x1A07u && pmax_ov >= 0) return (uint8_t)pmax_ov;
-      return pgm_read_byte(&imgPtr[idx]);
-    };
-    uint32_t flashed = 0;
-    uint8_t blk[64];
-    for (uint32_t a = 0; a < C2_FW_SIZE; a += 64) {
-      bool allff = true;
-      for (int i = 0; i < 64; i++) {
-        blk[i] = getImgByte(a + i);
-        if (blk[i] != 0xFF) allff = false;
-      }
-      if (allff) continue;
-      if (!c2WriteFlashBlock((uint16_t)a, blk, 64)) {
-        c2BusEnd();
-        char e[96];
-        snprintf(e, sizeof(e), "{\"ok\":0,\"err\":\"write_fail\",\"addr\":\"0x%04X\"}", (unsigned)a);
-        server.send(500, "application/json", e);
-        return;
-      }
-      flashed += 64;
-    }
-    uint32_t mism = 0;
-    uint8_t rb[64];
-    for (uint32_t a = 0; a < C2_FW_SIZE; a += 64) {
-      if (!c2ReadFlashBlock((uint16_t)a, rb, 64)) { mism += 64; continue; }
-      for (int i = 0; i < 64; i++) {
-        if (rb[i] != getImgByte(a + i)) mism++;
-      }
-    }
-    c2BusEnd();
-    char out[240];
-    snprintf(out, sizeof(out), "{\"ok\":%d,\"freq\":%d,\"dev\":\"0x%02X\",\"rev\":\"0x%02X\",\"flashed\":%u,\"mismatches\":%u,\"pmin\":%u,\"pmax\":%u,\"ms\":%u}",
-             mism == 0 ? 1 : 0, freq_khz, dev, rev, (unsigned)flashed, (unsigned)mism,
-             (unsigned)getImgByte(0x1A04u), (unsigned)getImgByte(0x1A07u), (unsigned)(millis() - t0));
-    server.send(200, "application/json", out);
-  });
-  server.on("/api/c2/flashbin", HTTP_POST, []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    String body = server.arg("plain");
-    size_t len = body.length();
-    if (len == 0 || len > 8192) {
-      server.send(400, "application/json", "{\"ok\":0,\"err\":\"bad_len\"}");
-      return;
-    }
-    const uint8_t *data = (const uint8_t*)body.c_str();
-    uint32_t t0 = millis();
-    c2BusBegin(server.arg("swap").toInt() != 0);
-    uint8_t dev = 0, rev = 0;
-    if (!c2InitPI(dev, rev) || !c2EraseAll()) {
-      c2BusEnd();
-      server.send(500, "application/json", "{\"ok\":0,\"err\":\"init_or_erase_fail\"}");
-      return;
-    }
-    for (size_t a = 0; a < len; a += 64) {
-      uint8_t n = (len - a) > 64 ? 64 : (uint8_t)(len - a);
-      if (!c2WriteFlashBlock((uint16_t)a, data + a, n)) {
-        c2BusEnd();
-        server.send(500, "application/json", "{\"ok\":0,\"err\":\"write_fail\"}");
-        return;
-      }
-    }
-    uint32_t mism = 0;
-    uint8_t rb[64];
-    for (size_t a = 0; a < len; a += 64) {
-      uint8_t n = (len - a) > 64 ? 64 : (uint8_t)(len - a);
-      if (!c2ReadFlashBlock((uint16_t)a, rb, n)) { mism += n; continue; }
-      for (uint8_t i = 0; i < n; i++) if (rb[i] != data[a + i]) mism++;
-    }
-    c2BusEnd();
-    char out[160];
-    snprintf(out, sizeof(out), "{\"ok\":%d,\"len\":%u,\"mismatches\":%u,\"ms\":%u}",
-             mism == 0 ? 1 : 0, (unsigned)len, (unsigned)mism, (unsigned)(millis() - t0));
-    server.send(200, "application/json", out);
-  });
-  server.on("/api/dshot", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    int ch = server.arg("i").toInt();
-    int cmd = server.arg("cmd").toInt();
-    int n = server.hasArg("n") ? server.arg("n").toInt() : 20;
-    int dt = server.hasArg("dt") ? server.arg("dt").toInt() : 2;
-    bool tlm = server.hasArg("tlm") ? (server.arg("tlm").toInt() != 0) : (cmd >= 1 && cmd <= 47);
-    uint32_t nt0 = server.hasArg("t0") ? (uint32_t)server.arg("t0").toInt() : g_dsT0;
-    uint32_t nt1 = server.hasArg("t1") ? (uint32_t)server.arg("t1").toInt() : g_dsT1;
-    uint32_t ntb = server.hasArg("tb") ? (uint32_t)server.arg("tb").toInt() : g_dsTB;
-    if (nt0 < 100 || nt0 > 500 || nt1 <= nt0 + 80 || nt1 > 900 || ntb <= nt1 + 80 || ntb > 1200) {
-      server.send(400, "application/json", "{\"ok\":0,\"err\":\"bad_timing\"}");
-      return;
-    }
-    g_dsT0 = nt0; g_dsT1 = nt1; g_dsTB = ntb;
-    if (ch < -1 || ch > 3 || cmd < 0 || cmd > 2047) { server.send(400, "application/json", "{\"ok\":0}"); return; }
-    if (dt < 1) dt = 1;
-    g_dshotHold = true;
-    delay(5); // let any in-flight ctrlTask cycle finish
-    for (int k = 0; k < n; k++) {
-      if (ch < 0) { for (int c = 0; c < 4; c++) dshotSend(c, (uint16_t)cmd, tlm); }
-      else { dshotSend(ch, (uint16_t)cmd, tlm); }
-      delay(dt);
-    }
-    g_dshotHold = false;
-    char buf[160];
-    snprintf(buf, sizeof(buf), "{\"ok\":1,\"pg\":%d,\"ch\":%d,\"cmd\":%d,\"n\":%d,\"tlm\":%d,\"t0\":%u,\"t1\":%u,\"tb\":%u}",
-             digitalRead(PIN_PGOOD), ch, cmd, n, tlm ? 1 : 0, (unsigned)g_dsT0, (unsigned)g_dsT1, (unsigned)g_dsTB);
-    server.send(200, "application/json", buf);
-  });
-  server.on("/api/ramp", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    int ch = server.hasArg("i") ? server.arg("i").toInt() : 3;
-    int p0 = server.hasArg("from") ? server.arg("from").toInt() : 0;   // 0..1000 (0.0%..100.0%)
-    int p1 = server.hasArg("to") ? server.arg("to").toInt() : 1000;
-    int ms = server.hasArg("ms") ? server.arg("ms").toInt() : 4000;
-    if (ch < 0 || ch > 3 || p0 < 0 || p0 > 1000 || p1 < 0 || p1 > 1000 || ms < 200 || ms > 15000) {
-      server.send(400, "application/json", "{\"ok\":0,\"err\":\"bad_arg\"}");
-      return;
-    }
-    g_dshotHold = true;
-    delay(5);
-    int steps = ms / 2; // 500Hz continuous smooth ramp!
-    for (int k = 0; k <= steps; k++) {
-      int pm = p0 + (int)((int64_t)(p1 - p0) * k / steps);
-      uint16_t v11 = (pm <= 0) ? 0 : (uint16_t)(48 + (uint32_t)pm * 1999u / 1000u);
-      dshotSend(ch, v11, false);
-      delay(2);
-    }
-    // Smooth ramp down to 0 over 400ms to prevent sudden regen spike
-    for (int k = 200; k >= 0; k--) {
-      int pm = (int)((int64_t)p1 * k / 200);
-      uint16_t v11 = (pm <= 0) ? 0 : (uint16_t)(48 + (uint32_t)pm * 1999u / 1000u);
-      dshotSend(ch, v11, false);
-      delay(2);
-    }
-    g_dshotHold = false;
-    char buf[96];
-    snprintf(buf, sizeof(buf), "{\"ok\":1,\"ch\":%d,\"from\":%d,\"to\":%d,\"ms\":%d}", ch, p0, p1, ms);
-    server.send(200, "application/json", buf);
-  });
-  // ===== BLHeli_S / Bluejay 1-Wire (19200 bps half-duplex on PIN_DSHOT[0..3]) =====
-  // Allows muting ESC autonomous startup beep (0x1A1B=0) without touching C2!
-  static constexpr uint32_t OW_BIT_CYC = 12500u; // 240MHz / 19200 = 12500 cycles (52.083us)
-  static auto owCrc16 = [](const uint8_t* data, size_t len) -> uint16_t {
-    uint16_t crc = 0;
-    for (size_t i = 0; i < len; i++) {
-      uint8_t b = data[i];
-      for (int bit = 0; bit < 8; bit++) {
-        if (((b ^ (uint8_t)crc) & 1u) != 0) crc = (crc >> 1) ^ 0xA001u;
-        else crc >>= 1;
-        b >>= 1;
-      }
-    }
-    return crc;
-  };
-  // True open-drain TX via GPIO.enable_w1ts/w1tc so hardware Serial1 RX mux stays 100% connected!
-  static auto owTxByte = [](int pin, uint8_t b) {
-    uint32_t mask = (1u << pin);
-    GPIO.out_w1tc = mask; // output register LOW; enable_w1ts drives LOW, enable_w1tc releases HIGH
-    uint32_t t0 = esp_cpu_get_cycle_count();
-    portENTER_CRITICAL(&g_dsMux);
-    GPIO.enable_w1ts = mask; // start bit (LOW)
-    while ((esp_cpu_get_cycle_count() - t0) < OW_BIT_CYC) {}
-    for (int i = 0; i < 8; i++) {
-      if ((b >> i) & 1u) GPIO.enable_w1tc = mask;
-      else GPIO.enable_w1ts = mask;
-      uint32_t target = OW_BIT_CYC * (uint32_t)(i + 2);
-      while ((esp_cpu_get_cycle_count() - t0) < target) {}
-    }
-    GPIO.enable_w1tc = mask; // stop bit (release HIGH)
-    uint32_t endCyc = OW_BIT_CYC * 10u;
-    while ((esp_cpu_get_cycle_count() - t0) < endCyc) {}
-    portEXIT_CRITICAL(&g_dsMux);
-  };
-  static auto owTxBuf = [](int pin, const uint8_t* buf, size_t len) {
-    for (size_t i = 0; i < len; i++) owTxByte(pin, buf[i]);
-    // Drain our own echoed TX bytes from hardware UART1 RX FIFO immediately
-    while (Serial1.available()) (void)Serial1.read();
-  };
-  static auto owRxBuf = [](int pin, uint8_t* out, size_t n, uint32_t firstTimeoutUs) -> bool {
-    (void)pin;
-    uint32_t t0 = micros();
-    size_t got = 0;
-    while (got < n) {
-      int c = Serial1.read();
-      if (c >= 0) {
-        out[got++] = (uint8_t)c;
-        t0 = micros();
-      } else {
-        uint32_t limit = (got == 0) ? firstTimeoutUs : 15000u;
-        if ((micros() - t0) > limit) return false;
-      }
-    }
-    return true;
-  };
-  static auto owRxByte = [](int pin, uint8_t* out, uint32_t timeoutUs) -> bool {
-    return owRxBuf(pin, out, 1, timeoutUs);
-  };
-  static auto owSendCmd = [](int pin, const uint8_t* cmd, size_t len) {
-    uint8_t tmp[16];
-    memcpy(tmp, cmd, len);
-    uint16_t c = owCrc16(tmp, len);
-    tmp[len] = (uint8_t)(c & 0xFF);
-    tmp[len + 1] = (uint8_t)(c >> 8);
-    owTxBuf(pin, tmp, len + 2);
-  };
-  static auto owInit = [](int pin, uint8_t info[8]) -> bool {
-    static const uint8_t initSeq[25] = {
-      0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-      0x0D, 'B','L','H','e','l','i', 0xF4, 0x7D
-    };
-    delay(20);
-    while (Serial1.available()) (void)Serial1.read();
-    owTxBuf(pin, initSeq, sizeof(initSeq));
-    uint8_t rx[9] = {0};
-    if (!owRxBuf(pin, rx, 9, 60000u)) return false;
-    memcpy(info, rx, 8);
-    return (rx[8] == 0x30);
-  };
-  static auto owRead256 = [](int pin, uint16_t baseAddr, uint8_t out[256]) -> bool {
-    // Read in 4x 64-byte chunks (35ms each, 100% Wi-Fi ISR & WDT safe!)
-    uint8_t chunk[67];
-    for (int blk = 0; blk < 4; blk++) {
-      uint16_t a = baseAddr + (uint16_t)(blk * 64);
-      uint8_t setAddr[4] = {0xFF, 0x00, (uint8_t)(a >> 8), (uint8_t)(a & 0xFF)};
-      uint8_t ack = 0;
-      owSendCmd(pin, setAddr, 4);
-      if (!owRxByte(pin, &ack, 20000u) || ack != 0x30) return false;
-      uint8_t readCmd[2] = {0x03, 64};
-      owSendCmd(pin, readCmd, 2);
-      if (!owRxBuf(pin, chunk, 67, 25000u)) return false;
-      if (chunk[66] != 0x30) return false;
-      uint16_t expCrc = owCrc16(chunk, 64);
-      uint16_t gotCrc = (uint16_t)chunk[64] | ((uint16_t)chunk[65] << 8);
-      if (gotCrc != expCrc) return false;
-      memcpy(&out[blk * 64], chunk, 64);
-    }
-    return true;
-  };
-
-  // Synchronized 4-motor DShot Beacon chime (0.2ms skew across all 4 motors!)
-  static auto playSyncChime = [](const char* seq) {
-    if (g_armed) return;
-    g_dshotHold = true;
-    delay(6);
-    for (int k = 0; k < 12; k++) {
-      for (int c = 0; c < 4; c++) dshotSend(c, 0, false);
-      delay(2);
-    }
-    for (const char* p = seq; *p; p++) {
-      if (*p < '1' || *p > '5') { delay(180); continue; }
-      uint16_t cmd = (uint16_t)(*p - '0');
-      // Send the exact same Beacon command to all 4 ESCs within ~220us!
-      for (int c = 0; c < 4; c++) dshotSend(c, cmd, true);
-      // Keep DShot 0 frames alive during the ~250ms tone
-      for (int k = 0; k < 125; k++) {
-        delay(2);
-        for (int c = 0; c < 4; c++) dshotSend(c, 0, false);
-      }
-    }
-    g_dshotHold = false;
-  };
-
-  server.on("/api/chime", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    if (g_armed) { server.send(409, "application/json", "{\"ok\":0,\"err\":\"armed\"}"); return; }
-    String seq = server.hasArg("seq") ? server.arg("seq") : String("135");
-    if (seq.length() > 16) seq = seq.substring(0, 16);
-    playSyncChime(seq.c_str());
-    char buf[96];
-    snprintf(buf, sizeof(buf), "{\"ok\":1,\"seq\":\"%s\"}", seq.c_str());
-    server.send(200, "application/json", buf);
-  });
-
-  server.on("/api/esc/1w_mute", []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    if (g_armed) { server.send(409, "application/json", "{\"ok\":0,\"err\":\"armed\"}"); return; }
-    int onlyCh = server.hasArg("ch") ? server.arg("ch").toInt() : -1;
-    int beepVal = server.hasArg("beep") ? server.arg("beep").toInt() : -1; // -1 = preserve existing Beep_Strength!
-    int beaconVal = server.hasArg("beacon") ? server.arg("beacon").toInt() : 80;
-    int melodyVal = server.hasArg("melody") ? server.arg("melody").toInt() : 0; // 0 = mute startup melody only
-    bool dry = server.hasArg("dry") && server.arg("dry").toInt() != 0;
-    if (beepVal > 255) beepVal = 255;
-    if (beaconVal < 0) beaconVal = 0; if (beaconVal > 255) beaconVal = 255;
-
-    g_dshotHold = true;
-    for (int c = 0; c < 4; c++) {
-      pinMode(PIN_DSHOT[c], INPUT_PULLUP);
-      gpio_pullup_en((gpio_num_t)PIN_DSHOT[c]);
-    }
-    delay(850); // Wait ~850ms idle HIGH so all 4 Bluejay ESCs exit DShot and enter 1-Wire listen!
-    String resp = "{\"ok\":1,\"dry\":";
-    resp += dry ? "1" : "0";
-    resp += ",\"melody\":"; resp += melodyVal;
-    resp += ",\"beep\":"; resp += beepVal;
-    resp += ",\"beacon\":"; resp += beaconVal;
-    resp += ",\"ch\":[";
-    bool first = true;
-    uint8_t page[256];
-    uint8_t verify[256];
-    for (int ch = 0; ch < 4; ch++) {
-      if (onlyCh >= 0 && onlyCh != ch) continue;
-      if (!first) resp += ",";
-      first = false;
-      int pin = PIN_DSHOT[ch];
-      Serial1.end();
-      Serial1.setRxBufferSize(512);
-      Serial1.begin(19200, SERIAL_8N1, pin, -1);
-      gpio_pullup_en((gpio_num_t)pin);
-      uint8_t info[8] = {0};
-      bool okInit = false;
-      for (int attempt = 0; attempt < 3 && !okInit; attempt++) {
-        okInit = owInit(pin, info);
-        if (!okInit) delay(40);
-      }
-      if (!okInit) {
-        // Always send CMD_RUN in case ESC entered bootloader on a prior attempt!
-        uint8_t runCmd[4] = {0, 0, 0, 0};
-        owTxBuf(pin, runCmd, 4);
-        Serial1.end();
-        resp += "{\"i\":" + String(ch) + ",\"ok\":0,\"err\":\"init_fail\"}";
-        pinMode(pin, OUTPUT); digitalWrite(pin, HIGH);
-        continue;
-      }
-      // Read 256-byte EEPROM page at 0x1A00 in 4x 64-byte interrupt-free chunks
-      uint8_t setAddr[4] = {0xFF, 0x00, 0x1A, 0x00};
-      uint8_t ack = 0;
-      bool okRead = owRead256(pin, 0x1A00, page);
-      bool sigOk = okRead && (memcmp(&page[0x50], "#BLHELI$", 8) == 0);
-      int oldBeep = okRead ? (int)page[0x1B] : -1;
-      int oldBeacon = okRead ? (int)page[0x1C] : -1;
-      int oldMel = okRead ? (int)page[0x70] : -1;
-      bool okWrite = false;
-      int mism = -1;
-      if (sigOk && !dry) {
-        if (beepVal >= 0) page[0x1B] = (uint8_t)beepVal;
-        page[0x1C] = (uint8_t)beaconVal;
-        page[0x1D] = 5; // keep Beacon_Delay = Infinite
-        if (melodyVal >= 0) page[0x70] = (uint8_t)melodyVal; // 0 = mute startup melody only!
-        // 1. Set address 0x1A00
-        owSendCmd(pin, setAddr, 4);
-        bool s1 = owRxByte(pin, &ack, 20000u) && (ack == 0x30);
-        // 2. Erase 512B page at 0x1A00 (CMD_ERASE_FLASH = 0x02, param = 0x01)
-        uint8_t eraseCmd[2] = {0x02, 0x01};
-        bool s2 = false;
-        if (s1) {
-          owSendCmd(pin, eraseCmd, 2);
-          s2 = owRxByte(pin, &ack, 80000u) && (ack == 0x30);
-        }
-        // 3. Set buffer 256B (CMD_SET_BUFFER = 0xFE, 0x00, 0x01, 0x00) + payload + CRC
-        uint8_t setBufCmd[4] = {0xFE, 0x00, 0x01, 0x00};
-        bool s3 = false;
-        if (s2) {
-          owSendCmd(pin, setBufCmd, 4);
-          delayMicroseconds(500);
-          uint16_t pcrc = owCrc16(page, 256);
-          owTxBuf(pin, page, 256);
-          uint8_t cb[2] = {(uint8_t)(pcrc & 0xFF), (uint8_t)(pcrc >> 8)};
-          owTxBuf(pin, cb, 2);
-          s3 = owRxByte(pin, &ack, 40000u) && (ack == 0x30);
-        }
-        // 4. Program flash at 0x1A00 (CMD_PROG_FLASH = 0x01, param = 0x01)
-        uint8_t progCmd[2] = {0x01, 0x01};
-        bool s4 = false;
-        if (s3) {
-          owSendCmd(pin, setAddr, 4);
-          if (owRxByte(pin, &ack, 20000u) && (ack == 0x30)) {
-            owSendCmd(pin, progCmd, 2);
-            s4 = owRxByte(pin, &ack, 80000u) && (ack == 0x30);
-          }
-        }
-        // 5. Readback verify (4x 64-byte chunks)
-        if (s4 && owRead256(pin, 0x1A00, verify)) {
-          mism = 0;
-          for (int i = 0; i < 256; i++) if (verify[i] != page[i]) mism++;
-          okWrite = (mism == 0);
-        }
-      }
-      // Restart ESC into main Bluejay firmware (CMD_RUN = 0x00 x 4)
-      uint8_t runCmd[4] = {0, 0, 0, 0};
-      owTxBuf(pin, runCmd, 4);
-      Serial1.end();
-      pinMode(pin, OUTPUT);
-      digitalWrite(pin, HIGH);
-      gpio_pullup_en((gpio_num_t)pin);
-      char cb[200];
-      snprintf(cb, sizeof(cb), "{\"i\":%d,\"ok\":%d,\"sig\":%d,\"oldMel\":%d,\"oldBeep\":%d,\"oldBeacon\":%d,\"wrote\":%d,\"mism\":%d,\"info\":\"%02X%02X%02X%02X\"}",
-               ch, (sigOk && (dry || okWrite)) ? 1 : 0, sigOk ? 1 : 0, oldMel, oldBeep, oldBeacon, okWrite ? 1 : 0, mism,
-               info[0], info[1], info[2], info[3]);
-      resp += cb;
-    }
-    resp += "]}";
-    delay(40);
-    g_dshotHold = false;
-    server.send(200, "application/json", resp);
-  });
-
-  // Cycle-exact GPIO DShot300 is now built directly into dshotSend()!
+  static const char* headers[]={"X-Pilot"};
+  server.collectHeaders(headers,1);
+  // v11.0: WebServer in esp32 core 3.3.2 has no setNoDelay(); small responses are flushed by send() itself
   server.begin();
   startCamStreamServer();
-  // One-shot startup chime task: waits 1.8s for all 4 ESCs to arm, then plays synchronized 1-3-5!
-  xTaskCreate([](void*) {
-    vTaskDelay(pdMS_TO_TICKS(1800));
-    playSyncChime("135");
-    vTaskDelete(nullptr);
-  }, "bootChime", 3072, nullptr, 1, nullptr);
+  startWsServer();
+  bbLock=xSemaphoreCreateMutex();
+  bbQ=xQueueCreate(64,sizeof(BBRec));
+  const size_t avail164=ESP.getFreePsram(), reserve164=900u*1024u;
+  size_t pages164=avail164>reserve164?(avail164-reserve164)/sizeof(Page164):0;
+  for(;pages164>=128;pages164=pages164*7/8){
+    ring164.pages=(Page164*)ps_malloc(pages164*sizeof(Page164));
+    if(ring164.pages){ring164.cap=pages164;break;}
+  }
+  bbReady=bbQ && bbLock && ring164.pages &&
+    xTaskCreatePinnedToCore(pack164,"bbpack",4096,nullptr,2,nullptr,0)==pdPASS;
+  chimeDone=true; // No DShot chime commands from the flight image.
   udp.begin(4210);
-  xTaskCreatePinnedToCore(udpTask, "udp", 4096, nullptr, 3, nullptr, 0);
+  xTaskCreatePinnedToCore(udpTask, "udp", 8192, nullptr, 3, nullptr, 0);
 
   // ---- 控制任务 ----
   g_lastStick = millis();
+  xTaskCreatePinnedToCore(batterySampler, "vbat", 3072, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(ctrlTask, "ctrl", 4096, nullptr, 5, nullptr, 1);
+  // v12.8: I2C/SPI sensor polling runs in its own task on core 0 (was in loop() on core 1 together with HTTP/DNS)
+  xTaskCreatePinnedToCore(measTask, "meas", 4096, nullptr, 4, nullptr, 0);
 
   Serial.println();
   Serial.println("#BOOT,R7i," FW_VER ",AP_MODE,X4,PID");
@@ -4602,11 +3704,14 @@ void setup() {
 }
 
 // ---------------------------------------------------------------- loop
+static void measTask(void*){
+  for(;;){ pollMeasurements(); vTaskDelay(1); }
+}
 void loop() {
   dns.processNextRequest();
   server.handleClient();
-  netLoop();
-  if (g_needSave && !g_armed) { g_needSave = false; paramsSave(); Serial.printf("#ACK,YAWSET,sgY=%d,d=%.1f\n", P.sgY, (double)g_probeD); }
+  pollEscIdle();
+
 
   while (Serial.available()) {
     static char rxBuf[255];
@@ -4621,11 +3726,9 @@ void loop() {
   const uint32_t now = millis();
   if (now - lastD >= 20) {
     lastD = now;
-    static uint32_t acc = 0; static int n = 0;
-    acc += analogReadMilliVolts(PIN_VBAT);
-    if (++n >= 5) { vbatMv = (uint32_t)(acc / 5.0f * VBAT_DIV); acc = 0; n = 0; }
+    // ADC runs independently of HTTP and serial I/O.
 
-    if (Serial.availableForWrite() > 160) Serial.printf("D,%lu,%lu,%d,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%lu\n",
+    if (!g_armed && Serial.availableForWrite() > 160) Serial.printf("D,%lu,%lu,%d,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%lu\n",
                   (unsigned long)now, (unsigned long)vbatMv, digitalRead(PIN_PGOOD),
                   (double)g_ax, (double)g_ay, (double)g_az,
                   (double)g_gr, (double)g_gp, (double)g_gy,
@@ -4633,14 +3736,14 @@ void loop() {
                   g_armed ? 1 : 0, (unsigned long)g_fault);
   }
 
-  digitalWrite(PIN_LED, g_armed ? HIGH : ((now / 500) & 1));
+  { const uint8_t ids=ident168.state; digitalWrite(PIN_LED, g_armed ? (ids==2?((now/100)&1):(ids==1?((now/250)&1):HIGH)) : ((now/500)&1)); }
   // 状态快照（200 ms）：本地 Web Serial 页靠这个刷界面，内容与 /api/state 完全一致
   static uint32_t lastS = 0;
   if (now - lastS >= 200) {
     lastS = now;
-    char js[512];
+    char js[1024];
     buildStateJson(js, sizeof(js));
-    if (Serial.availableForWrite() > 600) Serial.printf("#S,%s\n", js);
+    if (!g_armed && Serial.availableForWrite() > 600) Serial.printf("#S,%s\n", js);   // v12.12: no USB-serial dump while armed
   }
   delay(1);
 }
