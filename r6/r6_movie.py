@@ -4,6 +4,12 @@ from scipy.spatial.transform import Rotation
 from functools import lru_cache
 from pathlib import Path
 t=np.loadtxt('logs/r6_trace.csv',delimiter=',')
+import sys
+compare='--compare' in sys.argv
+if compare:
+ old=t
+ t=np.loadtxt('logs/v2_trace.csv',delimiter=',')
+ t[:,3:5]=old[:,1:3]
 seed=Path('logs/r6_seed.txt').read_text()
 m=np.load('logs/r6_mesh.npy')
 phase=np.cumsum(np.loadtxt('logs/r6_rpm.csv',delimiter=',')*(2*np.pi/30000),axis=0)%(2*np.pi)
@@ -36,14 +42,15 @@ def txt(x,y,s,sz=20,col=white,b=False):d.text((x,y),s,font=font(sz,b),fill=col,a
 base=Image.new('RGB',(1280,720),'#091523')
 d=ImageDraw.Draw(base)
 txt(34,42,'R7i   /   定点悬停仿真',31,white,True)
-txt(395,46,f'R6 无护架    /    离线 robust    /    工况 07    /    种子 {seed}',18,grey)
+label='v2 对照' if compare else 'robust'
+txt(395,46,f'R6 无护架    /    离线 {label}    /    工况 07    /    种子 {seed}',18,grey)
 d.rounded_rectangle((24,88,744,608),14,'#cedce5')
 for i in range(-8,9):
  x=344+i*53.333;y=332+i*38.36
  if 26<x<742:d.line((x,90,x,606),'#b9cdda' if i else '#8daabd',1)
  if 90<y<606:d.line((25,y,743,y),'#b9cdda' if i else '#8daabd',1)
 txt(786,116,'水平轨迹',24,white,True)
-txt(1008,118,'机体',19,mint,True);txt(1090,118,'飞控估计',19,gold,True)
+txt(1008,118,'新版' if compare else '机体',19,mint,True);txt(1090,118,'原版' if compare else '飞控估计',19,gold,True)
 for i in range(-4,5):
  x=1074+i*51;y=336-i*51
  if 795<x<1245:d.line((x,157,x,514),'#20374d' if i else '#658397')
@@ -81,14 +88,23 @@ def frame(i):
  txt(872,584,f'{np.hypot(x,y):.1f} mm',25,mint,True)
  txt(1050,584,f'{np.hypot(u,v):.1f} mm',25,gold,True)
  dist=a-t[max(0,i-5000),7]
+ if compare:
+    before=old[i,7]-old[max(0,i-5000),7]
+    for y,val,color in [(646,dist,mint),(687,before,gold)]:
+        txt(255,y,f'{val:.1f} mm',23,color,True)
+        d.rounded_rectangle((458,y-6,459+val*1.7,y+6),5,color)
+    d.line((543,626,543,705),white,2)
+    txt(968,667,'未满 10 秒' if i<5000 else f'新版变化  {dist-before:+.1f} mm',21,white)
+    return im
  txt(255,667,f'{dist:.1f} mm',29,gold if dist>50 else mint,True)
  d.rounded_rectangle((458,658,971,676),8,'#273d51')
  d.rounded_rectangle((458,658,459+dist*1.7,676),7,mint if dist<=50 else gold)
  d.line((543,645,543,689),white,3)
  txt(995,667,'未满 10 秒' if i<5000 else ('超过目标' if dist>50 else '达标'),20,grey if i<5000 else gold)
  return im
-frame(peak).save('logs/r6.png')
-video=ff.write_frames('logs/r6.mp4',(1280,720),fps=25,codec='libx264',quality=8,output_params=['-movflags','+faststart'])
+prefix='logs/compare' if compare else 'logs/r6'
+frame(peak).save(prefix+'.png')
+video=ff.write_frames(prefix+'.mp4',(1280,720),fps=25,codec='libx264',quality=8,output_params=['-movflags','+faststart'])
 video.send(None)
 for i in range(0,7501,20):video.send(frame(i).tobytes())
 video.close()
