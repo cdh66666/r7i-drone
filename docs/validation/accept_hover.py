@@ -19,9 +19,16 @@ def main():
     released = [r for r in rows if abs(r["stR"]) < .05 and abs(r["stP"]) < .05
                 and abs(r["stY"]) < .05 and 440 <= r["cmd"] <= 700]
     windows = []
-    for i, start in enumerate(released):
+    segments, current = [], []
+    for r in released:
+        if current and (r["ms"] - current[-1]["ms"] > 20 or r["cmd"] != current[-1]["cmd"]):
+            segments.append(current); current = []
+        current.append(r)
+    if current: segments.append(current)
+    for segment in segments:
+      for i, start in enumerate(segment):
         end = start["ms"] + 10000
-        part = [r for r in released[i:] if r["ms"] <= end]
+        part = [r for r in segment[i:] if r["ms"] <= end]
         if len(part) < 100 or part[-1]["ms"] - start["ms"] < 9000:
             continue
         path = sum(math.hypot(b["px"]-a["px"], b["py"]-a["py"]) for a, b in zip(part, part[1:]))
@@ -34,7 +41,8 @@ def main():
                             pitchAbs=sum(abs(r["pitch"]) for r in part)/len(part),
                             maxGapMs=gaps))
     if not windows:
-        raise SystemExit("没有足够的松杆 10 秒窗口")
+        print({"windows":0,"segments":len(segments),"longestContiguousMs":max((s[-1]["ms"]-s[0]["ms"] for s in segments),default=0),"pass":False})
+        return
     best=min(windows,key=lambda w:w["pathMm"])
     worst=max(windows,key=lambda w:w["pathMm"])
     print({"windows":len(windows),"best":best,"worst":worst,
