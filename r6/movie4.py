@@ -68,8 +68,9 @@ def frame(i):
         text(xx,589,f'{path[i-5000]:.1f} mm' if i>=5000 else '未满 10 s',20,c,True)
         text(xx,640,f'{rate[i-250]:.1f} °/s' if i>=250 else '—',20,c,True)
     return out
-frame(7500).save('logs/fusion.png')
-vid=ff.write_frames('logs/fusion.mp4',(1280,768),fps=50,codec='libx264',quality=8,output_params=['-movflags','+faststart'])
-vid.send(None)
-for i in range(0,7501,10):vid.send(frame(i).tobytes())
-vid.close()
+if __name__=='__main__':
+ frame(7500).save('logs/fusion.png')
+ vid=ff.write_frames('logs/fusion.mp4',(1280,768),fps=50,codec='libx264',quality=8,output_params=['-movflags','+faststart'])
+ vid.send(None)
+ for i in range(0,7501,10):vid.send(frame(i).tobytes())
+ vid.close()

@@ -74,7 +74,8 @@ struct PilotPacket;
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#define FW_VER "r7i-v12.40-rc10-raw"
+#include "sensor11.h"
+#define FW_VER "r7i-v12.40-rc11-filter"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -692,7 +693,7 @@ static volatile uint8_t tofStatus=255,flowQuality=0;
 // Safety interlocks only. Never stop motors on flow quality loss.
 static volatile uint32_t flowSampleMs=0;
 static portMUX_TYPE bbFlowMux=portMUX_INITIALIZER_UNLOCKED;
-static struct {uint32_t us; uint16_t seq; int16_t x,y,q; bool seen;} bbFlow{};
+static struct {uint32_t us,seq,ms; int16_t x,y,q; bool seen;} bbFlow{};
 static volatile float flowEvidence=0.0f;
 static void observeFlow(uint32_t sampleMs, uint8_t quality){
   const uint32_t previous=flowSampleMs;
@@ -805,7 +806,7 @@ static void pollMeasurements(){
     SPI.endTransaction();
     flowX=dx; flowY=dy; observeFlow(millis(),flowQuality); ++flowSeq;
     portENTER_CRITICAL(&bbFlowMux);
-    bbFlow={motionUs,(uint16_t)flowSeq,dx,dy,(int16_t)flowQuality,true};
+    bbFlow={motionUs,flowSeq,flowSampleMs,dx,dy,(int16_t)flowQuality,true};
     portEXIT_CRITICAL(&bbFlowMux);
   }
 }
@@ -898,6 +899,7 @@ struct BBRec { uint32_t ms, logTick; int16_t thr, roll, pitch, gr, gp, gy, spR, 
   uint32_t imuUs,flowUs;
   int16_t raw[6];
   uint16_t rawStatus;
+  int16_t filtA[3],filtG[3],flowIn[2],flowOut[2];
 };
 #include "bb164.h"
 #include <atomic>
@@ -1155,8 +1157,11 @@ static void controlStep(float dt) {
   }
   else {
     missedSamples=0;
-    // 低通（振动抑制，60 Hz 足够，再低会吃掉相位裕度）
-    for (int i = 0; i < 3; i++) { fa[i] = lpfStep(fa[i], a[i], dt, 60.0f); fg[i] = lpfStep(fg[i], gr[i], dt, 60.0f); }
+    static Imu11 conditioned[3];
+    for(int i=0;i<3;i++){
+      conditioned[i].step(a[i],gr[i],dt);
+      fa[i]=conditioned[i].a;fg[i]=conditioned[i].g;
+    }
     g_ax = fa[0]; g_ay = fa[1]; g_az = fa[2];
 
     // 陀螺去零偏
@@ -1575,16 +1580,38 @@ static void controlStep(float dt) {
   stkYawF   = lpfStep(stkYawF,   g_stkYaw   * linkConf, dt, 7.5f);
 
   // Align the filtered gyro to each displacement sample. One state per flow frame.
-  static float previousR=0, previousP=0;
-  const uint32_t seq169=flowSeq;
-  const uint32_t last169=flowSampleMs;
+  static GyroWindow11 rates;
+  static Flow11 smoothX,smoothY;
+  static float vxIn=0,vyIn=0,vxOut=0,vyOut=0;
+  static uint32_t priorUs=0;
+  static bool usable=false;
+  portENTER_CRITICAL(&bbFlowMux);
+  const auto sample=bbFlow;
+  portEXIT_CRITICAL(&bbFlowMux);
+  const uint32_t seq169=sample.seq;
+  const uint32_t last169=sample.ms;
+  if(!flowPrevMs){
+    rates={};smoothX={};smoothY={};usable=false;priorUs=0;
+    vxIn=vyIn=vxOut=vyOut=0;
+  }
+  rates.push(g_gr,g_gp,dt);
   const uint32_t age169=uint32_t(millis()-last169);
   if (seq169 != flowLastSeq) {
+    bool continuous=flowPrevMs && seq169-flowLastSeq==1u;
     flowLastSeq = seq169;
+    float elapsed=(uint32_t)(sample.us-priorUs)*1.e-6f;
+    priorUs=sample.us;
+    usable=continuous && elapsed>=.008f && elapsed<=.040f && sample.q>=25
+           && rates.span>=.006f && rates.span<=.044f;
+    flowPrevMs=last169;
+    if(!usable){
+      smoothX={};smoothY={};prevFxRaw=prevFyRaw=0;
+      sampleConf169=0;vxIn=vyIn=vxOut=vyOut=0;
+    }else{
     // v10.6: single-frame spike clamp (+-20 & +-12 slew/20ms) to block obstacle-edge false flow spikes (e.g. dx=+46)
-    const float fxRaw = constrain((float)flowX, prevFxRaw - 12.0f, prevFxRaw + 12.0f);
-    const float fyRaw = constrain((float)flowY, prevFyRaw - 12.0f, prevFyRaw + 12.0f);
-    if (!g_armed && g_mode==M_IDLE && g_thr<100 && flowQuality>=20) {
+    const float fxRaw = constrain((float)sample.x, prevFxRaw - 12.0f, prevFxRaw + 12.0f);
+    const float fyRaw = constrain((float)sample.y, prevFyRaw - 12.0f, prevFyRaw + 12.0f);
+    if (!g_armed && g_mode==M_IDLE && g_thr<100 && sample.q>=20) {
       flowBiasVx += (fxRaw-flowBiasVx)*0.02f;
       flowBiasVy += (fyRaw-flowBiasVy)*0.02f;
     }
@@ -1594,25 +1621,22 @@ static void controlStep(float dt) {
     // verified across v12.16 1.0m (-0.19..-0.21), 0.41m (-0.27), 0.24m (-0.34) vs old fixed 0.35 (+65% over-comp).
     const float hDerot = constrain((altFiltMm - terrOffMm) * 0.001f, 0.12f, 2.2f);
     const float kDerot = constrain(0.15f + 0.046f / hDerot, 0.16f, 0.38f);
-    const float elapsed=flowPrevMs ? float(nowMs-flowPrevMs)*.001f : 0.0f;
-    const float flowDt=flowPrevMs ? constrain(elapsed,.008f,.050f) : .020f;
-    flowPrevMs=nowMs;
-    // Regularized slope. 5 ms effective lead at nominal 20 ms sample spacing.
-    // A missing frame or first measurement loses predictive weight continuously.
-    const float lead=.010f*elapsed/(elapsed*elapsed+.020f*.020f);
-    const float rateR=g_gr, rateP=g_gp;
-    const float alignedR=rateR+lead*(rateR-previousR);
-    const float alignedP=rateP+lead*(rateP-previousP);
-    previousR=rateR; previousP=rateP;
+    const float flowDt=elapsed;
+    const float alignedR=rates.x/rates.span;
+    const float alignedP=rates.y/rates.span;
     const float fxComp=constrain(prevFxRaw+kDerot*alignedR,-22.0f,22.0f);
     const float fyComp=constrain(prevFyRaw+kDerot*alignedP,-22.0f,22.0f);
-    flowVxF = lpfStep(flowVxF, fxComp, flowDt, 4.5f);
-    flowVyF = lpfStep(flowVyF, fyComp, flowDt, 4.5f);
+    vxIn=fxComp*hDerot/(900.f*flowDt);
+    vyIn=fyComp*hDerot/(900.f*flowDt);
+    vxOut=smoothX.step(vxIn,flowDt);
+    vyOut=smoothY.step(vyIn,flowDt);
+    flowVxF = lpfStep(flowVxF, vxIn, flowDt, 4.5f);
+    flowVyF = lpfStep(flowVyF, vyIn, flowDt, 4.5f);
     // v12.9 continuous position-hold confidence (replaces the 5-way hard gate thr>=420 && alt>=50 &&
     // fq>=25 && |roll|,|pitch|<15): every factor is a smooth weight in [0,1], product wPos is used everywhere.
     const float wThrP  = smooth01(((float)thr - 0.30f * (float)P.mthr) / (0.20f * (float)P.mthr));   // 0 below 30% thr -> 1 at 50%
     const float wAltP  = altFiltMm / (altFiltMm + 40.0f);                                             // 0 at ground -> 1 high up
-    const float fqF    = (float)flowQuality * (float)flowQuality;
+    const float fqF    = (float)sample.q * (float)sample.q;
     const float wFlowP = fqF / (fqF + 25.0f * 25.0f);                                                 // 0.5 at quality 25
     const float tiltD  = sqrtf(rollF * rollF + pitchF * pitchF);
     const float tq4    = (tiltD / 12.0f) * (tiltD / 12.0f) * (tiltD / 12.0f) * (tiltD / 12.0f);
@@ -1623,15 +1647,14 @@ static void controlStep(float dt) {
       const float hM = constrain((altFiltMm - terrOffMm) * 0.001f, 0.12f, 2.2f);   // v12.13: flow height scale up to 2.2 m
       // v12.4 clean world-frame optical-flow velocity (LPF + spike clamp above); flight-verified axes:
       // +roll -> +dx (right = +x), +pitch -> +dy (v12.2 convention, reconfirmed by v12.3 data)
-      const float vxB = (flowVxF * hM) / 18.0f;
-      const float vyB = (flowVyF * hM) / 18.0f;
+      const float vxB = flowVxF;
+      const float vyB = flowVyF;
       const float vWx = vxB * cyaw - vyB * syaw;   // standard body->Earth rotation [[c,-s],[s,c]]
       const float vWy = vxB * syaw + vyB * cyaw;
-      // v12.11: horizontal KF measurement = this sample's RAW flow velocity (fxComp/fyComp, no 4.5 Hz low-pass),
-      // only weighted by the continuous position confidence so a poor flow reading cannot corrupt the estimate.
+      // Filtered m/s at the measured interval, with the existing KF confidence gate.
       if (hKf.ready) {
-        const float vxBm = (fxComp * hM) / 18.0f;
-        const float vyBm = (fyComp * hM) / 18.0f;
+        const float vxBm = vxOut;
+        const float vyBm = vyOut;
         const float vWxm = vxBm * cyaw - vyBm * syaw;
         const float vWym = vxBm * syaw + vyBm * cyaw;
         // v12.13: flow velocity quantum grows with height (1 px ~ hM/18 m/s) -> measurement variance ~ hM^2
@@ -1648,6 +1671,8 @@ static void controlStep(float dt) {
       flowAy = lpfStep(flowAy, rawAy, flowDt, 1.5f);
       velWx = vWx; velWy = vWy;
     }
+    }
+    rates={};
   }
   posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
   const float wPosBlend=blend169(posConf);
@@ -1850,12 +1875,15 @@ static void controlStep(float dt) {
     r.rangeMm=rangeValue(nowMs); r.rangeSeq=tofSeq;
     r.imuUs=imuReadUs;
     memcpy(r.raw,imuRaw,sizeof imuRaw);
-    portENTER_CRITICAL(&bbFlowMux);
-    const auto sample=bbFlow;
-    portEXIT_CRITICAL(&bbFlowMux);
     r.dx=sample.x; r.dy=sample.y; r.flowSeq=sample.seq;
     r.fq=sample.q; r.flowUs=sample.us;
-    r.rawStatus=1u|(accCal?2u:0u)|(sample.seen?4u:0u);
+    r.rawStatus=1u|(accCal?2u:0u)|(sample.seen?4u:0u)|(usable?8u:0u);
+    for(int i=0;i<3;i++){
+      r.filtA[i]=lrintf(fa[i]*1000.f);
+      r.filtG[i]=lrintf(fg[i]*10.f);
+    }
+    r.flowIn[0]=lrintf(vxIn*1000);r.flowIn[1]=lrintf(vyIn*1000);
+    r.flowOut[0]=lrintf(vxOut*1000);r.flowOut[1]=lrintf(vyOut*1000);
     for(int i=0;i<4;i++) {
       r.rpm[i]=(uint16_t)g_rpm[i];
       r.escAge[i]=escAgeMs(r.ms,lastEscAt[i]);
@@ -2960,7 +2988,7 @@ static void handleBB() {
   }
   if (from < 0) from = 0; if (from > n) from = n;
   if (count < 0) count = 0; if (count > n - from) count = n - from;
-  if (from == 0) server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,stY,oY,az,yaw,spY,itY,vb,cmd,age,seq,rpm1,rpm2,rpm3,rpm4,rangeMm,rangeSeq,dx,dy,flowSeq,dtUs,flags,escAge1,escAge2,escAge3,escAge4,baroMm,altEst,px,py,terrOff,fq,flight,chirpR,chirpP,identInfo,logTick,imuUs,flowUs,rawAx,rawAy,rawAz,rawGx,rawGy,rawGz,rawStatus\n");
+  if (from == 0) server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,stY,oY,az,yaw,spY,itY,vb,cmd,age,seq,rpm1,rpm2,rpm3,rpm4,rangeMm,rangeSeq,dx,dy,flowSeq,dtUs,flags,escAge1,escAge2,escAge3,escAge4,baroMm,altEst,px,py,terrOff,fq,flight,chirpR,chirpP,identInfo,logTick,imuUs,flowUs,rawAx,rawAy,rawAz,rawGx,rawGy,rawGz,rawStatus,axMg,ayMg,azMg,gxDps10,gyDps10,gzDps10,vxInMmS,vyInMmS,vxOutMmS,vyOutMmS\n");
   String chunk;
   int skip=from,pos=0,left=0;
   Codec164 reader;
@@ -2991,6 +3019,11 @@ static void handleBB() {
         (unsigned long)r.imuUs,(unsigned long)r.flowUs,r.raw[0],r.raw[1],r.raw[2],
         r.raw[3],r.raw[4],r.raw[5],(unsigned)r.rawStatus);
     if(nraw<0 || (size_t)nraw>=sizeof l-end+1){server.client().stop();return;}
+    end=strlen(l);
+    int nf=snprintf(l+end-1,sizeof l-end+1,",%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+         r.filtA[0],r.filtA[1],r.filtA[2],r.filtG[0],r.filtG[1],r.filtG[2],
+         r.flowIn[0],r.flowIn[1],r.flowOut[0],r.flowOut[1]);
+    if(nf<0 || (size_t)nf>=sizeof l-end+1){server.client().stop();return;}
     chunk += l;
     if (chunk.length() > 1800) {
       if (!server.client().connected() || g_armed || !bbFrozen) { server.client().stop(); return; }

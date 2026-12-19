@@ -19,11 +19,11 @@ struct RotorPlant {
     assert(mass>.0779 && delay>=0 && delay<32);
     for(auto &row:pending)for(auto &x:row)x=hoverRPM;
   }
-  void step(Axis& X,Axis& Y,double ur,double up,double bias,double tau,Error w){
+  void step(Axis& X,Axis& Y,double ur,double up,double bias,double tau,Error w,double rateX=NAN,double rateY=NAN){
     // Measured rate feedback and a filtered derivative in the inner loop.
     // This regulator is common to both controllers. No disturbance preview.
-    double tr=servo[0].demand(X.a,X.g,ur,tau,9.95310e-5,driveLead);
-    double tp=servo[1].demand(Y.a,Y.g,up,tau,1.24281e-4,driveLead);
+    double tr=servo[0].demand(X.a,isfinite(rateX)?rateX:X.g,ur,tau,9.95310e-5,driveLead);
+    double tp=servo[1].demand(Y.a,isfinite(rateY)?rateY:Y.g,up,tau,1.24281e-4,driveLead);
     double sum=0,mr=0,mp=0;
     for(int j=0;j<4;j++){
       double f=mass*9.80665/4+(sR[j]*tr+sP[j]*tp)/(4*arm3);

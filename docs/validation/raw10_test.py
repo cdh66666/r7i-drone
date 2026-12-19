@@ -9,7 +9,7 @@ head=s.split('server.sendContent("ms,thr,')[1].split('\\n"')[0]
 columns=('ms,thr,'+head).split(',')
 with open(root/'docs/validation/v12.39-r-blackbox-verified.csv') as f:
     next(f)
-    assert next(csv.reader(f))==columns[:55] and len(columns)==64
+    assert next(csv.reader(f))==columns[:55] and len(columns)==74
 formatting=s[s.index('    char l[640];',s.index('static void handleBB(')):s.index('    chunk += l;',s.index('static void handleBB('))]
 code=r'''
 #include <cassert>
@@ -62,7 +62,8 @@ with tempfile.TemporaryDirectory() as tmp:
     exe=tmp+'/bbtest'
     subprocess.run(['g++','-O2','-std=c++17','-Werror=format','-Wall','-fsanitize=undefined','-fno-sanitize-recover','-I'+str(sketch),'-x','c++','-','-o',exe],input=code,text=True,check=True)
     row=subprocess.check_output([exe],text=True).strip().split(',')
-    assert len(row)==64 and list(map(int,row[-9:]))==[4294967295,4294967295,-32768,-1,-1,-1,-1,32767,7]
+    assert len(row)==74 and list(map(int,row[55:64]))==[4294967295,4294967295,-32768,-1,-1,-1,-1,32767,7]
+    assert list(map(int,row[64:]))==[-1]*10
     print('PASS 40000 records, ring wrap, truncation, timestamp wrap, 55-column prefix, raw extrema')
 from decode_raw10 import convert
 from io import StringIO

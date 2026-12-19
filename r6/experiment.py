@@ -61,6 +61,9 @@ patch('flowY=Y.read(noisy?', 'flowY=Y.read(noisy && !(version&128)?')
 if os.environ.get('R6_FUSION4')=='1':
     from inject4 import extend
     extend(patch)
+    if os.environ.get('R6_SENSOR11')=='1':
+        from sensor_run import extend11
+        extend11(patch)
 Path(tmp.name,'drive_fit.hpp').write_text(header)
 exe=tmp.name+'/sim'
 subprocess.run(['g++','-std=c++17','-DCALIBRATE','-O3','-I.', '-I'+tmp.name,'-x','c++','-','-o',exe],input=s,text=True,check=True)

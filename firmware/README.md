@@ -1,8 +1,12 @@
 # R7i 主控源码与调试记录
 
+## rc11-filter · 传感器预处理候选
+
+[当前源码](r7i_flight_cam/r7i_flight_cam.ino) · [控制前滤波和新增 10 列说明](../r6/review.md)。编译与主机测试通过，未刷入。闭环仿真仍有漂移。
+
 ## rc10-raw · 黑匣子采集候选
 
-[当前源码](r7i_flight_cam/r7i_flight_cam.ino) 新增校准前六轴计数、IMU 与光流微秒时间戳、采样状态。[字段、容量和测试](../docs/validation/raw10.md) · [解码器](../docs/validation/decode_raw10.py)。已编译，未刷机。保留 rc9 控制算法，[v4 融合](../r6/fusion.md)仅在离线模拟器运行。
+[rc10 快照](https://github.com/cdh66666/r7i-drone/tree/d287614/firmware/r7i_flight_cam) 新增校准前六轴计数、IMU 与光流微秒时间戳、采样状态。[字段、容量和测试](../docs/validation/raw10.md) · [解码器](../docs/validation/decode_raw10.py)。已编译，未刷机。保留 rc9 控制算法，[v4 融合](../r6/fusion.md)仅在离线模拟器运行。
 
 [当前实装 R6](../r6/README.md) 已拆护架，12 月 18 日换装 EVE 50PL，含电池约 142.9 g。离线 robust 实验与下列机载候选分开维护。部分本地数据表头标为 rc9，缺少关联的刷写和版本读回证据，暂不计入实飞验收。
 
