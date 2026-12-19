@@ -74,7 +74,7 @@ struct PilotPacket;
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#define FW_VER "r7i-v12.40-rc4"
+#define FW_VER "r7i-v12.40-rc5"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -2307,7 +2307,7 @@ async function pump(){
   busy=true;
   const ctl=new AbortController();pumpCtl=ctl;
   try{
-    const s=await api('stick',cmd,350,ctl);
+    const s=await api('stick',cmd,900,ctl);
     if(mine!==gen)return;
     if(!s||!s.ok||!s.arm){
       if(s&&s.ok===0&&s.tick&&state&&++tickRetry<=3){state.tick=s.tick;urgentSend=true;return}
