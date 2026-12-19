@@ -1,0 +1,5 @@
+logs/*.npy
+logs/f4-forcing.txt
+*.blend1
+hover
+__pycache__/
