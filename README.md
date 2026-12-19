@@ -4,18 +4,22 @@
 
 [![12 月 18 日 R6 实装照片，绿色电池、白色绑带和浅绿机架](r6/airframe.jpg)](r6/airframe.jpg)
 
-**[R6 彩色 Blender 模型](r6/R6-50PL.blend) · [15 秒对照视频](r6/logs/drive.mp4) · [参数、轨迹和复现方法](r6/drive.md) · [电路板调试包](hardware/R7i_debug_20261213.zip) · [固件与遥测](firmware/README.md)**
+**[R6 彩色 Blender 模型](r6/R6-50PL.blend) · [15 秒对照视频](r6/logs/fusion.mp4) · [参数、轨迹和复现方法](r6/fusion.md) · [电路板调试包](hardware/R7i_debug_20261213.zip) · [固件与遥测](firmware/README.md)**
 
-**定点悬停尚未通过验收。** 目标为 50 cm 高度松杆连续 10 秒水平累计路程 ≤ 50 mm。[v3 离线实验](r6/drive.md)将约 142.9 g 质量、估算惯量和四电机响应纳入闭环。相同动力模型下，更新光流估计与响应补偿后，日志拟合模型的 1,728 次运行中位数从 410.2 降到 234.2 mm。推力曲线和换电后实机漂移仍待验证。
+**定点悬停尚未通过验收。** 目标为 50 cm 高度松杆连续 10 秒水平累计路程 ≤ 50 mm，最大偏移 < 5 mm，同时降低高频抖动。[v4 离线融合](r6/fusion.md)沿用 142.9 g 四电机模型，加入模拟水平 IMU 和扰动观测。日志拟合模型的 1,728 次运行中，累计路程中位数从 233.7 降到 156.3 mm，最大偏移中位数从 60.4 降到 40.6 mm。实机效果未验证。
 
-[![R6 同扰动对照，绿色为 v3，橙色为 v2](r6/logs/drive.png)](r6/logs/drive.mp4)
+[![R6 同扰动对照，绿色为 v4，橙色为 v3](r6/logs/fusion.png)](r6/logs/fusion.mp4)
+
+## 2026-12-19 · rc10-raw 黑匣子候选
+
+[原始六轴数据、时间戳和解码方法](docs/validation/raw10.md) · [源码](firmware/r7i_flight_cam/r7i_flight_cam.ino)。已编译和主机测试，未刷机。控制律保持 rc9，v4 融合仍仅供仿真。
 
 ## 2026-12-19 · v12.40 离线候选（rc9），未刷机、未实飞
 
 **机上最后已知版本是 v12.39-r**（2026-12-18 实飞过一次，36.1 s）。v12.40 rc2→rc9 目前只有离线回放和台架依据，没有上机记录。
 
 - **v12.40 改了什么**：rc2 修触地保护与控制确认；rc3 用 4,502 个松杆窗离线回放把水平位置环自然频率从 0.70 提到 0.85 rad/s（最差位置跨度 48 mm X / 32 mm Y，姿态误差 1.7°/1.6°）；rc4 定验收口径——自动起飞默认 50 cm、松杆 10 s 累积水平漂移 ≤50 mm，旧 v12.39-r 实飞记录不过关（574 mm 累积路径、121 mm 最大偏移、最长 1.5 s 指令空档）；rc5 弱 Wi-Fi 杆量超时放宽到 900 ms（2.5 s 失联自动降落不变）；rc9 加触地保护和推力斜坡，hover 验收拒收拼接控制空档。
-- 源码在 `firmware/r7i_flight_cam/`；详见 [v12.40 离线验证记录](docs/validation/v12.40-rc2.md) 和 [固件与遥测](firmware/README.md)。
+- [rc9 历史源码](https://github.com/cdh66666/r7i-drone/tree/d7da98d/firmware/r7i_flight_cam) · [v12.40 离线验证记录](docs/validation/v12.40-rc2.md) · [固件与遥测](firmware/README.md)。
 
 ## 2026-12-13 · Guard6 已刷入，实机仍上锁（已过时）
 

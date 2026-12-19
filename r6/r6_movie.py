@@ -113,8 +113,9 @@ def frame(i):
  return im
 prefix='logs/compare' if compare else 'logs/r6'
 if drive:prefix='logs/drive'
-frame(peak).save(prefix+'.png')
-video=ff.write_frames(prefix+'.mp4',(1280,720),fps=25,codec='libx264',quality=8,output_params=['-movflags','+faststart'])
-video.send(None)
-for i in range(0,7501,20):video.send(frame(i).tobytes())
-video.close()
+if __name__=='__main__':
+ frame(peak).save(prefix+'.png')
+ video=ff.write_frames(prefix+'.mp4',(1280,720),fps=25,codec='libx264',quality=8,output_params=['-movflags','+faststart'])
+ video.send(None)
+ for i in range(0,7501,20):video.send(frame(i).tobytes())
+ video.close()

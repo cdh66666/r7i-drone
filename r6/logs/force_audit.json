@@ -1,0 +1,36 @@
+{
+  "no_force_0": {
+    "truth_input": 0.007370971914108178,
+    "observer_input": 0.04708710278837011,
+    "position_error_contribution": 0.050438036330044934,
+    "rounding_only": 0.010957274690784355,
+    "correlation": -0.3987282628412118
+  },
+  "no_force_1": {
+    "truth_input": 0.005847661731600347,
+    "observer_input": 0.03507796880301863,
+    "position_error_contribution": 0.03855866553242657,
+    "rounding_only": 0.011973502780342815,
+    "correlation": -0.571155562984079
+  },
+  "0": {
+    "truth_input": 0.1341048185116839,
+    "observer_input": 0.14624130535926558,
+    "position_error_contribution": 0.10294775082204125,
+    "rounding_only": 0.005504521642250589,
+    "correlation": 0.7334971756288956
+  },
+  "3": {
+    "truth_input": 0.13143415558174376,
+    "observer_input": 0.14147875696802398,
+    "position_error_contribution": 0.07710343192483023,
+    "rounding_only": 0.007252694431143857,
+    "correlation": 0.842854647643192
+  },
+  "public_width_ms": {
+    "80": 0.6487789327380553,
+    "110": 0.6189930400383057,
+    "150": 0.5900725448616321
+  },
+  "public_one_mm_step": 0.0021419078738976814
+}

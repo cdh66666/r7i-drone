@@ -74,7 +74,7 @@ struct PilotPacket;
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#define FW_VER "r7i-v12.40-rc9"
+#define FW_VER "r7i-v12.40-rc10-raw"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -445,12 +445,16 @@ static bool imuInit() {
 
 // 读一帧原始数据，换算成 g / dps
 static bool accCal=false;
-static bool imuRead(float a[3], float g[3]) {
+static bool imuRead(float a[3], float g[3], int16_t* raw, uint32_t* readUs) {
   uint8_t b[12];
   if (!imuR(0x35, b, 12)) return false;
   uint8_t ored=0, anded=255;
   for (uint8_t v : b) { ored|=v; anded&=v; }
   if (!ored || anded==255) return false;
+  if(raw && readUs){
+    *readUs=(uint32_t)esp_timer_get_time();
+    for(int i=0;i<6;i++)raw[i]=(int16_t)((uint16_t)b[2*i+1]<<8|b[2*i]);
+  }
   a[0] = -(float)(int16_t)(b[1]  << 8 | b[0])  / 4096.0f;   // 底面装：x 取反
   a[1] = (float)(int16_t)(b[3]  << 8 | b[2])  / 4096.0f;
   a[2] = -(float)(int16_t)(b[5]  << 8 | b[4])  / 4096.0f;   // 底面装：z 取反
@@ -687,6 +691,8 @@ static volatile int16_t tofMm=-1,flowX=0,flowY=0;
 static volatile uint8_t tofStatus=255,flowQuality=0;
 // Safety interlocks only. Never stop motors on flow quality loss.
 static volatile uint32_t flowSampleMs=0;
+static portMUX_TYPE bbFlowMux=portMUX_INITIALIZER_UNLOCKED;
+static struct {uint32_t us; uint16_t seq; int16_t x,y,q; bool seen;} bbFlow{};
 static volatile float flowEvidence=0.0f;
 static void observeFlow(uint32_t sampleMs, uint8_t quality){
   const uint32_t previous=flowSampleMs;
@@ -793,10 +799,14 @@ static void pollMeasurements(){
     nextFlow=now+20;
     int16_t dx=0,dy=0;
     optical.readMotionCount(&dx,&dy);
+    const uint32_t motionUs=(uint32_t)esp_timer_get_time();
     SPI.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE3));
     flowQuality=flowSpiR(0x07);
     SPI.endTransaction();
     flowX=dx; flowY=dy; observeFlow(millis(),flowQuality); ++flowSeq;
+    portENTER_CRITICAL(&bbFlowMux);
+    bbFlow={motionUs,(uint16_t)flowSeq,dx,dy,(int16_t)flowQuality,true};
+    portEXIT_CRITICAL(&bbFlowMux);
   }
 }
 
@@ -885,6 +895,9 @@ struct BBRec { uint32_t ms, logTick; int16_t thr, roll, pitch, gr, gp, gy, spR, 
   uint16_t flight;
   int16_t chirpR, chirpP;   // v12.25: chirp actually added to the tilt target this tick (centi-deg); 0 when not injecting
   uint16_t identInfo;       // v12.25: bits0-1 identState, bits2-5 abort/completion reason, bit6 done
+  uint32_t imuUs,flowUs;
+  int16_t raw[6];
+  uint16_t rawStatus;
 };
 #include "bb164.h"
 #include <atomic>
@@ -953,7 +966,7 @@ static bool calibBias(uint32_t ms, uint32_t settleMs) {
   const uint32_t start=millis();
   while (millis()-start < ms) {
     float a[3],g[3];
-    if (!imuRead(a,g)) return false;
+    if (!imuRead(a,g,nullptr,nullptr)) return false;
     float norm2=0;
     for (int i=0;i<3;i++) norm2+=a[i]*a[i];
     if (!(norm2>=0.9025f && norm2<=1.1025f)) return false;
@@ -1124,7 +1137,9 @@ static void hKfUpdateAxis(int k, float meas, float R,float weight){
 static void controlStep(float dt) {
   g_csT0 = esp_timer_get_time(); g_diagStage = 0;
   float a[3], gr[3];
-  const bool ok = imuRead(a, gr);
+  int16_t imuRaw[6];
+  uint32_t imuReadUs;
+  const bool ok = imuRead(a, gr,imuRaw,&imuReadUs);
   DIAG_STAGE(1);
   if (!ok) {
     i2cFail++; missedSamples++;
@@ -1833,7 +1848,14 @@ static void controlStep(float dt) {
     r.itY=lrintf(pidY.it*10); r.vb=vbatMv; r.cmd=requested;
     r.age=(uint16_t)(millis()-g_lastStick); r.seq=lastSeq;
     r.rangeMm=rangeValue(nowMs); r.rangeSeq=tofSeq;
-    r.dx=flowX; r.dy=flowY; r.flowSeq=flowSeq;
+    r.imuUs=imuReadUs;
+    memcpy(r.raw,imuRaw,sizeof imuRaw);
+    portENTER_CRITICAL(&bbFlowMux);
+    const auto sample=bbFlow;
+    portEXIT_CRITICAL(&bbFlowMux);
+    r.dx=sample.x; r.dy=sample.y; r.flowSeq=sample.seq;
+    r.fq=sample.q; r.flowUs=sample.us;
+    r.rawStatus=1u|(accCal?2u:0u)|(sample.seen?4u:0u);
     for(int i=0;i<4;i++) {
       r.rpm[i]=(uint16_t)g_rpm[i];
       r.escAge[i]=escAgeMs(r.ms,lastEscAt[i]);
@@ -1843,7 +1865,6 @@ static void controlStep(float dt) {
     r.px = (int16_t)constrain(lrintf(posEstX * 1000.0f), -30000L, 30000L);
     r.py = (int16_t)constrain(lrintf(posEstY * 1000.0f), -30000L, 30000L);
     r.terrOff = (int16_t)constrain(lrintf(terrOffMm), -30000L, 30000L);
-    r.fq = (int16_t)flowQuality;
     r.flight = bbCurFlight;
     r.chirpR = (int16_t)lrintf(identRoll * 100.0f); r.chirpP = (int16_t)lrintf(identPitch * 100.0f);
     r.identInfo = ident168.info();
@@ -2939,7 +2960,7 @@ static void handleBB() {
   }
   if (from < 0) from = 0; if (from > n) from = n;
   if (count < 0) count = 0; if (count > n - from) count = n - from;
-  if (from == 0) server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,stY,oY,az,yaw,spY,itY,vb,cmd,age,seq,rpm1,rpm2,rpm3,rpm4,rangeMm,rangeSeq,dx,dy,flowSeq,dtUs,flags,escAge1,escAge2,escAge3,escAge4,baroMm,altEst,px,py,terrOff,fq,flight,chirpR,chirpP,identInfo,logTick\n");
+  if (from == 0) server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,stY,oY,az,yaw,spY,itY,vb,cmd,age,seq,rpm1,rpm2,rpm3,rpm4,rangeMm,rangeSeq,dx,dy,flowSeq,dtUs,flags,escAge1,escAge2,escAge3,escAge4,baroMm,altEst,px,py,terrOff,fq,flight,chirpR,chirpP,identInfo,logTick,imuUs,flowUs,rawAx,rawAy,rawAz,rawGx,rawGy,rawGz,rawStatus\n");
   String chunk;
   int skip=from,pos=0,left=0;
   Codec164 reader;
@@ -2957,13 +2978,19 @@ static void handleBB() {
     BBRec r;
     if(!reader.read(view164,pos,r)){server.client().stop();return;}
     --left;if(skip){--skip;continue;}++i;
-    char l[512];
+    char l[640];
     snprintf(l, sizeof(l), "%lu,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%d,%.3f,%.1f,%.1f,%.1f,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%d,%d,%d,%u,%.2f,%.2f,%u,%lu\n",
              (unsigned long)r.ms, r.thr, r.roll / 10.0, r.pitch / 10.0, r.gr / 10.0, r.gp / 10.0, r.gy / 10.0,
              r.spR, r.spP, r.oR, r.oP, r.o1, r.o2, r.o3, r.o4, r.itR, r.itP, r.stR / 100.0, r.stP / 100.0, r.stY / 100.0,
              r.oY, r.az / 1000.0, r.yaw / 10.0, r.spY / 10.0, r.itY/10.0, r.vb,r.cmd,r.age,r.seq,
              r.rpm[0],r.rpm[1],r.rpm[2],r.rpm[3],r.rangeMm,r.rangeSeq,r.dx,r.dy,r.flowSeq,r.dtUs,r.flags,
              r.escAge[0],r.escAge[1],r.escAge[2],r.escAge[3],r.baroMm,r.altEst,r.px,r.py,r.terrOff,r.fq,r.flight, r.chirpR / 100.0, r.chirpP / 100.0, (unsigned)r.identInfo,(unsigned long)r.logTick);
+    size_t end=strlen(l);
+    if(!end || l[end-1]!='\n'){ server.client().stop();return; }
+    int nraw=snprintf(l+end-1,sizeof l-end+1,",%lu,%lu,%d,%d,%d,%d,%d,%d,%u\n",
+        (unsigned long)r.imuUs,(unsigned long)r.flowUs,r.raw[0],r.raw[1],r.raw[2],
+        r.raw[3],r.raw[4],r.raw[5],(unsigned)r.rawStatus);
+    if(nraw<0 || (size_t)nraw>=sizeof l-end+1){server.client().stop();return;}
     chunk += l;
     if (chunk.length() > 1800) {
       if (!server.client().connected() || g_armed || !bbFrozen) { server.client().stop(); return; }
