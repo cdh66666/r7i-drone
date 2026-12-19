@@ -74,7 +74,7 @@ struct PilotPacket;
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#define FW_VER "r7i-v12.40-rc5"
+#define FW_VER "r7i-v12.40-rc9"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -273,8 +273,9 @@ static float evxS=0, evyS=0;   // v12.17: height-adaptive smoothed velocity erro
 static float velWx=0, velWy=0, distWx=0, distWy=0, terrOffMm=0;
 static float flowAx=0, flowAy=0;   // v12.5: low-pass world-frame flow acceleration (m/s^2) used by Mahony quasi-static gate
 static uint32_t flowPrevMs=0;      // v12.6: previous flow sample timestamp for real flowDt integration
-static float yaw0=0, flowBiasVx=0, flowBiasVy=0;   // v12.0: takeoff heading zero + in-air optical-flow velocity bias (m/s, body frame)
+static float yaw0=0, flowBiasVx=0, flowBiasVy=0;   // takeoff heading zero + learned stationary optical-flow bias
 static bool softLandPrev=false; static float landThr=0;
+static uint32_t touchNearMs=0;   // rc9: require a real near-ground interval before touchdown latch
 static float stkRollF=0, stkPitchF=0, stkYawF=0, yawHoldDeg=0;
 static float posEstX=0, posEstY=0, posRefX=0, posRefY=0, prevVRefX=0, prevVRefY=0;
 static volatile bool g_altActive=false, g_posActive=false;
@@ -934,7 +935,7 @@ static void disarm(uint32_t fault) {
   if (g_armed && !bbFrozen) { bbFrozen = true; bbReason = fault; bbSeq++; }
   g_armed = false;
   ident168=Id170{};  // v12.29: request (g_identEn) persists across disarm so a re-arm retries; cleared by reboot or ident=0
-  g_altActive = false; g_posActive = false; sampleConf169=posConf=0.0f; softLanding = false; hKfReset(); evxS = evyS = 0; altInt = 0; altZInt = 0; altRefV = 0; posIntR = 0; posIntP = 0; posEstX = 0; posEstY = 0; posRefX = 0; posRefY = 0; flowTrimR = 0; flowTrimP = 0; prevFxRaw = 0; prevFyRaw = 0; velWx = 0; velWy = 0; distWx = 0; distWy = 0; flowAx = 0; flowAy = 0; terrOffMm = 0; softLandPrev = false; landThr = 0; mahIR = 0; mahIP = 0; flowPrevMs = 0; altKfReady = false; touchOk = false; touchProb = 0.0f; g_thrOutPrev = 0;
+  g_altActive = false; g_posActive = false; sampleConf169=posConf=0.0f; softLanding = false; hKfReset(); evxS = evyS = 0; altInt = 0; altZInt = 0; altRefV = 0; posIntR = 0; posIntP = 0; posEstX = 0; posEstY = 0; posRefX = 0; posRefY = 0; flowTrimR = 0; flowTrimP = 0; prevFxRaw = 0; prevFyRaw = 0; velWx = 0; velWy = 0; distWx = 0; distWy = 0; flowAx = 0; flowAy = 0; terrOffMm = 0; softLandPrev = false; landThr = 0; touchNearMs = 0; mahIR = 0; mahIP = 0; flowPrevMs = 0; altKfReady = false; touchOk = false; touchProb = 0.0f; g_thrOutPrev = 0;
   g_mode = M_IDLE;
   g_thr = 0;
   g_spin = 0;
@@ -1280,7 +1281,7 @@ static void controlStep(float dt) {
       angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
       altFiltMm=0; vzMmS=0; altInt=0; altThrSlew=0; altAzBias=0; altZInt=0; altRefZ=0; altRefV=0; altKfReady=false; touchOk=false; touchProb=0.0f; g_thrOutPrev=0;
       baroZeroPa=baroPa; baroAltMm=0;
-      flowVxF=0; flowVyF=0; flowTrimR=0; flowTrimP=0; posIntR=0; posIntP=0; prevFxRaw=0; prevFyRaw=0; velWx=0; velWy=0; distWx=0; distWy=0; flowAx=0; flowAy=0; terrOffMm=0; softLandPrev=false; landThr=0; mahIR=0; mahIP=0; flowPrevMs=0;
+      flowVxF=0; flowVyF=0; flowTrimR=0; flowTrimP=0; posIntR=0; posIntP=0; prevFxRaw=0; prevFyRaw=0; velWx=0; velWy=0; distWx=0; distWy=0; flowAx=0; flowAy=0; terrOffMm=0; softLandPrev=false; landThr=0; touchNearMs=0; mahIR=0; mahIP=0; flowPrevMs=0;
       stkRollF=0; stkPitchF=0; stkYawF=0; yawHoldDeg=g_yaw;
       posEstX=0; posEstY=0; posRefX=0; posRefY=0; prevVRefX=0; prevVRefY=0;
       g_altActive=false; g_posActive=false; sampleConf169=posConf=0.0f; hKfReset(); evxS = evyS = 0;
@@ -1442,17 +1443,22 @@ static void controlStep(float dt) {
   // exits altitude hold at once; the reference descends at <=220 mm/s toward 0 until touchdown
   // (altFiltMm<=55mm or ToF<=55mm), then altitude hold exits and throttle is capped at 180.
   // Emergency stop (requested<=0) still cuts thr=0 with zero delay (top of loop + guard below).
-  // v12.8: touchdown = fused world altitude below 40 mm with non-positive vertical speed (held 60 ms);
-  // raw ToF <= 55 mm is no longer a landing criterion (a low obstacle must not cut throttle mid-air).
-  // v12.9 continuous touchdown confidence: cZ -> 1 as altitude -> 0, cV -> 1 as vertical speed -> <= 0;
-  // the confidence tracks with tau = 26 ms, so a full-confidence touchdown is confirmed in ~60 ms (old 60 ms timer).
+  // rc9 touchdown guard. A low fused altitude alone is insufficient because the rc8 trace
+  // cut thrust at about 23 mm while the ToF still reported 27 mm. Require a valid near-ground
+  // ToF or a very low fused altitude, a bounded vertical speed, and a continuous 100 ms interval.
   {
     const float zr = altFiltMm / 40.0f; const float zr4 = zr*zr*zr*zr;
     const float vr = fmaxf(0.0f, vzMmS) / 40.0f; const float vr4 = vr*vr*vr*vr;
     const float touchConf = (1.0f / (1.0f + zr4)) * (1.0f / (1.0f + vr4));
     touchProb += (touchConf - touchProb) * (dt / (0.026f + dt));   // tau 0.026 s -> ~60 ms from full confidence to 0.90
   }
-  touchOk = touchProb > 0.90f;
+  const bool tofNearGround = (rngNow > 0 && rngNow <= 18);
+  const bool kfNearGround = altFiltMm <= 12.0f;
+  const bool touchdownSpeed = fabsf(vzMmS) <= 260.0f;
+  const bool touchCandidate = (tofNearGround || kfNearGround) && touchdownSpeed;
+  if (touchCandidate) touchNearMs += (uint32_t)constrain(lrintf(dt * 1000.0f), 0L, 20L);
+  else touchNearMs = 0;
+  touchOk = touchProb > 0.90f && touchNearMs >= 100u;
   const bool touchedDown = touchOk;
   if (requested >= 420 || requested <= 0) softLanding = false;   // latch released only by hover/takeoff command or stop
   if (g_altHold && g_altActive && requested > 0 && requested < 420 && !touchedDown) softLanding = true;
@@ -1468,11 +1474,12 @@ static void controlStep(float dt) {
   const bool altHoldRun = g_altHold && (requested >= 420 || softLandCL) && altKfReady && altFiltMm > 1.0f;
   const bool softLandRun = softLanding && g_altActive && requested > 0 && !softLandCL;
   if (softLandRun) {
-    // v12.0 open-loop slow landing finish (L / 平稳降落): ramp throttle down linearly from current hover throttle to 0;
-    // v12.19: if already touched down (closed-loop descent reached the ground) throttle goes to 0 at once.
-    if (!softLandPrev) landThr = touchedDown ? 0.0f : constrain(altThrSlew, 0.0f, 930.0f);
+    // rc9: keep thrust at the current controlled value when touchdown is confirmed, then
+    // remove it over a short ramp. This avoids the rc8 instant cut that caused the final bump.
+    if (!softLandPrev) landThr = constrain(altThrSlew, 0.0f, 930.0f);
     softLandPrev = true;
-    landThr = fmaxf(0.0f, landThr - 320.0f * dt);   // ~2.2 s from hover throttle (~700) to 0
+    const float landRate = touchedDown ? 1600.0f : 320.0f;
+    landThr = fmaxf(0.0f, landThr - landRate * dt);
     thr = (int)lrintf(landThr);
     altThrSlew = landThr;
     if (landThr <= 0.0f) g_altActive = false;
@@ -1562,8 +1569,12 @@ static void controlStep(float dt) {
     // v10.6: single-frame spike clamp (+-20 & +-12 slew/20ms) to block obstacle-edge false flow spikes (e.g. dx=+46)
     const float fxRaw = constrain((float)flowX, prevFxRaw - 12.0f, prevFxRaw + 12.0f);
     const float fyRaw = constrain((float)flowY, prevFyRaw - 12.0f, prevFyRaw + 12.0f);
-    prevFxRaw = constrain(fxRaw, -20.0f, 20.0f);
-    prevFyRaw = constrain(fyRaw, -20.0f, 20.0f);
+    if (!g_armed && g_mode==M_IDLE && g_thr<100 && flowQuality>=20) {
+      flowBiasVx += (fxRaw-flowBiasVx)*0.02f;
+      flowBiasVy += (fyRaw-flowBiasVy)*0.02f;
+    }
+    prevFxRaw = constrain(fxRaw-flowBiasVx, -20.0f, 20.0f);
+    prevFyRaw = constrain(fyRaw-flowBiasVy, -20.0f, 20.0f);
     // v12.17: rigid-body height-aware optical-flow derotation (k_rot + lever_arm / hM):
     // verified across v12.16 1.0m (-0.19..-0.21), 0.41m (-0.27), 0.24m (-0.34) vs old fixed 0.35 (+65% over-comp).
     const float hDerot = constrain((altFiltMm - terrOffMm) * 0.001f, 0.12f, 2.2f);
@@ -2026,7 +2037,7 @@ main{height:calc(100vh - 54px);max-width:1600px;margin:0 auto;padding:4px 10px 6
 </svg><span class="axis">ROLL</span><span class="axis r">PITCH</span></div>
 <div class="stats"><div><span class="tiny">横滚</span><div class="num" id="roll">—</div></div><div><span class="tiny">俯仰</span><div class="num" id="pitch">—</div></div><div><span class="tiny">偏航速率</span><div class="num" id="yaw">—</div></div></div>
 <div><div class="motors" id="motors"></div>
-<div class="row" style="margin-top:10px"><span class="tiny" id="sleepInfo">停稳 45 秒后静默待机</span><button id="sleep" style="font-size:13px;padding:7px 10px" disabled>立即静默</button></div></div>
+<div class="row" style="margin-top:10px"><span class="tiny" id="sleepInfo">停稳 45 秒后静默待机，长按解锁时自动唤醒电调</span></div></div>
 </section>
 <section class="card commands">
 <div class="row"><h2>方向控制</h2><span class="pill">松开回正</span></div>
@@ -2106,6 +2117,7 @@ function clear(){keys.clear();fingers.clear();throttle=0;airborne=false;landing=
 function faults(f){return ['IMU 异常','操控失联','倾角过大','低电压或电压数据失效','偏航过速','控制超时','电机停转'].filter((x,i)=>f&(1<<i)).join('、')}
 let ws=null,wsOk=false,wsQ=[],wsStateCb=null;
 function wsConnect(){
+  if(ws&&(ws.readyState===0||ws.readyState===1))return;
   try{ws=new WebSocket('ws://'+location.hostname+':82/ws')}catch(e){wsOk=false;setTimeout(wsConnect,1500);return}
   ws.onopen=()=>{wsOk=true};
   ws.onmessage=ev=>{
@@ -2124,7 +2136,7 @@ function wsCallState(limit){
     if(!wsOk||!ws||ws.readyState!==1)return rej(Error('WS未连接'));
     if(wsStateCb)return rej(Error('WS忙'));
     const q={res,rej,t:0};wsStateCb=q;
-    q.t=setTimeout(()=>{if(wsStateCb===q)wsStateCb=null;rej(Error('WS超时'))},limit||350);
+    q.t=setTimeout(()=>{if(wsStateCb===q){wsStateCb=null;wsOk=false;try{ws.close()}catch(e){}}rej(Error('WS超时'))},limit||350);
     try{ws.send('G')}catch(e){if(wsStateCb===q)wsStateCb=null;clearTimeout(q.t);rej(e)}
   });
 }
@@ -2133,7 +2145,7 @@ function wsCall(payload,limit){
     if(!wsOk||!ws||ws.readyState!==1)return rej(Error('WS未连接'));
     const q={res,rej,t:0,seq:-1};
     const pp=payload.split(' ');if(pp.length>2&&pp[0]==='S')q.seq=Number(pp[2]);
-    q.t=setTimeout(()=>{const i=wsQ.indexOf(q);if(i>=0)wsQ.splice(i,1);rej(Error('WS超时'))},limit||350);
+    q.t=setTimeout(()=>{const i=wsQ.indexOf(q);if(i>=0)wsQ.splice(i,1);wsOk=false;try{ws.close()}catch(e){};rej(Error('WS超时'))},limit||350);
     wsQ.push(q);try{ws.send(payload)}catch(e){const i=wsQ.indexOf(q);if(i>=0)wsQ.splice(i,1);clearTimeout(q.t);rej(e)}
   });
 }
@@ -2184,8 +2196,7 @@ function render(){
   text('headline',h);text('info',detail);$('status').className='status '+style;
   text('fault',live&&s.f?(s.arm?'告警 · ':'上次保护 · ')+faults(s.f):'');
   $('arm').disabled=!ready();$('practice').disabled=!!(owner||arming||confirmStop||s?.arm)&&!practice;
-  $('sleep').disabled=!zeroReady()||s?.waking||sleepBusy||s?.quiet===undefined;
-  text('sleep',live&&s.quiet?'唤醒电调':'立即静默');
+  const sleepBtn=$('sleep');if(sleepBtn)sleepBtn.disabled=true;
   text('sleepInfo',!live?'等待连接':s.quiet?'已静音待机（无滴滴声）':s.waking?'正在唤醒电调':s.arm?'已解锁，静默不可用':'闲置 20 秒自动静音');
   text('practice',practice?'退出练习':'练习按键');$('zero').disabled=!zeroReady();
   buttons.forEach(b=>{b.disabled=!control;b.classList.toggle('down',control&&has(b.dataset.key))});
@@ -2344,15 +2355,6 @@ $('stop').textContent='平稳降落（L）';
 $('stop').onpointerdown=e=>{e.preventDefault();softStopOrLand('按钮降落')};
 $('stop').onclick=e=>{if(e.detail===0)softStopOrLand('按钮降落')};
 $('practice').onclick=()=>{if(owner||arming||confirmStop||state?.arm&&!practice)return;cancelHold();clear();practice=!practice;render()};
-let sleepBusy=false;
-$('sleep').onclick=async()=>{
-  if(!zeroReady()||state.waking||sleepBusy)return;
-  const op=state.quiet?'wake':'quiet';
-  cancelHold();sleepBusy=true;good=0;noteUntil=0;render();
-  try{if(!(await api(op,{},500)).ok)throw Error('busy')}
-  catch(e){message('指令未确认，请以飞控回传为准')}
-  finally{sleepBusy=false;poll()}
-};
 $('zero').onclick=async()=>{
   if(!zeroReady())return;
   cancelHold();zeroAt=state.zeroAt;zeroTime=performance.now();good=0;message('正在重校，请静置');render();
