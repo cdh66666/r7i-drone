@@ -64,6 +64,9 @@ if os.environ.get('R6_FUSION4')=='1':
     if os.environ.get('R6_SENSOR11')=='1':
         from sensor_run import extend11
         extend11(patch)
+        if os.environ.get('R6_ORIGIN5')=='1':
+            from origin5 import origin_patch
+            origin_patch(patch)
 Path(tmp.name,'drive_fit.hpp').write_text(header)
 exe=tmp.name+'/sim'
 subprocess.run(['g++','-std=c++17','-DCALIBRATE','-O3','-I.', '-I'+tmp.name,'-x','c++','-','-o',exe],input=s,text=True,check=True)

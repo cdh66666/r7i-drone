@@ -22,6 +22,9 @@ struct Params4{
  double kp,kv,inner,damp,ff,lead,filter,vg,bg,rate,slew;
 } p4;
 struct Fusion4 {
+#ifdef ORIGIN5
+ Memory5 memory;
+#endif
  double pos=0,vel=0,b=0,f=0,df=0,seconds=0,area=0,cmd=0,age=0;
  double before=0,since=0,last=0,slope=0,slow=0,gy=0;
  bool seen=false;
@@ -36,23 +39,54 @@ struct Fusion4 {
     df+=dt3/(.055+dt3)*((f-before)/dt3-df);
     before=f;
     double dv=(9.80665*sin(tilt*rad3)+accel-b)*dt3;
+#ifdef ORIGIN5
+    if(mode5){
+      // Three ticks of sensor latency and ~3.6 ms of accelerometer LPF delay.
+      // Approximate missing impulse, bounded to reject spikes.
+      double lead=.0096*clamp(f,-.8,.8);
+      dv+=lead-memory.previous;
+      memory.previous=lead;
+      memory.age+=dt3;
+    }
+#endif
     area+=dt3*(vel+.5*dv);
     vel+=dv;
     if(fresh){
       if(seen && seconds>=.008 && seconds<=.04 && q>=25 && h>.12){
         double displacement=(count+(.15+.046/h)*gyro)*h/900.;
         double residual=(displacement-area)/seconds;
+#ifdef ORIGIN5
+        if(mode5){
+          // Use the same 12 ms displacement filter on predicted frame
+          // integrals. No phase mismatch between measurement and prediction.
+          memory.filtered=(memory.filtered*.012+area)/(.012+seconds);
+          residual=displacement/seconds-memory.filtered;
+        }
+#endif
         double z=clamp(seconds/.020*.50/h,.6,1.4)*clamp((q-25.)/60.,0.,1.);
         double innovation=z*.115*tanh(residual/.115);
+#ifdef ORIGIN5
+        if(mode5){
+          innovation=clamp(seconds/.020,.45,1.8)*clamp((q-25.)/60.,0.,1.)*
+                     clamp(residual,-.16,.16);
+          if(memory.age<.15)innovation*=flowFraction;
+        }
+#endif
         vel+=p.vg*innovation;
         b=clamp(b-p.bg*innovation,-.5,.5);
         age=0;
       }
+      #ifdef ORIGIN5
+      if(!seen||seconds<.008||seconds>.04||q<25||h<=.12)memory.filtered=0;
+      #endif
       area=seconds=0;seen=true;
     }
     pos+=vel*dt3;
     double disturbance=f+clamp(p.lead*df,-.28,.28);
     double target=-(p.kp*pos+p.kv*vel+p.ff*disturbance)/k;
+#ifdef ORIGIN5
+    if(mode5)target-=p.kp*velocityCorrection*vel/k;
+#endif
     gy+=dt3/(.018+dt3)*(gyro-gy);
     double u=tilt+p.inner*(target-tilt)-p.damp*gyro-p.rate*(gyro-gy);
     double authority=clamp((.22-age)/.12,0.,1.);
