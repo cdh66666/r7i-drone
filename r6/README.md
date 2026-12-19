@@ -1,5 +1,7 @@
 # R6 无护架 · 2026-12-19
 
+**最新实验**　[142.9 g 四电机闭环、光流估计与分项对照](drive.md) · [播放 v3 对照](logs/drive.mp4)。下方 v2 和 robust 记录保留旧动力模型，便于复现。
+
 [实装照片](airframe.jpg) · [电芯商品图](cell.jpg) · [彩色模型](R6-50PL.blend) · [视频](logs/r6.mp4) · [仿真轨迹](logs/r6_trace.csv)
 
 ## 换电后配置
