@@ -1,5 +1,7 @@
 # R6 无护架 · 2026-12-19
 
+[光流与 IMU 的理论分析](limits6.md) · 前摄固定标记实验不计入当前实机方案。
+
 [传感器审核视频](logs/review.mp4) · [滤波对照与起点漂移](review.md)
 
 **最新实验**　[v4 水平扰动观测与 IMU 光流融合](fusion.md) · [播放 v4 对照](logs/fusion.mp4) · [v3 四电机动力模型](drive.md)。下方 v2 和 robust 记录保留旧动力模型，便于复现。
