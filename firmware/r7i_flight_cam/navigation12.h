@@ -2,6 +2,51 @@
 #include <stdint.h>
 #include "sensor11.h"
 
+// Stick age is not a height setpoint. Lost directional input returns to
+// neutral first. After the link deadline the board owns the descent.
+struct PilotLink12 {
+  bool landing=false;
+  float authority(uint32_t age)const{
+    if(landing || age>=300u)return 0.f;
+    if(age<=120u)return 1.f;
+    const float u=(age-120u)/180.f;
+    return 1.f-u*u*(3.f-2.f*u);
+  }
+  int command(int raw,uint32_t age,bool altitudeMode,bool active){
+    if(raw<=0)return 0;
+    if(altitudeMode){
+      if(active && age>=2500u)landing=true;
+      return landing ? 380 : raw;
+    }
+    // Preserve the manual-mode throttle failsafe.
+    const float t=age*.0005f;
+    return (int)lrintf(raw/(1.f+t*t*t*t));
+  }
+};
+
+// Independent low-frequency residual, in equivalent degrees. Compare the
+// integrated measured tilt with changes in *observed* velocity. Feeding the
+// KF's own prediction back here would count the correction twice.
+struct HoverResidual12 {
+  float tilt=0,speed=0,estimate=0,trim=0;
+  bool seeded=false;
+  void update(float measuredTilt,float measuredSpeed,float dt,bool learn){
+    if(!learn){seeded=false;estimate=0;return;}
+    if(!seeded){tilt=0;speed=measuredSpeed;seeded=true;}
+    constexpr float tau=.30f,ku=.171217f;
+    float k=dt/(tau+dt);
+    tilt+=k*(measuredTilt-tilt);
+    speed+=k*(measuredSpeed-speed);
+    float residual=tilt+(speed-measuredSpeed)/(tau*ku);
+    estimate+=dt/(.16f+dt)*(residual-estimate);
+    // Require a persistent error before changing a learned equilibrium.
+    // A short noise burst must not translate directly to a roll command.
+    const float target=fminf(2.f,fmaxf(-2.f,estimate));
+    if(fabsf(target-trim)>.28f)
+      trim+=fminf(2.f*dt,fmaxf(-2.f*dt,(target-trim)*dt/(.16f+dt)));
+  }
+};
+
 struct Range12 {
   int mm=-1;
   uint8_t status=255;

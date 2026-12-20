@@ -16,7 +16,7 @@ const ok = {rn:3,rs:0,tofRaw:27,tofAge:10,flowAge:7,fn:20,fq:34,flowOk:1}
 assert.equal(format({}), '')
 for(const [edits,pattern] of [
   [{},/测距 27 mm.*光流 Q 34/],
-  [{tofRaw:0,fq:20},/测距无效 0 mm.*光流偏低 Q 20/],
+  [{tofRaw:0,fq:20,flowOk:0},/测距无效 0 mm.*光流偏低 Q 20/],
   [{tofRaw:14,flowAge:41},/等待近地稳定.*14 mm.*光流过期 41 ms/],
   [{tofRaw:9,nearStable:1},/已确认近地.*9 mm.*光流 Q 34/],
   [{tofRaw:90,flowOk:0},/超出起飞范围 90 mm.*未连续/],

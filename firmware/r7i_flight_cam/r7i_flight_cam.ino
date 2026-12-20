@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc12-nav3"
+#define FW_VER "r7i-v12.40-rc12-nav4-bench"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -275,10 +275,14 @@ static float velWx=0, velWy=0, terrOffMm=0;
 static float flowAx=0, flowAy=0;   // v12.5: low-pass world-frame flow acceleration (m/s^2) used by Mahony quasi-static gate
 static FlowFrame12 motion;
 static Release12 release;
+#ifdef R7I_HOST_RESIDUAL_TEST
+static HoverResidual12 hoverR,hoverP;
+#endif
 static bool softLandPrev=false; static float landThr=0;
 static uint32_t touchNearMs=0;   // rc9: require a real near-ground interval before touchdown latch
 static Contact10 ground10;
 static Launch12 launch12;
+static PilotLink12 pilotLink;
 static float stkRollF=0, stkPitchF=0, stkYawF=0, yawHoldDeg=0;
 static float posEstX=0, posEstY=0, posRefX=0, posRefY=0;
 static volatile bool g_altActive=false, g_posActive=false;
@@ -698,6 +702,8 @@ static volatile uint32_t flowSampleMs=0;
 static portMUX_TYPE bbFlowMux=portMUX_INITIALIZER_UNLOCKED;
 static struct {uint32_t us,seq,ms; int16_t x,y,q; bool seen;} bbFlow{};
 static volatile float flowEvidence=0.0f;
+static volatile uint32_t flowLastGood=0;
+static volatile bool flowEstablished=false;
 static void observeFlow(uint32_t sampleMs, uint8_t quality){
   const uint32_t previous=flowSampleMs;
   const uint32_t elapsed=sampleMs-previous;
@@ -708,12 +714,19 @@ static void observeFlow(uint32_t sampleMs, uint8_t quality){
   const float decay=expf(-0.001f*float(elapsed)/0.2f);
   const float credit=1.0f-expf(-0.001f*fminf(20.0f,float(elapsed))/0.2f);
   flowEvidence=flowEvidence*decay+credit*credible;
+  // Keep one isolated low-Q return from toggling the entire pilot UI.
+  // Never bridge a stale stream. FlowFrame12 still rejects every weak sample.
+  if(elapsed>FlowFrame12::maxAgeMs)flowEstablished=false;
+  if(credible>0.f)flowLastGood=sampleMs;
+  if(flowEvidence<.50f || sampleMs-flowLastGood>45u)flowEstablished=false;
+  else if(credible>0.f && flowEvidence>=.62f)flowEstablished=true;
   flowSampleMs=sampleMs;
 }
 static bool flowVerified(){
   const uint32_t last=flowSampleMs;
-  return hasFlow && last!=0 && uint32_t(millis()-last)<=FlowFrame12::maxAgeMs &&
-         flowQuality>=FlowFrame12::minQuality && flowEvidence>=0.5f;
+  const uint32_t now=millis();
+  return hasFlow && last && flowEstablished && now-last<=FlowFrame12::maxAgeMs &&
+         now-flowLastGood<=45u && flowEvidence>=.50f;
 }
 static volatile uint32_t flowSeq=0,baroSeq=0,baroAt=0;
 static portMUX_TYPE rangeMux=portMUX_INITIALIZER_UNLOCKED;
@@ -944,6 +957,8 @@ static void pack164(void*){
   }
 }
 static volatile uint32_t bbReason = 0, bbSeq = 0, bbFlights = 0;
+static volatile uint8_t stopSource=0,bbStopSource=0;
+static volatile uint32_t bbStopAt=0,bbStopAge=0;
 static volatile uint16_t bbCurFlight = 0;
 static volatile bool bbFrozen = true;
 static int g_iThr = 490;
@@ -962,17 +977,23 @@ static void bbStart() {
   bbParams = P; bbIThr = g_iThr; bbYi = g_yi; bbAngI = g_angI;
   // v12.1: multi-flight blackbox - never wipe the ring on arm; every row is tagged with a flight number (ring shared)
   bbFlights++; bbCurFlight = (uint16_t)(bbFlights & 0xFFFFu);
-  bbReason = 0; bbFrozen = false;
+  bbReason = 0; bbStopSource=0; bbStopAt=bbStopAge=0; bbFrozen = false;
 }
 
 static void resetFlowHistory(){
   release={};
+#ifdef R7I_HOST_RESIDUAL_TEST
+  hoverR.seeded=hoverP.seeded=false;
+#endif
   flowVxF=flowVyF=velWx=velWy=flowAx=flowAy=0;
   sampleConf169=posConf=0;
   g_posActive=false;
 }
 static void resetNavigation(){
   motion={};
+#ifdef R7I_HOST_RESIDUAL_TEST
+  hoverR={};hoverP={};
+#endif
   resetFlowHistory();
   hKfReset();
   posEstX=posEstY=posRefX=posRefY=0;
@@ -986,7 +1007,11 @@ static void disarm(uint32_t fault) {
   slewThr=angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
   for(int i=0;i<4;i++) stallAt[i]=0;
   for(int i=0;i<4;i++) g_jogPm[i]=0;
-  if (g_armed && !bbFrozen) { bbFrozen = true; bbReason = fault; bbSeq++; }
+  if (g_armed && !bbFrozen) {
+    bbStopAt=millis();bbStopAge=bbStopAt-g_lastStick;
+    bbStopSource=stopPending ? stopSource : (ground10.locked ? 7 : (fault ? 8 : 9));
+    bbReason=fault;bbSeq++;bbFrozen=true;
+  }
   g_armed = false;
   ident168=Id170{};  // v12.29: request (g_identEn) persists across disarm so a re-arm retries; cleared by reboot or ident=0
   resetNavigation();
@@ -1341,6 +1366,7 @@ static void controlStep(float dt) {
       g_thr=0; g_stkRoll=0; g_stkPitch=0; g_stkYaw=0;
       g_fault=0; armRamp=0; slewThr=0;
       launch12=Launch12{};
+      pilotLink=PilotLink12{};
       angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
       altFiltMm=0; vzMmS=0; altInt=0; altThrSlew=0; altAzBias=0; altZInt=0; altRefZ=0; altRefV=0; altKfReady=false; touchOk=false; touchProb=0.0f; g_thrOutPrev=0;
       baroZeroPa=baroPa; baroAltMm=0;
@@ -1358,18 +1384,10 @@ static void controlStep(float dt) {
     armReq = false;   // published last: reset + lease + armDoneLease all visible before HTTP wakes up
   }
 
-  // v12.10 CONTINUOUS link-confidence failsafe (KingKing 12-17, replaces the discrete "age>1200ms -> cut throttle"
-  // switch AND fixes the old (int) truncation that doubled the ramp rate):
-  //   linkConf = 1 / (1 + (linkAge/2.0s)^4)   : 1 fresh -> 0.5 @2.0 s -> ~0.06 @3.0 s -> ~0.01 @4 s
-  //   (command 547*linkConf crosses 420 at ~1.48 s; short 1.5 s hiccups are ridden through without descending)
-  //   - pilot sticks are scaled by linkConf (smooth self-centering, jump-free hand-back when packets return);
-  //   - the throttle command requested = lastCmd * linkConf fades continuously: the altitude reference glides down
-  //     and, once below 420, the existing open-loop soft-landing ramp (no extra closed-loop) finishes the landing;
-  //   - once landed with the link still gone (linkConf < 0.02) -> disarm(F_LINK).
-  const int32_t linkAge = g_armed ? (int32_t)(nowMs - g_lastStick) : 0;
-  const float lx = (float)linkAge / 2000.0f;
-  const float lx2 = lx * lx;
-  const float linkConf = 1.0f / (1.0f + lx2 * lx2);
+  // The HTTP task may have just timestamped a frame after nowMs was sampled.
+  const int32_t signedAge=(int32_t)(nowMs-g_lastStick);
+  const int32_t linkAge = g_armed && signedAge>0 ? signedAge : 0;
+  const float linkConf=pilotLink.authority(linkAge);
   if (stopPending || g_armed || g_mode != M_IDLE || otaOpen) { g_bumpCh = -1; g_bumpThr = 0; }
   if (!g_armed && g_mode == M_IDLE && !otaOpen && !stopPending && g_bumpCh >= 0) {
     if ((int32_t)(g_bumpUntil - nowMs) > 0) {
@@ -1456,7 +1474,9 @@ static void controlStep(float dt) {
   DIAG_STAGE(3);
   // ---- v12.8: 5-state continuous KF altitude/terrain observer (IMU + barometer + ToF) ----
   const int cmdRaw = g_thr;
-  const int requested = g_armed ? (int)lrintf((float)cmdRaw * linkConf) : cmdRaw;   // v12.10 link fade
+  const int requested=pilotLink.command(cmdRaw,linkAge,g_altHold,g_altActive);
+  if(!cmdRaw && linkAge>=2500){disarm(F_LINK);return;}
+  if(pilotLink.landing)g_fault|=F_LINK;
   slewThr=fminf((float)requested, slewThr+dt*480.f);
   int thr = requested<=0 ? 0 : P.idle + (int)(slewThr * (float)(P.mthr - P.idle) / 1000.0f);
   // Use one coherent distance, status and sequence for this entire control frame.
@@ -1549,7 +1569,7 @@ static void controlStep(float dt) {
   const bool wantsLanding = autoLowLand || lowBat || (requested>0 && requested<420);
   const bool landed10=ground10.step(g_armed && g_mode==M_FLY && g_altHold,
     wantsLanding,nowMs,tofSeq,rngNow,altFiltMm);
-  if(landed10) { disarm(lowBat||autoLowLand ? F_BATT : 0); return; }
+  if(landed10) { disarm(lowBat||autoLowLand ? F_BATT : (pilotLink.landing?F_LINK:0)); return; }
   const bool touchedDown = touchOk && (rngNow<=0 || rngNow<=35);
   if ((requested >= 420 && !autoLowLand) || requested <= 0) softLanding = false;
   if (g_altHold && g_altActive && requested > 0 && requested < 420 && !touchedDown) softLanding = true;
@@ -1650,7 +1670,7 @@ static void controlStep(float dt) {
     if (landed) {
       if (landThr <= 0.0f) thr = 0;                     // v12.0: ramp finished -> motors off, stay off while requested in (0,420)
       else if (thr > 180) thr = 180;                    // touchdown latch: capped low throttle until requested>=420 or <=0
-      if (landThr <= 0.0f && linkConf < 0.02f) { disarm(F_LINK); return; }   // v12.10: landed while link still gone -> lock
+      if (landThr <= 0.0f && (pilotLink.landing || linkAge>=2500)) { disarm(F_LINK); return; }
     }
   }
   if (requested <= 0) thr = 0;                          // v10.9 iron rule: e-stop/stop always cuts thr=0 immediately
@@ -1701,6 +1721,13 @@ static void controlStep(float dt) {
     const float wTiltP = 1.0f / (1.0f + tq4);
     sampleConf169 = wThrP * fminf(1.f,fmaxf(0.f,wAltP)) * wFlowP * wTiltP;
     posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
+#ifdef R7I_HOST_RESIDUAL_TEST
+    const bool learnTrim=posConf>.65f && hM>.25f && fabsf(stkYawF)<.02f &&
+       hypotf(stkRollF,stkPitchF)<.02f && hypotf(vxOut,vyOut)<.20f &&
+       tiltD<5.f;
+    hoverR.update(rollF,vxOut,flowDt,learnTrim);
+    hoverP.update(pitchF,vyOut,flowDt,learnTrim);
+#endif
     {
       // v12.4 clean world-frame optical-flow velocity (LPF + spike clamp above); flight-verified axes:
       // +roll -> +dx (right = +x), +pitch -> +dy (v12.2 convention, reconfirmed by v12.3 data)
@@ -1776,8 +1803,13 @@ static void controlStep(float dt) {
     const float tWy = constrain(g_flowSignP * (KP_H * exY + KV_H * evY + brakeY/KU_H) + posIntP, -11.0f, 11.0f);
     const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
     const float trP = -tWx * syaw + tWy * cyaw;
+#ifdef R7I_HOST_RESIDUAL_TEST
+    flowTrimR=trim169(flowTrimR,constrain(trR+hoverR.trim,-11.f,11.f),posConf,dt);
+    flowTrimP=trim169(flowTrimP,constrain(trP+hoverP.trim,-11.f,11.f),posConf,dt);
+#else
     flowTrimR=trim169(flowTrimR,trR,posConf,dt);
     flowTrimP=trim169(flowTrimP,trP,posConf,dt);
+#endif
   }
 
   DIAG_STAGE(5);
@@ -1983,7 +2015,7 @@ static void ctrlTask(void*) {
     if (dt < 0.0008f) dt = 0.0008f;
     if (dt > 0.0200f) dt = 0.0200f;
 
-    if(stopPending) { disarm(0); stopPending=false; }
+    if(stopPending) { disarm(0); stopSource=0; stopPending=false; }
     const uint32_t us=lrintf(dt*1.e6f);
     if(imuOK && !calibrating && !zeroReq && millis()-g_zeroMs>100) {
       if(us>maxPeriod) maxPeriod=us;
@@ -2294,7 +2326,7 @@ function groundChecks(s){
     s.tofRaw<15?(s.nearStable?'已确认近地':'等待近地稳定')+'（原始 '+s.tofRaw+' mm）':
     s.tofRaw>=90?'测距超出起飞范围 '+s.tofRaw+' mm':'测距 '+s.tofRaw+' mm';
   let q=!s.fn?'光流未采样':s.flowAge>40?'光流过期 '+s.flowAge+' ms':
-    s.fq<25?'光流偏低 Q '+s.fq:s.flowOk?'光流 Q '+s.fq:'光流未连续 Q '+s.fq;
+    s.flowOk?'光流 Q '+s.fq:s.fq<25?'光流偏低 Q '+s.fq:'光流未连续 Q '+s.fq;
   return z+'  ·  '+q;
 }
 function render(){
@@ -2305,8 +2337,8 @@ function render(){
   let h='正在连接无人机',detail='请确认已连接热点 R7i-Drone（免密码）',style='';
   if(practice){h='按键练习 · 不发送操控';detail='仪表仍显示实机数据。退出练习后油门清零。';style='practice'}
   else if(confirmStop){h='等待停转回传';detail='若电机仍在转，远离桨盘并安全断电';style='bad'}
-  else if(!live){style='bad';if(s)h='失去回传 · 控制已撤销'}
-  else if(owner){h=seq?'v9.0 已解锁 · 全功能就绪':'正在核对零油门';detail=s.sat?'输出受限，减小指令幅度':'点 Enter 起飞(50cm) · WASD 前后左右 · ↑↓ 调高 · Q/E或←→ 偏航 · L 降落 · 空格急停';style='flying'}
+  else if(!live){style='bad';if(s)h='失去回传 · 飞行状态未知'}
+  else if(owner){h=landing?'降落中 · 等待飞控确认':seq?'已解锁':'正在核对零油门';detail=s.sat?'输出受限，减小指令幅度':'点 Enter 起飞(50cm) · WASD 前后左右 · ↑↓ 调高 · Q/E或←→ 偏航 · L 降落 · 空格急停';style='flying'}
   else if(arming){h='正在申请控制权';detail='保持零油门'}
   else if(s.arm){h='其他页面正在操控';detail='本页只读，仍可急停';style='bad'}
   else if(s.saving){h='正在保存黑匣子';detail='保持供电，保存完成后可继续'}
@@ -2396,17 +2428,21 @@ async function poll(){
 function cancelHold(){
   holding=null;$('arm').style.setProperty('--hold','0%');
 }
-function stop(reason,force=false){
-  const send=!!((force&&!practice)||owner||arming);
+// Releasing an interface is never a command to cut thrust.
+function releaseConsole(reason){
   ++gen;cancelHold();clear();owner=0;seq=0;arming=false;practice=false;busy=false;good=0;tickRetry=0;
-  if(send){
+  stkR=stkP=stkY=0;urgentSend=false;
+  message(reason);render();
+}
+function emergencyStop(reason,source){
+  if(!practice){
     confirmStop=true;
     if(!stopBusy){
       stopBusy=true;
-      fetch('/api/stop',{method:'POST',body:'',keepalive:true,headers:local?{'X-Console':token}:{}}).catch(()=>{}).finally(()=>stopBusy=false);
+      fetch('/api/stop?src='+source,{method:'POST',body:'',keepalive:true,headers:local?{'X-Console':token}:{}}).catch(()=>{}).finally(()=>stopBusy=false);
     }
   }
-  message(reason);render();
+  releaseConsole(reason);
 }
 async function arm(){
   cancelHold();if(!ready()||performance.now()-at>240||document.hidden||!document.hasFocus())return;
@@ -2419,7 +2455,7 @@ async function arm(){
     if(document.hidden||!document.hasFocus()||performance.now()-start>260)throw Error('页面失去控制');
     owner=res.lease;armedAt=ackAt=at=performance.now();seq=0;state.tick=res.tick;arming=false;
     pump();
-  }catch(e){if(mine===gen)stop('未收到解锁确认',true)}
+  }catch(e){if(mine===gen)releaseConsole('未确认解锁，等待飞控状态')}
   finally{if(mine===gen)render()}
 }
 let pumpCtl=null,urgentSend=false,lastFullAt=0,tickRetry=0,stateBusy=false;
@@ -2433,9 +2469,13 @@ function rampStick(cur,tgt,dt){
 async function pump(){
   if(!owner||busy)return;
   const start=performance.now(),mine=gen,next=seq+1,first=seq===0;
-  if(document.hidden){if(airborne&&!landing)doLand();else stop('页面切后台');return}
-  if(start-ackAt>2500){if(airborne&&!landing){doLand();message('通信抖动，自动平稳降落…')}else stop('控制超时');return}
-  const rVal=first?0:Math.round(stkR*100)/100,pVal=first?0:Math.round(stkP*100)/100,yVal=first?0:Math.round(stkY*100)/100;
+  if(start-ackAt>=2500){releaseConsole('回传超时，等待机载失联保护和状态确认');return}
+  if(document.hidden || start-ackAt>900){
+    if(!airborne&&!inAirNow()){releaseConsole('未确认控制，等待飞控状态');return}
+    doLand();
+  }
+  const neutral=first||landing;
+  const rVal=neutral?0:Math.round(stkR*100)/100,pVal=neutral?0:Math.round(stkP*100)/100,yVal=neutral?0:Math.round(stkY*100)/100;
   const cmd={lease:owner,seq:next,tick:state.tick,thr:first?0:Math.round(throttle),r:rVal,p:pVal,y:yVal};
   busy=true;
   const ctl=new AbortController();pumpCtl=ctl;
@@ -2443,8 +2483,12 @@ async function pump(){
     const s=await api('stick',cmd,900,ctl);
     if(mine!==gen)return;
     if(!s||!s.ok||!s.arm){
-      if(s&&s.ok===0&&s.tick&&state&&++tickRetry<=3){state.tick=s.tick;urgentSend=true;return}
-      stop('飞控已上锁');return
+      if(s&&s.ok===0&&s.arm===1&&Number.isInteger(s.tick)&&state&&++tickRetry<=3){
+        state.tick=s.tick;
+        if(s.seq===next)seq=next;
+        urgentSend=true;return
+      }
+      releaseConsole(s?.arm===0?'飞控已上锁':'指令未确认，等待飞控状态');return
     }
     tickRetry=0;
     // v12.17: light ack {ok,seq,tick,arm,altEst,tof,f,vb}; never block /api/stick waiting on /api/state
@@ -2466,12 +2510,12 @@ function inAirNow(){   // v11.0: decide from real firmware state, not the fragil
   return !!(state&&state.arm&&((Number(state.altEst)||0)>60||(state.tof>0&&state.tof>60)));
 }
 function softStopOrLand(src){
-  if(enabled()&&inAirNow()){
+  if(owner&&(airborne||inAirNow())){
     if(!landing) doLand();
     message(src+'：平稳缓降中…（如遇卡桨按 Esc 紧急停桨）');
     return;
   }
-  stop(src+'已上锁',true);
+  releaseConsole(src+' · 等待飞控状态');
 }
 $('stop').textContent='平稳降落（L）';
 $('stop').onpointerdown=e=>{e.preventDefault();softStopOrLand('按钮降落')};
@@ -2488,13 +2532,19 @@ for(const b of buttons){
 }
 function doTakeoff(){if(!enabled()||airborne)return;airborne=true;landing=false;targetCm=50;throttle=cmToCmd(50);message('已一键起飞，目标 50 cm，用 ↑/↓ 调高度');render()}
 let landAt=0;
-function doLand(){if(!enabled()||landing)return;landing=true;airborne=true;throttle=380;landAt=performance.now();message('正在平稳降落…');render();if(owner&&pumpCtl){try{pumpCtl.abort()}catch(e){}urgentSend=true}}
+function doLand(){
+  if((!owner&&!practice)||landing)return;
+  keys.clear();fingers.clear();stkR=stkP=stkY=0;
+  landing=true;airborne=true;throttle=380;landAt=performance.now();
+  message('正在请求降落…');render();
+  if(owner&&pumpCtl){try{pumpCtl.abort()}catch(e){}urgentSend=true}
+}
 $('takeoff').onclick=doTakeoff;
 $('land').onclick=doLand;
 let spaceDown=false, enterArmedLock=false;
 addEventListener('keydown',e=>{
-  if(e.code==='Escape'){e.preventDefault();e.stopImmediatePropagation();stop('Esc 紧急停桨',true);return}
-  if(e.code==='Space'||e.key===' '){e.preventDefault();e.stopImmediatePropagation();if(!spaceDown&&!e.repeat){spaceDown=true;stop('空格急停',true)}return}   // v11.1: Space = direct emergency stop (no soft landing)
+  if(e.code==='Escape'){e.preventDefault();e.stopImmediatePropagation();emergencyStop('Esc 紧急停桨','esc');return}
+  if(e.code==='Space'||e.key===' '){e.preventDefault();e.stopImmediatePropagation();if(!spaceDown&&!e.repeat){spaceDown=true;emergencyStop('空格急停','space')}return}
   if(e.code==='Enter'||e.key==='Enter'){
     e.preventDefault();
     if(e.repeat)return;
@@ -2518,7 +2568,7 @@ addEventListener('keyup',e=>{
   }
   if(keys.delete(e.code)&&owner)urgentSend=true;
 },true);
-function leave(){spaceDown=false;if(enabled()&&(inAirNow()||airborne)){doLand();message('页面失焦，自动平稳降落…')}else if(owner||arming||holding||practice)stop('已退出控制');else clear()}
+function leave(){spaceDown=false;if(owner&&(inAirNow()||airborne)){doLand();message('页面失焦，已请求降落')}else if(owner||arming||holding||practice)releaseConsole('已退出控制');else clear()}
 addEventListener('blur',leave);addEventListener('pagehide',leave);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();else poll()});
 document.addEventListener('contextmenu',e=>e.preventDefault());
@@ -2531,13 +2581,10 @@ function frame(now){
   }
   if(enabled()){
     if(landing){
-      // v11.0: hold thr=380 so firmware closed-loop soft landing descends at <=220mm/s; release to 0 only after touchdown or 8s timeout
+      // Only the board can confirm touchdown. Never cut thrust on a JS timer.
       throttle=380;
-      const td=state?.td===1;
-      if((td&&performance.now()-landAt>400)||performance.now()-landAt>8000){
-        // v12.17: auto-disarm on touchdown so the drone never sits armed on the floor (and altEst resets to 0)
-        stop(td?'已平稳触地，已自动上锁':'降落超时，已自动上锁',true);
-      }
+      if(state?.td===1&&performance.now()-landAt>400)
+        releaseConsole('触地回报，等待飞控上锁确认');
     }else if(airborne){
       const delta=Number(has('ArrowUp'))-Number(has('ArrowDown'));
       if(delta!==0){
@@ -2552,8 +2599,8 @@ function frame(now){
   }else{stkR=0;stkP=0;stkY=0;}
   requestAnimationFrame(frame);
 }
-setInterval(()=>{if(owner){if(performance.now()-ackAt>2500){if(airborne&&!landing)doLand();else stop('回执超时')}else pump()}},55);
-setInterval(()=>{if(owner&&!throttle&&performance.now()-armedAt>30000)stop('零油门超时');if(owner&&throttle>0)armedAt=performance.now();render()},90);
+setInterval(()=>{if(owner)pump()},55);
+setInterval(()=>{if(owner&&!throttle&&performance.now()-armedAt>30000)releaseConsole('零油门超时，等待上锁');if(owner&&throttle>0)armedAt=performance.now();render()},90);
 // ===== v12.6 控制台本地存档：落地自动归档 250Hz 黑匣子 + 1Hz 长时遥测，存浏览器 IndexedDB（板载 10000 行只做保底） =====
 const ARCH_DB='r7i-console-archive',ARCH_PAGE=40;   // v12.7: 150 -> 40 rows (~8 KB/page) so one page never blocks /api/state or /api/arm
 let archDB=null,archReady=false,archTimer=0,archRunning=false;
@@ -2737,9 +2784,10 @@ setInterval(poll,140);requestAnimationFrame(frame);render();poll();
 
 // Suspend the socket, preserve the pilot preference across visibility changes.
 (function(){
-  let fpvOn=true, retryTimer=null;
+  let fpvOn=false, retryTimer=null;
   const img=$('fpvImg'), st=$('fpvSt'), btn=$('fpvToggle');
   if(!img||!btn) return;
+  btn.textContent='开启';st.textContent='图传关闭 · 优先操控';
   const streamUrl=()=>'http://'+location.hostname+':81/stream?t='+Date.now();
   function startStream(){
     if(retryTimer){ clearTimeout(retryTimer); retryTimer=null; }
@@ -3059,6 +3107,10 @@ static void handleBB() {
   const Params& cfg = bbParams;
   snprintf(head, sizeof(head), "# ver=" FW_VER " seq=%lu reason=%lu frozen=%d n=%d flights=%lu curFlight=%u angP=%.2f rp=%.2f ri=%.3f rd=%.3f iThr=%d yp=%.2f sgY=%d probeD=%.1f pp=%.3f pi=%.3f pd=%.4f yi=%.3f angI=%.3f mthr=%d idle=%d atArm=1 hz=500 attempts=%u lost=%u evicted=%u peak=%u maxSubmitUs=%u pages=%d\n",
            (unsigned long)bbSeq, (unsigned long)bbReason, bbFrozen ? 1 : 0, n, (unsigned long)bbFlights, (unsigned)bbCurFlight, cfg.angP, cfg.rp, cfg.ri, cfg.rd, bbIThr, fmaxf(cfg.yp, 1.05f), cfg.sgY, 0.0, cfg.pp, cfg.pi, cfg.pd, bbYi, bbAngI, cfg.mthr, cfg.idle, (unsigned)attempts164.load(),(unsigned)lost164.load(),(unsigned)removed,(unsigned)peak164.load(),(unsigned)cost164.load(),ring164.cap);   // v12.4: print effective yaw kp
+  const size_t headLen=strlen(head);
+  if(headLen && head[headLen-1]=='\n')
+    snprintf(head+headLen-1,sizeof(head)-headLen+1," endSource=%u endMs=%lu endAge=%lu\n",
+      (unsigned)bbStopSource,(unsigned long)bbStopAt,(unsigned long)bbStopAge);
   server.send(200, "text/plain", head);
 
   // v12.6: optional ?from=<row>&count=<rows> paging. The console archives a finished flight in small pages
@@ -3243,7 +3295,7 @@ static bool parseDecimal(const String& v,float lo,float hi,float& out) {
   return isfinite(out) && out>=lo && out<=hi;
 }
 static void handleArm() {
-  if(server.arg("on")=="0"){stopPending=true;sendJson("{\"ok\":1}");return;}
+  if(server.arg("on")=="0"){stopSource=4;stopPending=true;sendJson("{\"ok\":1}");return;}
   uint32_t challenge=0,stamp=0;
   if(!paired() || server.method()!=HTTP_POST || server.arg("on")!="1" ||
       !parseUint(server.arg("challenge"),challenge) || challenge!=armChallenge ||
@@ -3271,15 +3323,13 @@ static void handleArm() {
 }
 static bool applyStick(uint32_t id,uint32_t seq,uint32_t tick,uint32_t t,float r,float p,float y) {
   const uint32_t now=millis();
-  // v12.10 (Noah review): while the link has been silent > 900 ms the pilot page's own state.tick is stale, so the
-  // FIRST packet after recovery would be rejected by the tick check -> page shows ok:0 and stops the motors mid-air.
-  // When we are already in link-loss (last accepted packet older than 900 ms), accept a fresh next-seq packet
-  // regardless of the old tick; in normal operation the 900 ms tick check still applies.
-  const bool relinking = (now - g_lastStick) > 900u;
-  if(!id || id!=lease || !seq || (seq!=lastSeq+1 && seq!=lastSeq) || ((now-tick>900) && !relinking) || t>1000 ||   // v11.0: same-seq retry allowed (idempotent re-apply)
+  // A rejected command returns the board clock for resync. Never renew a
+  // directional command on a duplicate or remove age checks after a gap.
+  if(!id || id!=lease || !seq || (seq!=lastSeq+1 && seq!=lastSeq) || now-tick>900u || t>1000 ||
      !(fabsf(r)<=1 && fabsf(p)<=1 && fabsf(y)<=1) ||
      !g_armed || stopPending || g_mode!=M_FLY ||
      (!lastSeq && (t || r || p || y))) return false;
+  if(seq==lastSeq)return t==g_thr && r==g_stkRoll && p==g_stkPitch && y==g_stkYaw;
   g_stkRoll=r; g_stkPitch=p; g_stkYaw=y; g_thr=t;
   g_lastStick=now; lastSeq=seq;
   if(!g_armed || lease!=id) { g_thr=0;return false; }
@@ -3293,7 +3343,10 @@ static void handleStick() {
      !parseUint(server.arg("tick"),tick) || !parseUint(server.arg("thr"),t) ||
      !parseDecimal(server.arg("r"),-1,1,r) || !parseDecimal(server.arg("p"),-1,1,p) ||
      !parseDecimal(server.arg("y"),-1,1,y) || !applyStick(id,seq,tick,t,r,p,y)) {
-    sendJson("{\"ok\":0}");return;
+    char reject[128];
+    snprintf(reject,sizeof(reject),"{\"ok\":0,\"seq\":%lu,\"tick\":%lu,\"arm\":%d}",
+             (unsigned long)lastSeq,(unsigned long)millis(),g_armed?1:0);
+    sendJson(reject);return;
   }
   // v12.17: lightweight stick ack includes vb so /api/stick never blocks waiting on /api/state
   char ack[192];
@@ -3407,7 +3460,7 @@ static void udpTask(void*) {
     if(n>0) {
       const int got=udp.read(buf,sizeof(buf));
       while(udp.available()) udp.read();
-      if(n==1 && got==1 && buf[0]=='X') stopPending=true;
+      if(n==1 && got==1 && buf[0]=='X'){stopSource=5;stopPending=true;}
       else if(n==(int)sizeof(PilotPacket) && got==n) {
         PilotPacket packet;
         memcpy(&packet,buf,sizeof(packet));
@@ -3464,6 +3517,7 @@ static void handleParamsSet() {
 }
 static void handleStop(){
   g_bumpCh=-1; g_bumpThr=0;
+  stopSource=server.arg("src")=="esc"?1:server.arg("src")=="space"?2:3;
   stopPending=true;
   sendJson("{\"ok\":1,\"pending\":1}");
 }
@@ -3649,7 +3703,7 @@ static void sendVer() {
 
 static void handleLine(char* s) {
   if (!s[0]) return;
-  if(!strcmp(s,"X") || !strcmp(s,"A,0")) { stopPending=true; return; }
+  if(!strcmp(s,"X") || !strcmp(s,"A,0")) { stopSource=6;stopPending=true; return; }
   if(!strcmp(s,"V")) sendVer();
   else Serial.println("#ERR,FLIGHT_PROFILE");
 }

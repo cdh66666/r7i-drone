@@ -117,7 +117,8 @@ def simulate(exe,config,seed):
     metrics=['']*8 if p.returncode else p.stdout.split(',')
     return [revision,config[0]*2,*config[1:],p.returncode,*metrics],p.stderr
 
-with tempfile.TemporaryDirectory() as d:
+if __name__=='__main__':
+  with tempfile.TemporaryDirectory() as d:
     result=[]
     noisy=[]
     for revision,source in [(11,legacy),(12,code)]:
