@@ -5,6 +5,7 @@ from pathlib import Path
 
 src=r'''
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 #include "navigation12.h"
 bool g_armed=true,stopPending=false,hasFlow=true;
@@ -26,11 +27,39 @@ int main(){
   assert(!applyStick(1,3,1050,533,0,-.36f,1) && g_lastStick==1050);
   assert(applyStick(1,3,now,533,0,0,0));
   assert(link.authority(120)==1 && link.authority(210)==.5f && link.authority(300)==0);
-  assert(link.authority(1584)==0 && link.command(533,1584,true,true)==533);
-  assert(link.command(533,2499,true,true)==533);
-  assert(link.command(533,2500,true,true)==380);
-  assert(link.command(533,0,true,true)==380 && link.authority(0)==0);
-  assert(link.command(0,0,true,true)==0);
+  for(uint32_t start:{1000u,0xffffff00u}){
+    link={};
+    auto run=[&](unsigned t,unsigned age,unsigned id,bool neutral=true,bool nav=true,bool low=false,int cmd=533){
+      return link.command(cmd,age,true,true,start+t,id,neutral,nav,low);};
+    assert(run(0,0,1)==533);
+    assert(run(300,300,1)==533 && link.holding);
+    assert(run(1584,1584,1)==533 && link.authority(0)==0);
+    assert(run(1600,0,2,false,true,false,600)==533 && link.holding);
+    assert(run(1650,0,3)==533 && link.holding);
+    assert(run(1700,50,3)==533 && link.holding);
+    assert(run(1750,0,4)==533 && link.holding);
+    assert(run(1800,0,5)==533 && !link.holding && link.authority(0)==1);
+    assert(run(2100,300,5)==533);
+    assert(run(6650,0,6)==533 && link.holding);
+    assert(run(6799,0,7)==533);
+    assert(run(6800,1,7)==380 && link.reason==1);
+    assert(run(6900,0,8)==380 && link.authority(0)==0);
+    assert(run(7000,0,9,true,true,false,0)==0);
+    link={};run(300,300,1);
+    assert(run(450,450,1,true,false)==533);
+    assert(run(1050,1050,1,true,false)==380 && link.reason==2);
+    link={};run(300,300,1);
+    assert(run(500,500,1,true,true,true)==380 && link.reason==3);
+    link={};run(300,300,1);
+    assert(run(350,0,2,true,true,false,380)==380);
+  }
+  VideoBudget12 b;
+  assert(b.period(true,50,false)==125 && b.period(true,100,false)==250);
+  assert(!b.period(true,180,false) && !b.period(true,10,true));
+  b.sent(500,110);assert(b.period(true,10,false)==350);
+  b.sent(1600,20);assert(b.period(true,10,false)==350);
+  b.sent(2000,30);assert(b.period(true,10,false)==125);
+  puts("PASS hold, reconnect, late packet, timeout, nav loss, battery, clock wrap and MJPEG budget");
   bool old=false,current=false;
   int oldFlips=0,flips=0,valid=0,frames=0;
   unsigned stamp;int q;

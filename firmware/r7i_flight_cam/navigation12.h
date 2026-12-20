@@ -2,25 +2,72 @@
 #include <stdint.h>
 #include "sensor11.h"
 
-// Stick age is not a height setpoint. Lost directional input returns to
-// neutral first. After the link deadline the board owns the descent.
+// This state belongs to the flight loop. Neither a page timer nor an isolated
+// late packet can reset the deadline or change the hold setpoint.
 struct PilotLink12 {
-  bool landing=false;
+  static constexpr uint32_t waitMs=5000u;
+  bool holding=false,landing=false,degraded=false;
+  uint32_t lastLive=0,lastNeutral=0,seen=0,badSince=0;
+  unsigned good=0;
+  int heightCmd=0;
+  uint8_t reason=0; // 1 timeout without verified home, 2 navigation, 3 battery
+  void descend(uint8_t why){holding=false;landing=true;reason=why;}
   float authority(uint32_t age)const{
-    if(landing || age>=300u)return 0.f;
+    if(holding || landing || age>=300u)return 0.f;
     if(age<=120u)return 1.f;
     const float u=(age-120u)/180.f;
     return 1.f-u*u*(3.f-2.f*u);
   }
-  int command(int raw,uint32_t age,bool altitudeMode,bool active){
+  int command(int raw,uint32_t age,bool altitudeMode,bool active,
+              uint32_t now,uint32_t seq,bool centered,bool navOk,bool batteryLow){
     if(raw<=0)return 0;
     if(altitudeMode){
-      if(active && age>=2500u)landing=true;
-      return landing ? 380 : raw;
+      if(landing)return 380;
+      if(raw<420)return raw; // explicit descent always wins
+      if(!holding && active && age>=300u){
+        holding=true;lastLive=now-age;seen=seq;good=0;degraded=false;
+        if(!heightCmd)heightCmd=raw;
+      }
+      if(!holding){heightCmd=raw;return raw;}
+      if(navOk)degraded=false;
+      else if(!degraded){badSince=now;degraded=true;}
+      if(batteryLow)descend(3);
+      else if(degraded && now-badSince>=600u)descend(2);
+      // No validated home or path source on this airframe. Do not steer
+      // toward integrated optical-flow zero when its accumulated error is unknown.
+      else if(now-lastLive>=waitMs)descend(1);
+      if(landing)return 380;
+      if(seq!=seen){
+        const bool contiguous=seq-seen==1u && now-lastNeutral<=180u;
+        seen=seq;
+        if(!centered || age>120u || !navOk)good=0;
+        else{
+          good=contiguous?good+1:1;lastNeutral=now;
+          if(good>=3)holding=false;
+        }
+      }
+      return heightCmd;
     }
     // Preserve the manual-mode throttle failsafe.
     const float t=age*.0005f;
     return (int)lrintf(raw/(1.f+t*t*t*t));
+  }
+};
+
+// MJPEG shares the radio with the pilot. Use only the newest buffer and
+// suspend video on a control gap. Sparse test frames allow a slow link to recover.
+struct VideoBudget12 {
+  uint32_t slowAt=0;
+  bool slow=false;
+  void sent(uint32_t now,uint32_t cost){
+    if(cost>=95u){slow=true;slowAt=now;}
+    else if(cost<55u && now-slowAt>=1500u)slow=false;
+  }
+  unsigned period(bool armed,uint32_t age,bool waiting)const{
+    if(armed && (waiting || age>=180u))return 0;
+    if(slow)return 350;
+    if(!armed)return 100;
+    return age>=90u ? 250 : 125;
   }
 };
 

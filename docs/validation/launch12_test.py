@@ -22,6 +22,9 @@ bool g_armed=true,hasRanger=true,hasBaro=true,lowBat=false,autoLowLand=false,sti
 int g_mode=M_FLY,g_thr=0,vbatMv=3850,lowCap=0,g_vcomp=1,fault=0,linkAge=0,g_fault=0;
 float g_az=1.f,g_yaw=0,rollF=0,pitchF=0,baroAltMm=0,thrAvg=0,linkConf=1,slewThr=0;
 float hVelX=0,hVelY=0;
+float g_stkRoll=0,g_stkPitch=0,g_stkYaw=0;
+uint32_t lastSeq=1;
+bool flowVerified(){return true;}
 struct {float v[2]={};} hKf;
 void hKfPredict(float,float,float){}
 void hKfReset(){}
@@ -80,7 +83,8 @@ int main(int argc,char**argv){
   float pastZ[64]={};
   int history[64]={},takeover=-1,last=0,abortAt=-1;
   const int lag=argc>5 ? atoi(argv[5])/2 : 10;
-  for(int i=-150;i<(scenario==14?5200:2000) && g_armed;i++){
+  g_posActive=true;
+  for(int i=-150;i<(scenario>=14?6500:2000) && g_armed;i++){
     nowMs=1000+2*i;
     const float seen=pastZ[(i+256-lag)%64];
     pastZ[(i+256)%64]=z;
@@ -90,8 +94,9 @@ int main(int argc,char**argv){
       baroAltMm=z+.536f*last*last/1000.f;++baroSeq;
     }
     g_thr=i<0?0:533;
-    if(scenario==14 && i>=850)linkAge=(i-850)*2;
-    if(scenario==14 && i>=2150)linkAge=0; // late climb after landing latch
+    if(scenario>=14 && i>=1400)linkAge=(i-1400)*2;
+    if(scenario==14 && i>=4050)linkAge=0; // late climb after landing latch
+    if(scenario==15 && i>=2192){linkAge=(i-2192)%28*2;lastSeq=2+(i-2192)/28;}
     if(scenario==7 && i==265)g_thr=0;
     if(scenario==10 && i>=260)g_thr=380;
     if(scenario==11 && i>=0)still=false;
@@ -110,9 +115,15 @@ int main(int argc,char**argv){
       if(i>0 && i<600)assert(g_thrOutPrev<=last+2);
     }
     if(scenario==8 || scenario==11)assert(!g_thrOutPrev);
-    if(scenario==14 && i>=2100 && g_armed)assert(pilotLink.landing);
-    if(scenario==14 && z>100)assert(g_armed && g_thrOutPrev>=400);
+    if(scenario==14 && i>=3900 && g_armed)assert(pilotLink.landing);
+    if(scenario>=14 && z>100)assert(g_armed && g_thrOutPrev>=400);
+    if(scenario>=14 && i>=1550 && i<3900){
+      assert(g_armed && !pilotLink.landing && z>420 && z<560);
+      assert(pilotLink.holding==(scenario==14 || i<2248));
+    }
     last=g_thrOutPrev;
+    if(scenario>=14 && i>=1400 && i%10==0)
+      fprintf(stderr,"%d,%d,%.2f,%.2f,%d,%d\n",scenario,(i-1400)*2,z,altFiltMm,last,(int)linkStage);
     history[i%64]=last;
     motor+=(history[(i+64-int(delay/2))%64]-motor)*(dt/.050f);
     a=9810.f*(motor*motor/(hover*hover)-1.f)-.4f*v;
@@ -123,7 +134,7 @@ int main(int argc,char**argv){
   printf("%d %.0f %.3f %.0f %d %d %.1f %.1f\n",scenario,hover,bias,delay,takeover,abortAt,peak,z);
   fflush(stdout);
   if(scenario==14)assert(!g_armed && takeover>0 && z<45 && fault==F_LINK);
-  else if(scenario==3)assert(g_armed && takeover>0 && takeover<1200 && fabsf(z-500)<70);
+  else if(scenario==3 || scenario==15)assert(g_armed && takeover>0 && takeover<1200 && fabsf(z-500)<70);
   else assert(!g_armed && fault==(scenario==12?F_BATT:F_LAUNCH) && takeover<0);
 }
 '''
@@ -154,6 +165,10 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run([exe,str(case),'640','0','14'],check=True)
     for hover in ('550','587','680'):
         subprocess.run([exe,'4',hover,'0','14'],check=True)
+    trace='case,ms,true_mm,estimate_mm,throttle,stage\n'
     for hover in ('550','587','640','680'):
-        subprocess.run([exe,'14',hover,'0','14'],check=True)
+        for variant in ('14','15'):
+            p=subprocess.run([exe,variant,hover,'0','14'],check=True,text=True,stderr=subprocess.PIPE)
+            if hover=='587':trace+=p.stderr
+    Path(__file__).with_name('nav5-hold.csv').write_bytes(trace.encode())
     print('PASS stuck, missing, invalid, stop, stale before throttle, constant high, land, motion, low battery, delayed command')

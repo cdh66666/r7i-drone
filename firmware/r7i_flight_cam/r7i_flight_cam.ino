@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc12-nav4-bench"
+#define FW_VER "r7i-v12.40-rc12-nav5-bench"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -283,6 +283,7 @@ static uint32_t touchNearMs=0;   // rc9: require a real near-ground interval bef
 static Contact10 ground10;
 static Launch12 launch12;
 static PilotLink12 pilotLink;
+static volatile uint8_t linkStage=0;
 static float stkRollF=0, stkPitchF=0, stkYawF=0, yawHoldDeg=0;
 static float posEstX=0, posEstY=0, posRefX=0, posRefY=0;
 static volatile bool g_altActive=false, g_posActive=false;
@@ -1013,6 +1014,7 @@ static void disarm(uint32_t fault) {
     bbReason=fault;bbSeq++;bbFrozen=true;
   }
   g_armed = false;
+  linkStage=0;
   ident168=Id170{};  // v12.29: request (g_identEn) persists across disarm so a re-arm retries; cleared by reboot or ident=0
   resetNavigation();
   g_altActive=softLanding=softLandPrev=altKfReady=touchOk=false;
@@ -1367,6 +1369,7 @@ static void controlStep(float dt) {
       g_fault=0; armRamp=0; slewThr=0;
       launch12=Launch12{};
       pilotLink=PilotLink12{};
+      linkStage=0;
       angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
       altFiltMm=0; vzMmS=0; altInt=0; altThrSlew=0; altAzBias=0; altZInt=0; altRefZ=0; altRefV=0; altKfReady=false; touchOk=false; touchProb=0.0f; g_thrOutPrev=0;
       baroZeroPa=baroPa; baroAltMm=0;
@@ -1387,7 +1390,6 @@ static void controlStep(float dt) {
   // The HTTP task may have just timestamped a frame after nowMs was sampled.
   const int32_t signedAge=(int32_t)(nowMs-g_lastStick);
   const int32_t linkAge = g_armed && signedAge>0 ? signedAge : 0;
-  const float linkConf=pilotLink.authority(linkAge);
   if (stopPending || g_armed || g_mode != M_IDLE || otaOpen) { g_bumpCh = -1; g_bumpThr = 0; }
   if (!g_armed && g_mode == M_IDLE && !otaOpen && !stopPending && g_bumpCh >= 0) {
     if ((int32_t)(g_bumpUntil - nowMs) > 0) {
@@ -1474,15 +1476,20 @@ static void controlStep(float dt) {
   DIAG_STAGE(3);
   // ---- v12.8: 5-state continuous KF altitude/terrain observer (IMU + barometer + ToF) ----
   const int cmdRaw = g_thr;
-  const int requested=pilotLink.command(cmdRaw,linkAge,g_altHold,g_altActive);
+  const Range12 rangeFrame=readRange();
+  const uint32_t tofSeq=rangeFrame.seq,tofAt=rangeFrame.at;
+  const uint32_t rangeNow=millis();
+  const bool centered=fabsf(g_stkRoll)<.01f && fabsf(g_stkPitch)<.01f && fabsf(g_stkYaw)<.01f;
+  const bool navOk=g_posHold && g_posActive && rangeFrame.value(rangeNow)>0 &&
+                   rangeNow-tofAt<=100u && flowVerified();
+  const int requested=pilotLink.command(cmdRaw,linkAge,g_altHold,g_altActive,
+    nowMs,lastSeq,centered,navOk,lowBat || autoLowLand);
+  const float linkConf=pilotLink.authority(linkAge);
+  linkStage=pilotLink.landing ? 1+pilotLink.reason : (pilotLink.holding ? 1 : 0);
   if(!cmdRaw && linkAge>=2500){disarm(F_LINK);return;}
   if(pilotLink.landing)g_fault|=F_LINK;
   slewThr=fminf((float)requested, slewThr+dt*480.f);
   int thr = requested<=0 ? 0 : P.idle + (int)(slewThr * (float)(P.mthr - P.idle) / 1000.0f);
-  // Use one coherent distance, status and sequence for this entire control frame.
-  const Range12 rangeFrame=readRange();
-  const uint32_t tofSeq=rangeFrame.seq,tofAt=rangeFrame.at;
-  const uint32_t rangeNow=millis();
   if(!cmdRaw)launch12=Launch12{};
   if(g_altHold && cmdRaw && !launch12.started){
     // Recheck the ground at the first powered command, even after a long
@@ -1991,7 +1998,7 @@ static void controlStep(float dt) {
       const int raw=rangeFrame.mm;
       const bool valid=rangeFrame.status==0 && raw>=0 && raw<4095 && rangeNow-tofAt<=100u;
       r.flags|=uint16_t((valid?raw:4095)<<4);
-    }
+    }else r.flags|=uint16_t(linkStage<<4);
     uint32_t depth=pending164.fetch_add(1)+1;
     if(xQueueSend(bbQ,&r,0)!=pdTRUE){lost164.fetch_add(1);pending164.fetch_sub(1);}
     else if(depth>peak164.load())peak164.store(depth);
@@ -2253,7 +2260,7 @@ let arming=false,practice=false,holding=null,busy=false,polling=false,note='',no
 let lastFrame=performance.now(),zeroAt=-1,zeroTime=0,stopBusy=false,readyAt=0;
 const has=k=>keys.has(k)||[...fingers.values()].includes(k);
 const fresh=()=>performance.now()-at<1500;
-const enabled=()=>practice||!!(owner&&seq>0&&fresh());
+const enabled=()=>practice||!!(owner&&seq>0&&fresh()&&!recovering&&!state?.linkStage);
 const ready=()=>!practice&&!arming&&!owner&&!confirmStop&&zeroAt<0&&fresh()&&good>=4&&state&&state.guard===6&&!state.arm&&state.mode===0&&state.imu&&state.still&&!state.cal&&state.yp>0&&!state.block&&!state.saving&&!state.d.some(Boolean)&&!state.rpm.some(Boolean)&&state.thr===0;
 const zeroReady=()=>!practice&&!arming&&!owner&&!confirmStop&&fresh()&&state?.guard===6&&!state.arm&&!state.mode&&!state.cal&&!state.saving&&!state.d.some(Boolean)&&!state.rpm.some(Boolean)&&zeroAt<0;
 function message(msg,ms=4000){note=msg;noteUntil=performance.now()+ms}
@@ -2337,6 +2344,8 @@ function render(){
   let h='正在连接无人机',detail='请确认已连接热点 R7i-Drone（免密码）',style='';
   if(practice){h='按键练习 · 不发送操控';detail='仪表仍显示实机数据。退出练习后油门清零。';style='practice'}
   else if(confirmStop){h='等待停转回传';detail='若电机仍在转，远离桨盘并安全断电';style='bad'}
+  else if(live&&s.arm&&s.linkStage>=2){h='机载保护降落';detail=['','','等待超时 · 起点定位不可用','定位或测距未恢复','电量不足'][s.linkStage]||'等待触地确认';style='bad'}
+  else if(owner&&(recovering||s?.linkStage===1)){h=live&&s.linkStage===1?'飞控保持悬停目标':'通信中断 · 正在尝试重连';detail=live?'正在确认链路，方向已回中':'暂无新回传，无法确认飞机状态';style='bad'}
   else if(!live){style='bad';if(s)h='失去回传 · 飞行状态未知'}
   else if(owner){h=landing?'降落中 · 等待飞控确认':seq?'已解锁':'正在核对零油门';detail=s.sat?'输出受限，减小指令幅度':'点 Enter 起飞(50cm) · WASD 前后左右 · ↑↓ 调高 · Q/E或←→ 偏航 · L 降落 · 空格急停';style='flying'}
   else if(arming){h='正在申请控制权';detail='保持零油门'}
@@ -2355,7 +2364,7 @@ function render(){
   text('practice',practice?'退出练习':'练习按键');$('zero').disabled=!zeroReady();
   buttons.forEach(b=>{b.disabled=!control;b.classList.toggle('down',control&&has(b.dataset.key))});
   $('takeoff').disabled=!control||airborne;
-  $('land').disabled=!control||!airborne||landing;
+  $('land').disabled=!(owner||practice)||!airborne||landing;
   text('throttle',airborne?(landing?'降落':Math.round(targetCm)):'0');
   $('fill').style.height=(airborne?Math.min(100,targetCm/90*100):0)+'%';
   const curCm=live&&s.altEst>0?(s.altEst/10).toFixed(0)+' cm':(live&&s.tof>0?(s.tof/10).toFixed(0)+' cm':'—');
@@ -2431,7 +2440,7 @@ function cancelHold(){
 // Releasing an interface is never a command to cut thrust.
 function releaseConsole(reason){
   ++gen;cancelHold();clear();owner=0;seq=0;arming=false;practice=false;busy=false;good=0;tickRetry=0;
-  stkR=stkP=stkY=0;urgentSend=false;
+  stkR=stkP=stkY=0;urgentSend=false;recovering=false;probeCount=0;
   message(reason);render();
 }
 function emergencyStop(reason,source){
@@ -2460,6 +2469,38 @@ async function arm(){
 }
 let pumpCtl=null,urgentSend=false,lastFullAt=0,tickRetry=0,stateBusy=false;
 let stkR=0,stkP=0,stkY=0;
+let recovering=false,probeCount=0,probeAt=0;
+function suspendPilot(){
+  recovering=true;probeCount=0;urgentSend=false;
+  keys.clear();fingers.clear();stkR=stkP=stkY=0;
+}
+// Probe with read-only state requests. Never send the cached stick vector to
+// learn whether a socket has recovered. Only resume this boot and command stream.
+async function probePilot(mine,start){
+  if(document.hidden||!document.hasFocus()||stateBusy)return false;
+  const fs=await api('state',null,240);
+  if(mine!==gen)return false;
+  if(!fs||fs.boot!==state.boot||fs.guard!==6||fs.arm!==1||!Number.isInteger(fs.ack)||
+      (fs.ack!==seq&&fs.ack!==seq+1)){
+    releaseConsole('原控制会话已结束，等待状态确认');return false
+  }
+  const now=performance.now();
+  if(!Number.isInteger(fs.tick)||((fs.tick-state.tick)|0)<=0||
+     now-start>160||document.hidden||!document.hasFocus()){
+    probeCount=0;return false
+  }
+  state=fs;seq=fs.ack;at=now;
+  if(fs.linkStage>=2){releaseConsole('飞控已接管降落');return false}
+  probeCount=now-probeAt<=200?probeCount+1:1;probeAt=now;
+  if(probeCount<3||now-ackAt>=5000)return false;
+  if(!landing){
+    if(!Number.isInteger(fs.thr)||fs.thr<0||fs.thr>1000)return false;
+    throttle=fs.thr;airborne=throttle>0;
+    if(throttle>0&&throttle<420){landing=true;landAt=now}
+    if(throttle>=420)targetCm=Math.max(15,Math.min(90,12+(throttle-420)*188/560));
+  }
+  return true;
+}
 function rampStick(cur,tgt,dt){
   const rate=Math.abs(tgt)>Math.abs(cur)?4.5:9.0;
   const step=rate*dt;
@@ -2468,36 +2509,44 @@ function rampStick(cur,tgt,dt){
 }
 async function pump(){
   if(!owner||busy)return;
-  const start=performance.now(),mine=gen,next=seq+1,first=seq===0;
-  if(start-ackAt>=2500){releaseConsole('回传超时，等待机载失联保护和状态确认');return}
-  if(document.hidden || start-ackAt>900){
-    if(!airborne&&!inAirNow()){releaseConsole('未确认控制，等待飞控状态');return}
-    doLand();
+  const start=performance.now(),mine=gen;
+  if(start-ackAt>=5000){releaseConsole('重连超时，请核对机载保护状态');return}
+  if(!recovering&&(document.hidden||!document.hasFocus()||start-ackAt>=300))suspendPilot();
+  if(recovering){
+    busy=true;
+    try{if(!await probePilot(mine,start))return}
+    catch(e){if(mine===gen)probeCount=0;return}
+    finally{if(mine===gen)busy=false}
+    if(mine!==gen)return;
   }
-  const neutral=first||landing;
+  const next=seq+1,first=seq===0;
+  const neutral=first||landing||recovering||state?.linkStage===1;
   const rVal=neutral?0:Math.round(stkR*100)/100,pVal=neutral?0:Math.round(stkP*100)/100,yVal=neutral?0:Math.round(stkY*100)/100;
   const cmd={lease:owner,seq:next,tick:state.tick,thr:first?0:Math.round(throttle),r:rVal,p:pVal,y:yVal};
   busy=true;
   const ctl=new AbortController();pumpCtl=ctl;
   try{
-    const s=await api('stick',cmd,900,ctl);
+    const s=await api('stick',cmd,290,ctl);
     if(mine!==gen)return;
     if(!s||!s.ok||!s.arm){
-      if(s&&s.ok===0&&s.arm===1&&Number.isInteger(s.tick)&&state&&++tickRetry<=3){
-        state.tick=s.tick;
-        if(s.seq===next)seq=next;
-        urgentSend=true;return
-      }
-      releaseConsole(s?.arm===0?'飞控已上锁':'指令未确认，等待飞控状态');return
+      if(s?.arm===0)releaseConsole('飞控已上锁');
+      else suspendPilot();
+      return
     }
     tickRetry=0;
     // v12.17: light ack {ok,seq,tick,arm,altEst,tof,f,vb}; never block /api/stick waiting on /api/state
-    seq=next;const now=performance.now();ackAt=at=now;rtt=Math.round(now-start);good=Math.min(good+1,20);
-    if(state){state.td=s.td;state.arm=s.arm;state.altEst=s.altEst;state.tof=s.tof;state.f=s.f;state.tick=s.tick;if(s.vb)state.vb=s.vb;}
+    const now=performance.now();
+    if(s.seq!==next||!Number.isInteger(s.tick)||now-start>=300||document.hidden||!document.hasFocus()){
+      suspendPilot();return
+    }
+    seq=next;ackAt=at=now;rtt=Math.round(now-start);good=Math.min(good+1,20);
+    if(state){state.linkStage=s.linkStage;state.td=s.td;state.arm=s.arm;state.altEst=s.altEst;state.tof=s.tof;state.f=s.f;state.tick=s.tick;if(s.vb)state.vb=s.vb;}
+    if(s.linkStage>=2){releaseConsole('飞控已接管降落');return}
+    if(recovering){recovering=false;probeCount=0}
     if(!stateBusy&&now-lastFullAt>600){lastFullAt=now;stateBusy=true;
       api('state',null,350).then(fs=>{if(mine===gen&&fs&&fs.guard===6&&fs.arm&&state&&((fs.tick-state.tick)|0)>=0){state=fs;at=performance.now();}}).catch(()=>{}).finally(()=>{stateBusy=false;});
     }
-  }catch(e){if(mine===gen&&!urgentSend)message('心跳重试中… '+e.message,500)}
+  }catch(e){if(mine===gen&&!urgentSend)suspendPilot()}
   finally{if(mine===gen){busy=false;pumpCtl=null;render();if(urgentSend){urgentSend=false;pump()}}}
 }
 $('arm').addEventListener('pointerdown',e=>{
@@ -2556,7 +2605,7 @@ addEventListener('keydown',e=>{
     }
     return;
   }
-  if((e.code==='KeyL')&&!e.repeat){if(enabled()&&(inAirNow()||airborne)){e.preventDefault();if(!landing)doLand();}return}
+  if((e.code==='KeyL')&&!e.repeat){if((owner||practice)&&(inAirNow()||airborne)){e.preventDefault();if(!landing)doLand();}return}
   if(!directions.includes(e.code)&&e.code!=='ArrowLeft'&&e.code!=='ArrowRight'||e.metaKey||e.altKey||e.ctrlKey)return;
   e.preventDefault();if(enabled()&&!e.repeat){keys.add(e.code);if(owner)urgentSend=true;}
 },true);
@@ -2568,7 +2617,7 @@ addEventListener('keyup',e=>{
   }
   if(keys.delete(e.code)&&owner)urgentSend=true;
 },true);
-function leave(){spaceDown=false;if(owner&&(inAirNow()||airborne)){doLand();message('页面失焦，已请求降落')}else if(owner||arming||holding||practice)releaseConsole('已退出控制');else clear()}
+function leave(){spaceDown=false;if(owner&&(inAirNow()||airborne))suspendPilot();else if(owner||arming||holding||practice)releaseConsole('已退出控制');else clear()}
 addEventListener('blur',leave);addEventListener('pagehide',leave);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();else poll()});
 document.addEventListener('contextmenu',e=>e.preventDefault());
@@ -2719,7 +2768,9 @@ async function archPullFlight(key){
   if(!rows.length)throw Error('黑匣子为空');
   const cf=/\bcurFlight=(\d+)\b/.exec(head),rs=/\breason=(\d+)\b/.exec(head);
   const wantF=cf?parseInt(cf[1],10):null;
-  const kept=wantF===null?rows:rows.filter(ln=>parseInt(ln.slice(ln.lastIndexOf(',')+1),10)===wantF);
+  const flightColumn=cols.split(',').indexOf('flight');
+  if(wantF!==null&&flightColumn<0)throw Error('黑匣子缺少 flight 列');
+  const kept=wantF===null?rows:rows.filter(ln=>Number(ln.split(',')[flightColumn])===wantF);
   if(!kept.length)return 'aborted';
   const ms0=parseInt(kept[0].split(',')[0],10)||0,ms1=parseInt(kept[kept.length-1].split(',')[0],10)||0;
   const rec={key:key,boot:parseInt(parts[0],10)||0,seq:wantSeq,t:Date.now(),n:kept.length,total:total,reason:rs?parseInt(rs[1],10):0,flight:wantF,col0:ms0,durMs:Math.max(0,ms1-ms0),head:head,cols:cols,csv:kept.join('\n')};
@@ -2907,26 +2958,28 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
   static const char* _PART = "\r\n--r7iframe\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
   httpd_resp_set_type(req, _CT);
 
-  float pressure=0.0f;
+  VideoBudget12 video;
   char hdr[96];
   while (!otaOpen) {
     const uint32_t fStart = millis();
+    const unsigned period=video.period(g_armed,fStart-g_lastStick,linkStage!=0);
+    if(!period){vTaskDelay(pdMS_TO_TICKS(40));continue;}
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+    // Capture can block. Do not enqueue a frame after a new control gap.
+    if(!video.period(g_armed,millis()-g_lastStick,linkStage!=0)){
+      esp_camera_fb_return(fb);continue;
+    }
     int hlen = snprintf(hdr, sizeof(hdr), _PART, (unsigned)fb->len);
     esp_err_t res = httpd_resp_send_chunk(req, hdr, hlen);
     if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
     esp_camera_fb_return(fb);
     const uint32_t spent = (uint32_t)(millis() - fStart);
     if (res != ESP_OK) break;
-    // Keep video live. Smoothly yield airtime on backpressure or late stick arrivals.
-    const uint32_t last=g_lastStick;
-    const float age=g_armed ? float(uint32_t(millis()-last)) : 0.0f;
-    const float a=age/110.0f, b=spent/55.0f;
-    const float load=1.0f-1.0f/((1.0f+a*a)*(1.0f+b*b));
-    pressure+=0.3f*(load-pressure);
-    const float period=66.7f+210.0f*pressure;
-    vTaskDelay(pdMS_TO_TICKS((uint32_t)fmaxf(8.0f+30.0f*pressure,period-spent)));
+    video.sent(millis(),spent);
+    const unsigned next=video.period(g_armed,millis()-g_lastStick,linkStage!=0);
+    const unsigned interval=next>period?next:period;
+    vTaskDelay(pdMS_TO_TICKS(interval>spent+10u ? interval-spent : 10u));
     g_camFrames++;
   }
   return ESP_OK;
@@ -2936,6 +2989,7 @@ static void startCamStreamServer() {
   if (g_camHttpd) return;
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.server_port = 81;
+  cfg.send_wait_timeout = 1;
   cfg.ctrl_port = 32769;
   cfg.core_id = 0;
   cfg.task_priority = 2;
@@ -3009,6 +3063,12 @@ static void buildStateJson(char* j, size_t n) {
            digitalRead(PIN_PGOOD),imuPresent?1:0,escQuiet?1:0,escWaking?1:0,
            g_altHold?1:0,g_posHold?1:0,g_altActive?1:0,g_posActive?1:0,
            hasBaro?(int)lrintf(baroAltMm):-9999,(int)lrintf(altFiltMm),(int)esp_reset_reason(),(double)posEstX,(double)posEstY,(int)g_lowBatSt,(int)g_autoLandSt,(int)g_autoLandEn,(unsigned)g_longStage,(unsigned long)g_longCnt,(unsigned long)g_wakeLongCnt,(int)ident168.info(),(int)ident168.reason,(int)((ident168.state==1||ident168.state==2)?((millis()-ident168.start)/1000u):0),((millis()-lastBbpAt)<4000u)?1:0);
+  if(n>=1280 && g_armed){
+    size_t len=strlen(j);
+    if(len && j[len-1]=='}' && n-len>=64)
+      snprintf(j+len-1,n-len+1,",\"linkStage\":%d,\"stickMs\":%lu}",
+               (int)linkStage,(unsigned long)(millis()-g_lastStick));
+  }
   // Diagnostics only on the larger HTTP and WS buffers. Keep the UDP wire format.
   if(n>=1280 && !g_armed){
     const size_t len=strlen(j);
@@ -3350,9 +3410,9 @@ static void handleStick() {
   }
   // v12.17: lightweight stick ack includes vb so /api/stick never blocks waiting on /api/state
   char ack[192];
-  snprintf(ack, sizeof(ack), "{\"ok\":1,\"seq\":%lu,\"tick\":%lu,\"arm\":%d,\"altEst\":%d,\"tof\":%d,\"f\":%lu,\"vb\":%u,\"td\":%d}",
+  snprintf(ack, sizeof(ack), "{\"ok\":1,\"seq\":%lu,\"tick\":%lu,\"arm\":%d,\"altEst\":%d,\"tof\":%d,\"f\":%lu,\"vb\":%u,\"td\":%d,\"linkStage\":%d}",
            (unsigned long)lastSeq, (unsigned long)millis(), g_armed ? 1 : 0, (int)lrintf(altFiltMm),
-           (int)rangeValue(millis()), (unsigned long)g_fault, (unsigned)vbatMv, (int)(altKfReady && touchOk && softLanding && !g_altActive));
+           (int)rangeValue(millis()), (unsigned long)g_fault, (unsigned)vbatMv, (int)(altKfReady && touchOk && softLanding && !g_altActive),(int)linkStage);
   sendJson(ack);
 }
 struct __attribute__((packed)) PilotPacket {
@@ -3427,9 +3487,9 @@ static esp_err_t wsHandler(httpd_req_t* req){
     const bool ok = applyStick(id, seq, tick, (uint32_t)(thr < 0 ? 0 : (thr > 1000 ? 1000 : thr)),
                                constrain(rr,-1.f,1.f), constrain(pp,-1.f,1.f), constrain(yy,-1.f,1.f));
     char ack[192];
-    snprintf(ack, sizeof(ack), "{\"ok\":%d,\"req\":%u,\"seq\":%lu,\"tick\":%lu,\"arm\":%d,\"altEst\":%d,\"tof\":%d,\"f\":%lu,\"td\":%d}",
+    snprintf(ack, sizeof(ack), "{\"ok\":%d,\"req\":%u,\"seq\":%lu,\"tick\":%lu,\"arm\":%d,\"altEst\":%d,\"tof\":%d,\"f\":%lu,\"td\":%d,\"linkStage\":%d}",
       ok ? 1 : 0, seq, (unsigned long)lastSeq, (unsigned long)millis(), g_armed ? 1 : 0, (int)lrintf(altFiltMm),
-      (int)rangeValue(millis()), (unsigned long)g_fault, (int)(altKfReady && touchOk && softLanding && !g_altActive));
+      (int)rangeValue(millis()), (unsigned long)g_fault, (int)(altKfReady && touchOk && softLanding && !g_altActive),(int)linkStage);
     return wsSendText(req, ack, strlen(ack));
   }
   snprintf(j, sizeof(j), "{\"ok\":0}");
