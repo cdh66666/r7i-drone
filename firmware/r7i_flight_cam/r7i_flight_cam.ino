@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc12-nav1"
+#define FW_VER "r7i-v12.40-rc12-nav2"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -689,8 +689,8 @@ static void periphProbe() {
 static VL53L1X ranger;
 static Bitcraze_PMW3901 optical(PIN_FLOW_CS);
 static bool hasRanger=false, hasFlow=false, hasBaro=false;
-static volatile int16_t tofMm=-1,flowX=0,flowY=0;
-static volatile uint8_t tofStatus=255,flowQuality=0;
+static volatile int16_t flowX=0,flowY=0;
+static volatile uint8_t flowQuality=0;
 // Safety interlocks only. Never stop motors on flow quality loss.
 static volatile uint32_t flowSampleMs=0;
 static portMUX_TYPE bbFlowMux=portMUX_INITIALIZER_UNLOCKED;
@@ -713,7 +713,15 @@ static bool flowVerified(){
   return hasFlow && last!=0 && uint32_t(millis()-last)<=FlowFrame12::maxAgeMs &&
          flowQuality>=FlowFrame12::minQuality && flowEvidence>=0.5f;
 }
-static volatile uint32_t tofAt=0,tofSeq=0,flowSeq=0,baroSeq=0,baroAt=0;
+static volatile uint32_t flowSeq=0,baroSeq=0,baroAt=0;
+static portMUX_TYPE rangeMux=portMUX_INITIALIZER_UNLOCKED;
+static Range12 latestRange;
+static Range12 readRange(){
+  portENTER_CRITICAL(&rangeMux);
+  const Range12 frame=latestRange;
+  portEXIT_CRITICAL(&rangeMux);
+  return frame;
+}
 static volatile float baroPa=101325.0f, baroZeroPa=101325.0f, baroAltMm=0.0f;
 static int32_t bC0=0,bC1=0,bC00=0,bC10=0,bC01=0,bC11=0,bC20=0,bC21=0,bC30=0;
 static int32_t signExt(uint32_t v, int bits) {
@@ -770,14 +778,13 @@ static void baroRead(uint32_t now) {
   ++baroSeq;
 }
 static int rangeValue(uint32_t now) {
-  return (tofStatus==0 && now-tofAt<250 && tofMm>=15 && tofMm<=1300) ? tofMm : -1;   // Short mode 0-1.3 m; above that the altitude KF carries on IMU+baro
+  return readRange().value(now);
 }
 // Only for the two pre-arm checks. A missing initial height must not cause
 // takeoff to start on manual throttle before the altitude estimator is seeded.
 static bool takeoffRangeReady(uint32_t now){
   if(!g_altHold)return true;
-  const int mm=rangeValue(now);
-  return hasRanger && tofSeq!=0 && now-tofAt<=100u && mm>0 && mm<90;
+  return hasRanger && readRange().groundReady(now);
 }
 static void initMeasurements(){
   if(periph&2) hasBaro=baroInit();
@@ -801,8 +808,11 @@ static void pollMeasurements(){
     nextRange=now+10;
     if(ranger.dataReady() && !ranger.last_status){
       const int mm=ranger.read(false);
-      tofStatus=ranger.last_status ? 255 : (uint8_t)ranger.ranging_data.range_status;
-      tofMm=mm; tofAt=now; ++tofSeq;
+      const uint8_t status=ranger.last_status ? 255 : (uint8_t)ranger.ranging_data.range_status;
+      const uint32_t stamp=millis();
+      portENTER_CRITICAL(&rangeMux);
+      latestRange={mm,status,stamp,latestRange.seq+1u};
+      portEXIT_CRITICAL(&rangeMux);
     }
   }
   if(hasFlow && (int32_t)(now-nextFlow)>=0){
@@ -1444,7 +1454,10 @@ static void controlStep(float dt) {
   const int requested = g_armed ? (int)lrintf((float)cmdRaw * linkConf) : cmdRaw;   // v12.10 link fade
   slewThr=fminf((float)requested, slewThr+dt*480.f);
   int thr = requested<=0 ? 0 : P.idle + (int)(slewThr * (float)(P.mthr - P.idle) / 1000.0f);
-  const int rngNow = rangeValue(nowMs);
+  // Use one coherent distance, status and sequence for this entire control frame.
+  const Range12 rangeFrame=readRange();
+  const uint32_t tofSeq=rangeFrame.seq,tofAt=rangeFrame.at;
+  const int rngNow = rangeFrame.value(millis());
   const float rCos = cosf(constrain(rollF,-35.f,35.f)/R2D) * cosf(constrain(pitchF,-35.f,35.f)/R2D);
   const float azWorld = (g_az * fmaxf(0.75f, rCos) - 1.0f) * 9810.0f;
   const float yawRel = g_yaw;   // heading relative to takeoff heading
@@ -1759,7 +1772,7 @@ static void controlStep(float dt) {
   // and only runs while airborne with every guard satisfied. Any guard failure latches until disarm.
   const bool rec169 = bbReady && !bbFrozen && lost164.load()==0;
   const int req169 = (g_identEn && g_identAxis && rec169) ? g_identAxis : 0;
-  const int rng169 = rangeValue(ts168);
+  const int rng169 = rangeFrame.value(ts168);
   Guard168 guard={flowVerified(),bool(g_altActive),bool(g_posActive),
     bool(softLanding||autoLowLand||touchedDown),bool(g_fault||!imuOK),bool(stopPending),
     linkAge>=0 && linkAge<=500,g_thr>=420,
@@ -1867,7 +1880,7 @@ static void controlStep(float dt) {
     r.oY = (int16_t)(oY * k); r.az = (int16_t)(g_az * 1000); r.yaw = (int16_t)(yawF * 10); r.spY = (int16_t)lrintf(spY * 10);
     r.itY=lrintf(pidY.it*10); r.vb=vbatMv; r.cmd=requested;
     r.age=(uint16_t)(millis()-g_lastStick); r.seq=lastSeq;
-    r.rangeMm=rangeValue(nowMs); r.rangeSeq=tofSeq;
+    r.rangeMm=rngNow; r.rangeSeq=tofSeq;
     r.imuUs=imuReadUs;
     memcpy(r.raw,imuRaw,sizeof imuRaw);
     r.dx=sample.x; r.dy=sample.y; r.flowSeq=sample.seq;
@@ -2219,6 +2232,15 @@ function accept(s,start){
   if(zeroAt>=0&&s.zeroAt!==zeroAt&&s.imu&&s.still){zeroAt=-1;message('零偏已重新校准')}
   if(zeroAt>=0&&now-zeroTime>8000){zeroAt=-1;message('校准尚未通过，请检查振动和 IMU')}
 }
+function groundChecks(s){
+  if(s.tofRaw===undefined)return '';
+  let z=!s.rn?'测距未采样':s.tofAge>100?'测距过期 '+s.tofAge+' ms':
+    s.rs!==0?'测距状态 '+s.rs:s.tofRaw<15?'测距过近 '+s.tofRaw+' mm':
+    s.tofRaw>=90?'测距超出起飞范围 '+s.tofRaw+' mm':'测距 '+s.tofRaw+' mm';
+  let q=!s.fn?'光流未采样':s.flowAge>40?'光流过期 '+s.flowAge+' ms':
+    s.fq<25?'光流偏低 Q '+s.fq:s.flowOk?'光流 Q '+s.fq:'光流未连续 Q '+s.fq;
+  return z+'  ·  '+q;
+}
 function render(){
   const s=state,live=fresh()&&s,control=enabled(),now=performance.now();
   {const bn=$("idban");if(bn){let m="";if(live&&s&&s.idx!==undefined){const st=s.idx&3,rs=(s.idx>>2)&15,sec=s.idt|0;if(st==1)m="⏳ 测试准备中 "+sec+"s（保持悬停不动）";else if(st==2)m="▶ 测试激励中 "+sec+" / 34 s（保持不动）";else if(st==3&&rs==10)m="✅ 测试完成！可以降落";else if(st==3)m="⛔ 测试已中止（原因 "+rs+"）→ 落地、上锁、再解锁重来";}if(m){bn.style.display="block";bn.textContent=m}else bn.style.display="none";}}
@@ -2233,7 +2255,7 @@ function render(){
   else if(s.arm){h='其他页面正在操控';detail='本页只读，仍可急停';style='bad'}
   else if(s.saving){h='正在保存黑匣子';detail='保持供电，保存完成后可继续'}
   else if(zeroAt>=0||s.cal){h='正在重校陀螺仪';detail='请水平放稳，等待零偏更新'}
-  else if(s.block){h=s.block;detail='已锁定 · 条件满足后自动重新检查'}
+  else if(s.block){h=s.block;detail='已锁定 · '+(groundChecks(s)||'条件满足后自动重新检查')}
   else if(ready()){h=s.quiet?'已静音就绪 · 长按解锁':'自检通过 · 已锁定';detail='确认桨盘周围无人，直接长按解锁 1 秒（静音态自动唤醒）。';style='ok'}
   else {h='正在检查通信';detail='等待连续低延迟回传 '+Math.min(good,4)+' / 4'}
   if(noteUntil>now&&!practice&&!confirmStop&&!owner)detail=note;
@@ -2262,7 +2284,7 @@ function render(){
   text('bb',live?(s.saving?'保存中':s.frames?(s.saved?'已保存 ':'')+s.frames+' 帧':'等待记录'):'—');
   text('mode',practice?'离线按键练习':(live&&s.altOn&&s.posOn?'光流定点 + 串级定高':live&&s.altOn?'纯水平悬停 · 串级定高':'自稳 · 手动油门'));
   // v11.0 sensor deck (all values from /api/state; rtt measured locally by fetch round-trip)
-  text('dkAlt',live?((s.altEst!==undefined?s.altEst:'—')+' / '+(s.tof>0?s.tof:'—')+' mm'):'—');
+  text('dkAlt',live?((s.altEst!==undefined?s.altEst:'—')+' / '+(s.tof>0?s.tof:s.rn&&s.tofRaw!==undefined?'无效 ('+s.tofRaw+')':'—')+' mm'):'—');
   text('dkFlow',live&&s.fn>0?(s.fx+' / '+s.fy+' / '+s.fq):'—');
   text('dkAtt',live?(s.roll.toFixed(1)+' / '+s.pitch.toFixed(1)+' / '+s.yaw.toFixed(0)+'°'):'—');
   text('dkPow',live?((s.vb/1000).toFixed(2)+'V / '+s.thr):'—');
@@ -2852,6 +2874,8 @@ static bool canArm(String& why);
 static void buildStateJson(char* j, size_t n) {
   String reason;
   if (!g_armed) canArm(reason);
+  const Range12 rangeFrame=readRange();
+  const uint32_t sampled=millis();
   snprintf(j, n,
            "{\"ver\":\"" FW_VER "\",\"vb\":%lu,\"arm\":%d,\"mode\":%d,\"thr\":%d,\"sp\":%d,"
            "\"d\":[%d,%d,%d,%d],"
@@ -2875,12 +2899,21 @@ static void buildStateJson(char* j, size_t n) {
            (unsigned long)g_tlmOk[0], (unsigned long)g_tlmOk[1], (unsigned long)g_tlmOk[2], (unsigned long)g_tlmOk[3],
            (unsigned long)g_tlmMiss[0], (unsigned long)g_tlmMiss[1], (unsigned long)g_tlmMiss[2], (unsigned long)g_tlmMiss[3], gyroReady(millis())?1:0, reason.c_str(),
            (unsigned long)bootId,(unsigned long)millis(),(unsigned long)armChallenge,(unsigned long)lastSeq,(double)P.yp,mixLimited?1:0,
-           rangeValue(millis()),tofStatus,(unsigned long)tofSeq,flowX,flowY,(unsigned long)flowSeq,flowQuality,
+           rangeFrame.value(sampled),(unsigned)rangeFrame.status,(unsigned long)rangeFrame.seq,flowX,flowY,(unsigned long)flowSeq,flowQuality,
            (unsigned long)bbSeq,(int)bbCount,(unsigned long)bbReason,(unsigned long)i2cFail,(unsigned long)g_zeroMs,
            calibrating?1:0,(unsigned long)calTries,(unsigned long)maxPeriod,(unsigned long)longPeriods,
            digitalRead(PIN_PGOOD),imuPresent?1:0,escQuiet?1:0,escWaking?1:0,
            g_altHold?1:0,g_posHold?1:0,g_altActive?1:0,g_posActive?1:0,
            hasBaro?(int)lrintf(baroAltMm):-9999,(int)lrintf(altFiltMm),(int)esp_reset_reason(),(double)posEstX,(double)posEstY,(int)g_lowBatSt,(int)g_autoLandSt,(int)g_autoLandEn,(unsigned)g_longStage,(unsigned long)g_longCnt,(unsigned long)g_wakeLongCnt,(int)ident168.info(),(int)ident168.reason,(int)((ident168.state==1||ident168.state==2)?((millis()-ident168.start)/1000u):0),((millis()-lastBbpAt)<4000u)?1:0);
+  // Diagnostics only on the larger HTTP and WS buffers. Keep the UDP wire format.
+  if(n>=1280 && !g_armed){
+    const size_t len=strlen(j);
+    if(len && j[len-1]=='}' && n-len>=100){
+      snprintf(j+len-1,n-len+1,",\"tofRaw\":%d,\"tofAge\":%lu,\"flowAge\":%lu,\"flowOk\":%d}",
+        rangeFrame.mm,(unsigned long)(sampled-rangeFrame.at),
+        (unsigned long)(millis()-flowSampleMs),flowVerified()?1:0);
+    }
+  }
 }
 
 static void buildParamsJson(char* j, size_t n) {
@@ -2906,7 +2939,7 @@ static void buildParamsJson(char* j, size_t n) {
 static void handleState() {
   // Extend only HTTP state; UDP and WebSocket packet sizes stay unchanged.
   { const uint32_t gn=millis(); if (g_lastGAt) { const uint32_t gap=gn-g_lastGAt; g_gGap=(uint16_t)constrain((float)gap,0.0f,2000.0f); } g_lastGAt=gn; }
-  char j[1280];
+  char j[1400];
   buildStateJson(j, sizeof(j));
   const size_t len = strlen(j);
   if (!len || j[len-1] != '}') { server.send(500,"text/plain","state truncated"); return; }

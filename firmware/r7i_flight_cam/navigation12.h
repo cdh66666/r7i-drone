@@ -2,6 +2,18 @@
 #include <stdint.h>
 #include "sensor11.h"
 
+struct Range12 {
+  int mm=-1;
+  uint8_t status=255;
+  uint32_t at=0,seq=0;
+  int value(uint32_t now)const{
+    return status==0 && now-at<250u && mm>=15 && mm<=1300 ? mm : -1;
+  }
+  bool groundReady(uint32_t now)const{
+    return seq && now-at<=100u && value(now)>0 && mm<90;
+  }
+};
+
 // Velocity reference in earth axes. Release only the part of the old command
 // that has disappeared along its previous direction. Never brake a new push.
 struct Release12 {

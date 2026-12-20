@@ -1,8 +1,12 @@
 # R7i 主控源码与调试记录
 
+## rc12-nav2 · 2026-12-20 已烧录并读回
+
+[当前源码](r7i_flight_cam/r7i_flight_cam.ino) · [地面测距诊断](../docs/validation/rc12-nav2.md)。下视距离、时间戳、状态、序号改为整帧读取。飞行台同时显示测距与光流检查结果。电机未解锁。起飞前测距持续低于门槛，等待独立距离核对。
+
 ## rc12-nav1 · 2026-12-20 已烧录并读回
 
-[实机升级记录](../docs/validation/rc12-nav1.md) · [当前源码](r7i_flight_cam/r7i_flight_cam.ino)。升级前读回 rc10-test3，已归档两次机载记录。新版本保留 test3 的触地和低压保护，增加起飞前测距检查。重启后未解锁，未实飞。
+[实机升级记录](../docs/validation/rc12-nav1.md) · [nav1 源码](https://github.com/cdh66666/r7i-drone/tree/efb47c9/firmware/r7i_flight_cam)。升级前读回 rc10-test3，已归档两次机载记录。新版本保留 test3 的触地和低压保护，增加起飞前测距检查。重启后未解锁，未实飞。
 
 ## rc12-nav · 2026-12-20 水平导航候选
 

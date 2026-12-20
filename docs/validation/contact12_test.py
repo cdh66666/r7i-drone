@@ -7,13 +7,22 @@ source = r'''
 #include <cassert>
 #include <cstdio>
 #include "contact10.h"
+#include "navigation12.h"
 bool hasRanger=true,g_altHold=true;
 uint32_t tofAt=1000,tofSeq=1;
-int tofStatus=0,tofMm=26;
+uint8_t tofStatus=0;
+int tofMm=26;
+Range12 readRange(){return {tofMm,tofStatus,tofAt,tofSeq};}
 ''' + block('static int rangeValue(', 'static void initMeasurements(') + r'''
 int main(){
   assert(takeoffRangeReady(1100));
   assert(!takeoffRangeReady(1101));
+  assert(rangeValue(1249)==26 && rangeValue(1250)==-1);
+  assert(rangeValue(999)==-1);
+  for(int raw:{0,14,1301,65535}){
+    Range12 frame{raw,0,1000,55};
+    assert(frame.mm==raw && frame.value(1020)==-1 && !frame.groundReady(1020));
+  }
   for(int mm:{-1,0,14,15,26,89,90,500,1301}){
     tofMm=mm;
     assert(takeoffRangeReady(1050)==(mm>=15 && mm<90));

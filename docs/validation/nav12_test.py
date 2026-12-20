@@ -25,7 +25,7 @@ const float PI_F=3.14159265f;
 bool hasFlow=true;
 uint8_t flowQuality=0;
 uint32_t flowSampleMs=0;
-''' + block('static volatile float flowEvidence','static volatile uint32_t tofAt') + r'''
+''' + block('static volatile float flowEvidence','static volatile uint32_t flowSeq') + r'''
 void readiness(){
   now=1000;
   for(int q:{8,24,25}){
