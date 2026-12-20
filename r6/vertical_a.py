@@ -23,10 +23,17 @@ def couple(patch):
     patch('   posEstX=fx.pos;','   fx.pos+=leadStick;posEstX=fx.pos+track;')
     patch('#include "drive.hpp"','#define PLAN_A\n#include "drive.hpp"')
     patch('    Fusion4 fx,fy;', '''    Fusion4 fx,fy;
+    if(version&65536){
+      fx.predictive=fy.predictive=true;
+      for(auto &s:body.servo){
+        s.wn=p4.inner;s.damping=p4.damp;s.boost=p4.rate;
+      }
+    }
     if(version&32768)for(auto axis:{&fx,&fy}){
       axis->level=true;axis->trimTime=trimTime;axis->fastPart=fastPart;
       axis->brake=brake;axis->follow=follow;
     }
+    static FILE *rollFile=getenv("R6_RECORD_ROLL") ? fopen(getenv("R6_RECORD_ROLL"),"wb") : nullptr;
     double rollLP=0,sway=0,post=0,stopErr=0,postV=0;
     mt19937 zr(seedValue+419);
     normal_distribution<double> zn;
@@ -50,6 +57,7 @@ def couple(patch):
    angles+=X.a*X.a+Y.a*Y.a;
    rollLP+=dt3/(.53+dt3)*(X.a-rollLP);
    sway+=pow(X.a-rollLP,2);
+   if(rollFile)fwrite(&X.a,sizeof(double),1,rollFile);
    if((i>2500&&i<=3250)||(i>5500&&i<=6250)){
      post+=2*abs(X.v);
      stopErr+=abs(X.x-track)*1000/1500;

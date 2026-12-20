@@ -23,7 +23,7 @@ struct Params4{
 } p4;
 struct Fusion4 {
 #ifdef PLAN_A
- bool level=false;
+ bool level=false,predictive=false;
  double trimLP=0,feed=0,stickPrev=0,refAcc=0;
  double trimTime=.09,fastPart=.5,brake=.8,follow=.9;
  void reference(double stick){
@@ -128,6 +128,9 @@ struct Fusion4 {
 #endif
     gy+=dt3/(.018+dt3)*(gyro-gy);
     double u=tilt+p.inner*(target-tilt)-p.damp*gyro-p.rate*(gyro-gy);
+#ifdef PLAN_A
+    if(predictive)u=target;
+#endif
     double authority=clamp((.22-age)/.12,0.,1.);
     cmd+=clamp(clamp(u*authority,-11.,11.)-cmd,-p.slew*dt3,p.slew*dt3);
     return cmd;

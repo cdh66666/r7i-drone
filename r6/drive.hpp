@@ -55,8 +55,27 @@ struct RotorPlant {
     X.x+=dt3*X.v;Y.x+=dt3*Y.v;
   }
   struct Servo{
+    // A3: model the nominal motor path using issued commands only.
+    double wn=0,damping=0,boost=0,queue[7]={},motor=0;
+    int cursor=0;
+    double predict(double tilt,double rate,double ref){
+      constexpr double alpha=.0392105608476768; // 1-exp(-2ms/50ms)
+      double acc=motor;
+      for(int j=0;j<7;j++){
+        acc+=alpha*(queue[(cursor+j)%7]-acc);
+        rate+=dt3*acc;
+        tilt+=dt3*rate;
+        if(!j)motor=acc;
+      }
+      double aim=wn*wn*(ref-tilt)-2*damping*wn*rate;
+      double out=clamp(aim+boost*(aim-acc),-7000.,7000.);
+      queue[cursor]=out;
+      cursor=(cursor+1)%7;
+      return out;
+    }
     double last=0,acc=0,filtered=0;
     double demand(double a,double g,double u,double tau,double inertia,double advance){
+      if(wn>0)return predict(a,g,u)*inertia*rad3;
       acc+=(dt3/.024)*((g-last)/dt3-acc);last=g;
       double error=((u-a)/tau-g)/.065;
       filtered+=dt3/(.018+dt3)*(error-filtered);

@@ -13,7 +13,7 @@ def air(a,heading=180,offset=(0,0)):
     f.clear(0,0,0,0)
     body.render();rotors.render()
     pic=Image.frombytes('RGBA',f.size,f.read(components=4)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    return pic.crop((220,220,1220,820)).resize((248,149),Image.Resampling.LANCZOS)
+    return pic.crop((110,110,610,410) if pic.width==720 else (220,220,1220,820)).resize((248,149),Image.Resampling.LANCZOS)
 
 if __name__=='__main__' and '--check' in __import__('sys').argv:
     out=Image.new('RGB',(496,149),'#303435')
@@ -25,13 +25,20 @@ if __name__=='__main__' and '--check' in __import__('sys').argv:
 
 from scipy.signal import sosfiltfilt
 import sys
+third='--a3' in sys.argv
+if third:
+    # 2x supersampling for the 248px sprite.
+    f=g.simple_framebuffer((720,520),components=4)
+    f.use()
 src=Path('../../r7i-monitor/logs/bitcraze-720.mp4')
 dest=Path('../../r7i-monitor/logs/PlanA2.mp4')
+if third:dest=dest.with_name('R7i-A3-review.mp4')
 ref=np.frombuffer(subprocess.check_output(['ffmpeg','-v','error','-ss','38.28','-i',str(src),
     '-frames:v','100','-f','rawvideo','-pix_fmt','rgb24','-']),np.uint8).reshape(100,720,1280,3)
-hold,stop,snap=[[np.loadtxt(f'logs/level_{key}{j}.csv',delimiter=',') for j in range(2)] for key in ('hold','stop','snap')]
-assert np.array_equal(hold[0][:,:34],np.loadtxt('logs/planA1.csv',delimiter=',')[:,:34])
-assert np.array_equal(stop[0][:,:34],np.loadtxt('logs/routeA1.csv',delimiter=',')[:,:34])
+basepath='logs/a3_' if third else 'logs/level_'
+hold,stop,snap=[[np.loadtxt(f'{basepath}{key}{j}.csv',delimiter=',') for j in range(2)] for key in ('hold','stop','snap')]
+for group,previous in [(hold,'level_hold1' if third else 'planA1'),(stop,'level_stop1' if third else 'routeA1')]:
+    assert np.array_equal(group[0][:,:34],np.loadtxt('logs/'+previous+'.csv',delimiter=',')[:,:34])
 back=np.zeros((720,1280,3))
 back[:224]=[233,245,244];back[224:260]=[164,139,84]
 back[260:]=[36,40,41]
@@ -89,7 +96,8 @@ def render(section,n):
         a=ds[i]
         image=Image.fromarray(ref[n]) if real else scene(a)
         out.paste(image.resize((912,513),Image.Resampling.LANCZOS),(x,143))
-        label(x,115,'Crazyflie 2.0    /    Bitcraze 实拍' if real else ('R7i    /    A2 新版仿真' if j else 'R7i    /    A1 上版仿真'),25,color,True)
+        version=1+int(third)+j
+        label(x,115,'Crazyflie 2.0    /    Bitcraze 实拍' if real else f'R7i    /    A{version} '+('新版仿真' if j else '上版仿真'),25,color,True)
         label(x+911,115,'Flow deck     38.28–42.28 s' if real else f'横滚 {a[5]:+.2f}°    俯仰 {a[6]:+.2f}°    高度 {a[30]:.1f} mm',20,grey,False,'rm')
         if part<2:
             # Fixed ROI. No stabilization, recentering, or attitude interpolation.
@@ -102,7 +110,8 @@ def render(section,n):
                 vals=ds[:,5]
                 label(x+530,704,'横滚角    /    ± 4°',20,grey)
                 curve(x+530,734,380,105,vals[::10],-4,4,i//10,color)
-                label(x+530,877,f'峰值  {abs(vals).max():.2f}°',22,color,True)
+                band=sosfiltfilt(butter(2,[.3,3],fs=500,btype='bandpass',output='sos'),vals)
+                label(x+530,877,f'慢摇  {band.std():.3f}°    峰值  {abs(vals).max():.2f}°',21,color,True)
                 path=max(ds[5000:,7]-ds[:-5000,7])
                 label(x+530,923,f'最差 10 秒路程  {path:.1f} mm',21,white)
         else:
@@ -116,6 +125,7 @@ def render(section,n):
            '同扰动、固定镜头、原速。新版横滚峰值减小，累计路程上升。白色游标指示当前时刻。',
            '橙线为速度指令归零时刻。每次统计随后 1.5 秒内的横向路程，含来回摆动。',
            '速度指令从 100 mm/s 瞬间归零。橙线后各统计 1.5 秒，横向路程包含刹停后的反向摆动。']
+    if third:notes[1]='慢摇为 0.3–3 Hz 横滚角标准差。固定镜头、原速，白色游标指示当前时刻。'
     label(32,1011,notes[part],23,white)
     label(32,1052,'R6 无护架    /    50 cm    /    种子 1115    /    机体未做画面防抖，桨盘为曝光示意',19,grey)
     return out
@@ -124,11 +134,11 @@ if __name__=='__main__':
     extra='--snap' in sys.argv
     if extra:dest=dest.with_name('A2-release.mp4')
     for q,n in ([(3,143)] if extra else [(0,37),(1,180),(2,143)]):
-        render(q,n).resize((960,540)).save(dest.with_name(f'planA2-{q}.png'))
+        render(q,n).resize((960,540)).save(dest.with_name(f'planA{3 if third else 2}-{q}.png'))
     if '--preview' not in sys.argv:
         vid=ff.write_frames(str(dest),(1920,1080),fps=25,codec='libx264',quality=8,macro_block_size=1,
             output_params=['-movflags','+faststart','-threads','4','-preset','veryfast'])
         vid.send(None)
-        for q,count in ([(3,375)] if extra else enumerate([100,375,375])):
+        for q,count in ([(3,375)] if extra else enumerate([100,375,375]+([375] if third else []))):
             for n in range(count):vid.send(render(q,n).tobytes())
         vid.close()
