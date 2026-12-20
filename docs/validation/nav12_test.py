@@ -12,6 +12,7 @@ code=r'''
 #include <cassert>
 #include <random>
 #include "navigation12.h"
+#include "contact10.h"
 #include "flow169.h"
 #define constrain(x,a,b) fminf(b,fmaxf(a,x))
 struct {int mthr=980;} P;

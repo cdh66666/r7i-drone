@@ -75,7 +75,8 @@ struct PilotPacket;
 #include <esp32-hal-rmt.h>
 
 #include "navigation12.h"
-#define FW_VER "r7i-v12.40-rc12-nav"
+#include "contact10.h"
+#define FW_VER "r7i-v12.40-rc12-nav1"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -276,6 +277,7 @@ static FlowFrame12 motion;
 static Release12 release;
 static bool softLandPrev=false; static float landThr=0;
 static uint32_t touchNearMs=0;   // rc9: require a real near-ground interval before touchdown latch
+static Contact10 ground10;
 static float stkRollF=0, stkPitchF=0, stkYawF=0, yawHoldDeg=0;
 static float posEstX=0, posEstY=0, posRefX=0, posRefY=0;
 static volatile bool g_altActive=false, g_posActive=false;
@@ -770,6 +772,13 @@ static void baroRead(uint32_t now) {
 static int rangeValue(uint32_t now) {
   return (tofStatus==0 && now-tofAt<250 && tofMm>=15 && tofMm<=1300) ? tofMm : -1;   // Short mode 0-1.3 m; above that the altitude KF carries on IMU+baro
 }
+// Only for the two pre-arm checks. A missing initial height must not cause
+// takeoff to start on manual throttle before the altitude estimator is seeded.
+static bool takeoffRangeReady(uint32_t now){
+  if(!g_altHold)return true;
+  const int mm=rangeValue(now);
+  return hasRanger && tofSeq!=0 && now-tofAt<=100u && mm>0 && mm<90;
+}
 static void initMeasurements(){
   if(periph&2) hasBaro=baroInit();
   if(periph&4){
@@ -1073,7 +1082,7 @@ static void altKfPredict(float azw, float dt){
   Pn[0]+=200.0f*200.0f*dt*dt*dt*dt*0.25f;
   Pn[1]+=200.0f*200.0f*dt*dt*dt*0.5f; Pn[5]=Pn[1];
   Pn[6]+=200.0f*200.0f*dt*dt;
-  Pn[12]+=100.0f*dt; Pn[18]+=4.0f*dt; Pn[24]+=0.2f*dt;
+  Pn[12]+=100.0f*dt; Pn[18]+=100.0f*dt; Pn[24]+=0.2f*dt;
   for(int i=0;i<25;i++) P[i]=Pn[i];
 }
 static void altKfBaroUpdate(float baroMm, int thr, uint32_t nowMs){
@@ -1313,7 +1322,7 @@ static void controlStep(float dt) {
     const uint32_t nl = armReqLease;
     // v12.9: armReq is cleared LAST (after armDoneLease is published) so the HTTP task waiting on
     // `while (armReq...)` can never wake up before the reset + ack are complete (KingKing review).
-    if (!g_armed && !stopPending && imuOK && !calibrating && !otaOpen && flowVerified() && (uint32_t)(nowMs - armReqMs) < ARM_REQ_TIMEOUT_MS) {
+    if (!g_armed && !stopPending && imuOK && !calibrating && !otaOpen && flowVerified() && takeoffRangeReady(nowMs) && (uint32_t)(nowMs - armReqMs) < ARM_REQ_TIMEOUT_MS) {
       escQuiet=false; escWaking=false; idleStart=0;
       g_thr=0; g_stkRoll=0; g_stkPitch=0; g_stkYaw=0;
       g_fault=0; armRamp=0; slewThr=0;
@@ -1380,6 +1389,7 @@ static void controlStep(float dt) {
   static uint32_t takeoffGraceUntil = 0;
   static int prevReq = 0;
   if (g_thr < 100) {
+    ground10=Contact10{};
     if (prevReq >= 100) {
       // v12.10 (极简/鲁棒): landing only resets NAVIGATION references (height/position/terrain), which belong to one
       // flight; it no longer wipes the attitude rate integrators, the angle integrator or the learned gyro bias
@@ -1409,7 +1419,7 @@ static void controlStep(float dt) {
   }
 
   static uint32_t lowMs = 0, critMs = 0, lastArm = 0; static bool lowBat = false; static int lowCap = 0; static float thrAvg = 0;
-  if (g_armMs != lastArm) { lastArm = g_armMs; lowMs = critMs = 0; lowBat = false; thrAvg = 0; autoLowMs = 0; autoLowLand = false; spYSlew = 0.0f; }   // 每次解锁清零
+  if (g_armMs != lastArm) { ground10=Contact10{}; lastArm = g_armMs; lowMs = critMs = 0; lowBat = false; thrAvg = 0; autoLowMs = 0; autoLowLand = false; spYSlew = 0.0f; }   // 每次解锁清零
   if (vbatMv > 1000 && vbatMv < 2850) { if (!critMs) critMs = nowMs; if (nowMs - critMs > 500) { disarm(F_BATT); return; } } else critMs = 0;   // v12.15 hard under-voltage floor 2.85 V
   if (vbatMv > 1000 && vbatMv < 3050) {   // v12.15 loaded low-battery cap 3.05 V
     if (!lowMs) lowMs = nowMs;
@@ -1422,6 +1432,9 @@ static void controlStep(float dt) {
     if (!autoLowMs) autoLowMs = nowMs;
     if (!autoLowLand && (uint32_t)(nowMs - autoLowMs) >= 2000u) { autoLowLand = true; Serial.println("#WARN,AUTOLAND"); }
   } else if (!autoLowLand) autoLowMs = 0;
+  // Preserve test3's descent when the low-voltage throttle limiter has latched.
+  if (lowBat && g_autoLandEn && g_armed && g_mode==M_FLY && g_altActive && g_thr>=420)
+    autoLowLand=true;
   g_lowBatSt = lowBat ? 1 : 0;
   g_autoLandSt = autoLowLand ? 1 : 0;
 
@@ -1495,19 +1508,25 @@ static void controlStep(float dt) {
   if (touchCandidate) touchNearMs += (uint32_t)constrain(lrintf(dt * 1000.0f), 0L, 20L);
   else touchNearMs = 0;
   touchOk = touchProb > 0.90f && touchNearMs >= 100u;
-  const bool touchedDown = touchOk;
-  if (requested >= 420 || requested <= 0) softLanding = false;   // latch released only by hover/takeoff command or stop
+  const bool wantsLanding = autoLowLand || lowBat || (requested>0 && requested<420);
+  const bool landed10=ground10.step(g_armed && g_mode==M_FLY && g_altHold,
+    wantsLanding,nowMs,tofSeq,rngNow,altFiltMm);
+  if(landed10) { disarm(lowBat||autoLowLand ? F_BATT : 0); return; }
+  const bool touchedDown = touchOk && (rngNow<=0 || rngNow<=35);
+  if ((requested >= 420 && !autoLowLand) || requested <= 0) softLanding = false;
   if (g_altHold && g_altActive && requested > 0 && requested < 420 && !touchedDown) softLanding = true;
   // v12.7 auto low-voltage landing: force the same soft-landing latch while airborne; on touchdown (or if the ramp
   // reaches zero) disarm with F_BATT so it can never climb again until a fresh battery (v12.15: canArm only rejects <=3.0 V).
   if (autoLowLand && !touchedDown && g_altActive && requested > 0) softLanding = true;
-  if (autoLowLand && (touchedDown || (softLandPrev && landThr <= 0.0f))) { disarm(F_BATT); return; }
+  if (autoLowLand && ((touchedDown && !ground10.flew) || (softLandPrev && landThr <= 0.0f))) { disarm(F_BATT); return; }
   // v12.8: altitude hold no longer depends on ToF availability - the KF (IMU + barometer, ToF when present) sustains it indefinitely.
   // v12.19: landing from height uses the closed-loop altitude controller with the S-curve reference rate-limited to
   // -220 mm/s (was a fixed -320/s throttle ramp: from 1.24 m it hit the ground in 1.2 s -> F_TILT). The open-loop throttle
   // ramp is kept only as the fallback when the altitude KF is unavailable and as the touchdown finish (cuts at once).
-  const bool softLandCL = softLanding && g_altActive && requested > 0 && altKfReady && altFiltMm > 1.0f && !touchedDown;
-  const bool altHoldRun = g_altHold && (requested >= 420 || softLandCL) && altKfReady && altFiltMm > 1.0f;
+  const bool softLandCL = softLanding && g_altActive && requested > 0 && altKfReady && altFiltMm > 1.0f && !touchedDown && !(softLandPrev && rngNow>0 && rngNow<=35 && altFiltMm<=35);
+  const bool altHoldRun = g_altHold && ((requested >= 420 && !autoLowLand) || softLandCL) && altKfReady && altFiltMm > 1.0f;
+  const bool groundPending = ground10.flew && wantsLanding && rngNow>0 &&
+      rngNow<=35 && altFiltMm<=35 && !g_altActive;
   const bool softLandRun = softLanding && g_altActive && requested > 0 && !softLandCL;
   if (softLandRun) {
     // rc9: keep thrust at the current controlled value when touchdown is confirmed, then
@@ -1587,6 +1606,7 @@ static void controlStep(float dt) {
     if (vc < 0.90f) vc = 0.90f; if (vc > 1.25f) vc = 1.25f;
     thr = (int)(thr * vc); if (thr > 930) thr = 930;
   }
+  if(groundPending && thr>g_thrOutPrev)thr=g_thrOutPrev;
   g_thrOutPrev = thr;   // v12.8: final throttle for next tick's baro feed-forward (= blackbox thr column)
 
   DIAG_STAGE(4);
@@ -3052,6 +3072,7 @@ static bool canArm(String& why) {
   // v12.23 optical-flow health gate: the 20:14 flight had flowQuality ~0 throughout (lens obstructed / no floor texture),
   // which silently disabled position hold (posConf=0) and the quad drifted into an obstacle. Refuse to arm without flow.
   if (!flowVerified()) { why = "光流未就绪或数据不连续，请检查镜头与地面纹理"; return false; }
+  if (!takeoffRangeReady(now)) { why = "起飞测距未就绪，请检查下视测距和放置位置"; return false; }
   return true;
 }
 
