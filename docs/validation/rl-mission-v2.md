@@ -27,7 +27,10 @@ python docs/validation/rl_mission_env.py
 - `rl-mission-results.csv` 保存 256 个任务滚动结果
 - `rl-mission-summary.json` 保存训练参数和统计
 - `rl-mission-dashboard.png` 显示真值轨迹、估计轨迹、误差、光流偏置和机身水平度
+- `rl-mission-direction-audit.png` 对照任务参考、真实位置、估计位置和直接累加光流
 - `rl-mission-review.mp4` 是同一扰动下旧结构与候选结构的离线审核视频
+
+审核视频和配对曲线使用同一个任务种子、同一组阵风、延迟、丢帧和传感器噪声。控制器之外的随机条件保持一致。
 
 ## 当前结果
 

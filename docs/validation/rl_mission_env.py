@@ -85,7 +85,10 @@ def clip_norm(v: np.ndarray, limit: float) -> np.ndarray:
 def rollout(theta, m: Mission, controller: str, trace: bool = False):
     """Run one closed loop with a consistent plant and delayed sensors."""
     kp, kv, flow_alpha, bias_beta, feedforward, max_acc, deadband, motor_tau = theta
-    rng = np.random.default_rng(m.seed + (0 if controller == "baseline" else 900_000))
+    # Baseline and candidate must see the same sensor-noise sequence for a
+    # paired comparison. The controller branch changes the estimate, while
+    # the external scenario and all random measurement events stay identical.
+    rng = np.random.default_rng(m.seed)
     p = np.zeros(2)
     v = np.zeros(2)
     a_act = np.zeros(2)
@@ -97,6 +100,7 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
     flow_queue = [np.zeros(2) for _ in range(m.flow_delay + 1)]
     valid_queue = [True for _ in range(m.flow_delay + 1)]
     flow_int = np.zeros(2)
+    raw_flow_integral = np.zeros(2)
     path = 0.0
     path10 = 0.0
     max_err = 0.0
@@ -133,6 +137,8 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
         valid_queue.append(flow_valid)
         delayed_flow = flow_queue.pop(0)
         delayed_valid = valid_queue.pop(0)
+        if delayed_valid and np.all(np.isfinite(delayed_flow)):
+            raw_flow_integral += delayed_flow * DT
 
         if controller == "baseline":
             if delayed_valid and np.all(np.isfinite(delayed_flow)):
@@ -231,6 +237,8 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
                     last_innovation,
                     disturbance_hat[0],
                     disturbance_hat[1],
+                    raw_flow_integral[0],
+                    raw_flow_integral[1],
                 ]
             )
 
@@ -360,6 +368,7 @@ def main():
             "mass_g": 142.9,
             "plant": "horizontal acceleration with motor/attitude lag, drag and bounded gust",
             "observer": "IMU prediction + delayed optical-flow innovation and slow bias estimate",
+            "paired_noise": True,
             "status": "offline simulation only",
         },
         "theta": trained.tolist(),
@@ -404,6 +413,38 @@ def main():
             a.legend(frameon=False, fontsize=8)
     fig.savefig(ROOT / "rl-mission-dashboard.png", dpi=160)
     plt.close(fig)
+
+    # Direction/integration audit. This plot makes the former failure mode
+    # explicit by putting the task reference, true position, observer
+    # estimate, and naïve raw-flow integral on the same axes.
+    fig_a, ax_a = plt.subplots(2, 2, figsize=(13, 7), facecolor="#f5f8fb")
+    fig_a.subplots_adjust(left=0.07, right=0.97, bottom=0.10, top=0.86, hspace=0.35, wspace=0.24)
+    fig_a.text(0.06, 0.94, "光流方向与积分审计", fontsize=21, weight="bold", color=ink)
+    fig_a.text(0.062, 0.90, "同一扰动 · 参考 / 真值 / 估计 / 直接累加光流", fontsize=11, color=gray)
+    for tr, col, label in ((base_trace, orange, "旧结构"), (cand_trace, teal, "候选结构")):
+        ax_a[0, 0].plot(tr[:, 0], tr[:, 3] * 1000, color="#15344c", ls=":", lw=1.6, label="任务参考 X")
+        ax_a[0, 0].plot(tr[:, 0], tr[:, 1] * 1000, color=col, lw=2, label=f"{label} 真值 X")
+        ax_a[0, 0].plot(tr[:, 0], tr[:, 5] * 1000, color=col, ls="--", label=f"{label} 估计 X")
+        ax_a[0, 0].plot(tr[:, 0], tr[:, 19] * 1000, color=col, ls="-.", alpha=0.8, label=f"{label} 光流直积 X")
+        ax_a[0, 1].plot(tr[:, 0], tr[:, 4] * 1000, color="#15344c", ls=":", lw=1.6, label="任务参考 Y")
+        ax_a[0, 1].plot(tr[:, 0], tr[:, 2] * 1000, color=col, lw=2, label=f"{label} 真值 Y")
+        ax_a[0, 1].plot(tr[:, 0], tr[:, 6] * 1000, color=col, ls="--", label=f"{label} 估计 Y")
+        ax_a[0, 1].plot(tr[:, 0], tr[:, 20] * 1000, color=col, ls="-.", alpha=0.8, label=f"{label} 光流直积 Y")
+        ax_a[1, 0].plot(tr[:, 0], tr[:, 19] * 1000 - tr[:, 1] * 1000, color=col, label=label)
+        ax_a[1, 1].plot(tr[:, 0], tr[:, 20] * 1000 - tr[:, 2] * 1000, color=col, label=label)
+    ax_a[0, 0].set_title("X 方向位置 / mm", loc="left", color=ink)
+    ax_a[0, 1].set_title("Y 方向位置 / mm", loc="left", color=ink)
+    ax_a[1, 0].set_title("X 光流直积相对真值 / mm", loc="left", color=ink)
+    ax_a[1, 1].set_title("Y 光流直积相对真值 / mm", loc="left", color=ink)
+    for a in ax_a.flat:
+        a.grid(color="#e4ebf0")
+        a.set_axisbelow(True)
+        for s in a.spines.values():
+            s.set_visible(False)
+        a.legend(frameon=False, fontsize=7)
+        a.set_xlabel("时间 / s")
+    fig_a.savefig(ROOT / "rl-mission-direction-audit.png", dpi=160)
+    plt.close(fig_a)
 
     try:
         fig2, (a0, a1) = plt.subplots(1, 2, figsize=(11, 5), facecolor="#f5f8fb")
