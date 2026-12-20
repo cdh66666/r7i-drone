@@ -2,6 +2,7 @@
   "model": {
     "dt_s": 0.01,
     "duration_s": 20.0,
+    "preflight_calibration_s": 2.0,
     "mass_g": 142.9,
     "plant": "horizontal acceleration with motor/attitude lag, drag and bounded gust",
     "observer": "IMU prediction + delayed optical-flow innovation and slow bias estimate",
@@ -9,55 +10,55 @@
     "status": "offline simulation only"
   },
   "theta": [
-    1.0694446292289141,
-    2.7877261069167654,
-    0.611079782713521,
-    0.5808496691661529,
-    0.1293279422440803,
-    1.6071091479136386,
-    0.029121427957518035,
-    0.10793432953357365
+    1.3609446540842958,
+    3.441909997172014,
+    0.5282302618309243,
+    0.583930572152732,
+    0.21165804083558884,
+    1.6199712871218335,
+    0.005643852678719155,
+    0.03428047445960736
   ],
   "learning": [
-    3.449919008041242,
-    2.9591899027451367,
-    2.8753438314211364,
-    2.903697673076033,
-    2.9092651221589545,
-    2.892995708030241,
-    2.758645776719404,
-    2.902689910352716,
-    2.8870331303673185,
-    2.8843351876297243
+    1.3165276957596277,
+    1.2953219932318103,
+    1.294163701992961,
+    1.3090603390073103,
+    1.2807125681783331,
+    1.2980071513288456,
+    1.2962214447879816,
+    1.3009166293324548,
+    1.294661197909743,
+    1.2962197278821768
   ],
   "summary": {
     "baseline": {
-      "all_max_error_p50_mm": 280.28781972918864,
-      "all_max_error_p95_mm": 358.75581685709926,
-      "all_path_p50_mm": 1106.600156107428,
-      "hover_max_error_p50_mm": 68.78387965757177,
-      "hover_max_error_p95_mm": 157.70279094207976,
-      "hover_10s_path_p50_mm": 60.470846500295224,
+      "all_max_error_p50_mm": 282.92346815398764,
+      "all_max_error_p95_mm": 365.8215728927657,
+      "all_path_p50_mm": 1076.1631872583814,
+      "hover_max_error_p50_mm": 68.77761389656318,
+      "hover_max_error_p95_mm": 157.6655788939695,
+      "hover_10s_path_p50_mm": 60.046482124153286,
       "hover_pass_5mm": 0,
-      "return_end_p50_mm": 73.82197983996315,
-      "return_under_50mm": 6,
-      "dock_success": 7,
-      "level_rms_p50_deg": 0.2014514355818799,
-      "high_frequency_acc_rms_p50": 0.021826842845754278
+      "return_end_p50_mm": 96.78725915771813,
+      "return_under_50mm": 3,
+      "dock_success": 5,
+      "level_rms_p50_deg": 0.2024696664788732,
+      "high_frequency_acc_rms_p50": 0.021072245041369522
     },
     "rl_candidate": {
-      "all_max_error_p50_mm": 77.83561535623943,
+      "all_max_error_p50_mm": 34.41872077444128,
       "all_max_error_p95_mm": 250.0,
-      "all_path_p50_mm": 1172.1785314551867,
-      "hover_max_error_p50_mm": 38.43495907279802,
-      "hover_max_error_p95_mm": 64.86120988264149,
-      "hover_10s_path_p50_mm": 33.17276045341197,
-      "hover_pass_5mm": 0,
-      "return_end_p50_mm": 73.50656010687146,
-      "return_under_50mm": 11,
-      "dock_success": 8,
-      "level_rms_p50_deg": 0.34024025503005917,
-      "high_frequency_acc_rms_p50": 0.025914907617359324
+      "all_path_p50_mm": 1138.0889587170004,
+      "hover_max_error_p50_mm": 16.332036511469635,
+      "hover_max_error_p95_mm": 34.59519504495131,
+      "hover_10s_path_p50_mm": 17.277378659135515,
+      "hover_pass_5mm": 2,
+      "return_end_p50_mm": 7.940099037702767,
+      "return_under_50mm": 32,
+      "dock_success": 32,
+      "level_rms_p50_deg": 0.3384229386500197,
+      "high_frequency_acc_rms_p50": 0.02596215365148174
     }
   }
 }

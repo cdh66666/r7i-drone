@@ -27,6 +27,7 @@ ROOT = Path(__file__).parent
 DT = 0.01
 T = 20.0
 N = int(T / DT)
+CAL_TIME = 2.0
 G = 9.81
 MISSIONS = ("hover", "circle", "out_return", "dock")
 
@@ -112,8 +113,9 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
 
     for k in range(N):
         t = k * DT
-        target = mission_target(m.kind, t)
-        target_v = target_velocity(m.kind, t)
+        task_t = max(0.0, t - CAL_TIME)
+        target = mission_target(m.kind, task_t)
+        target_v = target_velocity(m.kind, task_t) if t >= CAL_TIME else np.zeros(2)
 
         # Horizontal acceleration is the output of the attitude/thrust loop.
         tau = max(0.025, float(motor_tau))
@@ -150,20 +152,14 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
             u = 0.95 * (target - est_p) - 2.0 * est_v
         else:
             v_pred = est_v + (imu_meas - 0.24 * est_v) * DT
-            p_pred = est_p + v_pred * DT
+            position_velocity = v_pred
             if delayed_valid and np.all(np.isfinite(delayed_flow)):
-                stationary = (
-                    # Calibrate the flow zero point during the takeoff
-                    # settling interval. Later, a gust can produce low IMU
-                    # acceleration while the vehicle still has velocity, so
-                    # re-learning the bias from that state would hide real
-                    # motion and make the position estimate diverge.
-                    t < 1.5
-                    and
-                    np.linalg.norm(last_u) < 0.20
-                    and np.linalg.norm(imu_meas) < 0.08
-                    and np.linalg.norm(v_pred) < 0.035
-                )
+                # The preflight interval is held at zero command by the
+                # environment, so its valid flow samples are a direct bias
+                # calibration. After that interval, motion can look quiet in
+                # the IMU while velocity is still nonzero, so the bias is
+                # deliberately frozen and only updated very slowly.
+                stationary = t < CAL_TIME
                 innovation = delayed_flow - (v_pred + flow_bias_hat)
                 last_innovation = float(np.linalg.norm(innovation))
                 if stationary:
@@ -179,6 +175,7 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
                     )
                     innovation = delayed_flow - (v_pred + flow_bias_hat)
                 est_v = v_pred + float(flow_alpha) * innovation
+                position_velocity = delayed_flow - flow_bias_hat
                 if not stationary:
                     # Motion intervals update the bias slowly so an actual
                     # external acceleration is not absorbed as sensor error.
@@ -191,7 +188,10 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
             else:
                 est_v = v_pred
                 last_innovation = np.nan
-            est_p = p_pred
+                position_velocity = est_v
+            # Position follows the debiased optical-flow velocity whenever a
+            # valid frame exists. IMU prediction bridges only the short gaps.
+            est_p = est_p + position_velocity * DT
             target_acc = (target_v - est_v) * 0.8
             disturbance_meas = imu_meas - last_u + 0.24 * est_v
             disturbance_hat += (disturbance_meas - disturbance_hat) * DT / 0.20
@@ -201,7 +201,11 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
                 + float(feedforward) * target_acc
             )
 
-        if np.linalg.norm(u) < float(deadband) and np.linalg.norm(est_v) < 0.01:
+        if t < CAL_TIME:
+            # Preflight calibration must not move the plant. The controller
+            # starts only after the optical-flow zero point is captured.
+            u[:] = 0.0
+        elif np.linalg.norm(u) < float(deadband) and np.linalg.norm(est_v) < 0.01:
             u *= 0.35
         u = clip_norm(u, float(max_acc))
         last_u = u
@@ -242,7 +246,7 @@ def rollout(theta, m: Mission, controller: str, trace: bool = False):
                 ]
             )
 
-    end_error = float(np.linalg.norm(p - mission_target(m.kind, T)))
+    end_error = float(np.linalg.norm(p - mission_target(m.kind, max(0.0, T - CAL_TIME))))
     first10_path = path10
     result = dict(
         cost=float(
@@ -365,6 +369,7 @@ def main():
         "model": {
             "dt_s": DT,
             "duration_s": T,
+            "preflight_calibration_s": CAL_TIME,
             "mass_g": 142.9,
             "plant": "horizontal acceleration with motor/attitude lag, drag and bounded gust",
             "observer": "IMU prediction + delayed optical-flow innovation and slow bias estimate",
