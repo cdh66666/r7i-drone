@@ -1,0 +1,52 @@
+{
+  "parts": {
+    "dock_base": {
+      "volume_cm3": 111.77,
+      "mass_petg_g": 142.0,
+      "bbox_mm": [
+        133.4,
+        192.0,
+        21.8
+      ]
+    },
+    "dock_pogo_block": {
+      "volume_cm3": 2.77,
+      "mass_petg_g": 3.5,
+      "bbox_mm": [
+        11.8,
+        27.8,
+        12.8
+      ]
+    },
+    "dock_beacon_mast": {
+      "volume_cm3": 9.16,
+      "mass_petg_g": 11.6,
+      "bbox_mm": [
+        52.0,
+        6.0,
+        62.3
+      ]
+    }
+  },
+  "total_mass_petg_g": 157.1,
+  "interference_mm3": {
+    "base_pogo": 0.0,
+    "base_mast": 0.0,
+    "pogo_mast": 0.0
+  },
+  "cp1_mm": [
+    0.0,
+    -2.75
+  ],
+  "cp2_mm": [
+    0.25,
+    8.25
+  ],
+  "pogo_spacing_mm": 11.0,
+  "funnel_capture_margin_mm": 18.0,
+  "sensor_clearance_mm": {
+    "to_u8_flow_mm": 2.43,
+    "to_u6_tof_mm": 1.99
+  },
+  "prop_clearance_to_mast_mm": 17.8
+}
