@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc14-groundcam"
+#define FW_VER "r7i-v12.40-rc15-flowbias-groundcam"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -270,6 +270,10 @@ static float altFiltMm=0, vzMmS=0, altInt=0, altThrSlew=0;
 static float altAzBias=0, altZInt=0, altRefZ=0, altRefV=0;
 static uint32_t altLastSeq=0, baroLastSeq=0;
 static float flowVxF=0, flowVyF=0, flowTrimR=0, flowTrimP=0;
+// Slow optical-flow zero estimator. It only learns during a verified
+// stationary hold, then stays frozen while the aircraft is translating.
+static float flowBiasWx=0, flowBiasWy=0;
+static uint32_t flowBiasSince=0;
 // v12.0 Earth-frame horizontal estimator + disturbance observer + terrain offset + open-loop landing state
 static float velWx=0, velWy=0, terrOffMm=0;
 static float flowAx=0, flowAy=0;   // v12.5: low-pass world-frame flow acceleration (m/s^2) used by Mahony quasi-static gate
@@ -990,6 +994,7 @@ static void resetFlowHistory(){
   hoverR.seeded=hoverP.seeded=false;
 #endif
   flowVxF=flowVyF=velWx=velWy=flowAx=flowAy=0;
+  flowBiasWx=flowBiasWy=0; flowBiasSince=0;
   sampleConf169=posConf=0;
   g_posActive=false;
 }
@@ -1744,8 +1749,24 @@ static void controlStep(float dt) {
       // +roll -> +dx (right = +x), +pitch -> +dy (v12.2 convention, reconfirmed by v12.3 data)
       const float vxB = flowVxF;
       const float vyB = flowVyF;
-      const float vWx = vxB * cyaw - vyB * syaw;   // standard body->Earth rotation [[c,-s],[s,c]]
-      const float vWy = vxB * syaw + vyB * cyaw;
+      const float rawWvx = vxB * cyaw - vyB * syaw;   // standard body->Earth rotation [[c,-s],[s,c]]
+      const float rawWvy = vxB * syaw + vyB * cyaw;
+      const bool biasLearn = g_armed && g_mode==M_FLY &&
+        fabsf(stkRollF)<.015f && fabsf(stkPitchF)<.015f && fabsf(stkYawF)<.015f &&
+        fabsf(rollF)<4.0f && fabsf(pitchF)<4.0f &&
+        hypotf(hVelX,hVelY)<.08f && sample.q>=80 && posConf>.70f;
+      if (biasLearn) {
+        if (!flowBiasSince) flowBiasSince=millis();
+        if (millis()-flowBiasSince>=350u) {
+          const float kb=fminf(.08f,flowDt/.80f);
+          flowBiasWx += kb*(rawWvx-flowBiasWx);
+          flowBiasWy += kb*(rawWvy-flowBiasWy);
+        }
+      } else if (fabsf(stkRollF)>.03f || fabsf(stkPitchF)>.03f || fabsf(stkYawF)>.03f) {
+        flowBiasSince=0;
+      }
+      const float vWx = rawWvx-flowBiasWx;
+      const float vWy = rawWvy-flowBiasWy;
       // Filtered m/s at the measured interval, with the existing KF confidence gate.
       if (hKf.ready) {
         const float vxBm = vxOut;
