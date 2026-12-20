@@ -119,7 +119,28 @@ void transport(int sign,int q,bool rotated){
   resetNavigation();
   assert(!motion.started && !hKf.ready && !posEstX && !posEstY && !flowTrimR && !flowTrimP);
 }
+void exposureTest(){
+  resetNavigation();altFiltMm=500;
+  float measured=0;
+  for(int k=0;k<900;k++){
+    now+=2;
+    if(k%10==0)sample={now*1000,sample.seq+1,now,12,0,130,true};
+    tick(0,0,1,0,1.35f);
+    if(k%10==0 && motion.valid)measured+=motion.x.output*.020f;
+    assert(fabsf(posEstX-leadX-measured)<.00001f);
+    assert(fabsf(leadX)<=.0521f);
+  }
+  assert(leadX>.002f);
+  now+=2;
+  sample={now*1000,sample.seq+1,now,0,0,0,true};
+  tick();
+  assert(leadX==0 && leadY==0 && fabsf(posEstX-measured)<.00001f);
+  for(int i=0;i<200;i++){now+=2;tick();}
+  assert(!station.weight && fabsf(posEstX-measured)<.00001f);
+  resetNavigation();
+}
 void braking(){
+  exposureTest();
   for(int sign:{-1,1}){
     Release12 b;
     float x=0,y=0,ax=0,ay=0;

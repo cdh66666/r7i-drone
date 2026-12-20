@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc12-nav5-bench"
+#define FW_VER "r7i-v12.40-rc12-nav6a-bench"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -275,6 +275,8 @@ static float velWx=0, velWy=0, terrOffMm=0;
 static float flowAx=0, flowAy=0;   // v12.5: low-pass world-frame flow acceleration (m/s^2) used by Mahony quasi-static gate
 static FlowFrame12 motion;
 static Release12 release;
+static Station12 station;
+static float leadX=0,leadY=0;
 #ifdef R7I_HOST_RESIDUAL_TEST
 static HoverResidual12 hoverR,hoverP;
 #endif
@@ -983,6 +985,7 @@ static void bbStart() {
 
 static void resetFlowHistory(){
   release={};
+  station={};
 #ifdef R7I_HOST_RESIDUAL_TEST
   hoverR.seeded=hoverP.seeded=false;
 #endif
@@ -992,6 +995,7 @@ static void resetFlowHistory(){
 }
 static void resetNavigation(){
   motion={};
+  leadX=leadY=0;
 #ifdef R7I_HOST_RESIDUAL_TEST
   hoverR={};hoverP={};
 #endif
@@ -1765,9 +1769,24 @@ static void controlStep(float dt) {
   }
   posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
   const float wPosBlend=blend169(posConf);
-  const float navDt=motion.distanceStep(g_posHold,hKf.ready,posConf,age169,dt);
-  posEstX=constrain(posEstX+hVelX*navDt,-30.f,30.f);
-  posEstY=constrain(posEstY+hVelY*navDt,-30.f,30.f);
+  // Velocity prediction is useful between exposures. Only the completed
+  // exposure carries measured distance. Never integrate a KF velocity bias.
+  // Retire the previous tick's projection before adding a new measurement.
+  posEstX-=leadX;posEstY-=leadY;
+  leadX=leadY=0;
+  if(result==FlowFrame12::Accepted){
+    const float navDt=motion.distanceStep(g_posHold,hKf.ready,posConf,age169,motion.seconds);
+    posEstX=constrain(posEstX+(vxOut*cyaw-vyOut*syaw)*navDt,-30.f,30.f);
+    posEstY=constrain(posEstY+(vxOut*syaw+vyOut*cyaw)*navDt,-30.f,30.f);
+  }
+  if(motion.valid && g_posHold && hKf.ready && posConf>.65f && age169<=FlowFrame12::maxAgeMs){
+    const float speed=hypotf(hVelX,hVelY);
+    // Advance only fast, well observed travel by the flow filter time and
+    // sample age. Never carry prediction as measured distance into a gap.
+    const float delay=(.012f+.001f*age169)*smooth01((speed-.08f)/.18f)/fmaxf(1.f,speed);
+    leadX=hVelX*delay;leadY=hVelY*delay;
+    posEstX+=leadX;posEstY+=leadY;
+  }
   {
     g_posActive = posConf > 0.02f; // telemetry and test safety only
     // v12.0 Earth-frame position/velocity hold: stick velocity (body) -> Earth frame, errors in Earth frame,
@@ -1803,19 +1822,28 @@ static void controlStep(float dt) {
     release.step(vRefX,vRefY,hVelX,hVelY,dt,wPosBlend,posRefX,posRefY,brakeX,brakeY);
     const float exX = posRefX - posEstX, exY = posRefY - posEstY;
     const float evX = vRefX - hVelX,     evY = vRefY - hVelY;
-    const float integrate=(1.0f-pilotWeight)*posConf*dt;
+    station.step(dt,pilotWeight,stkYawF,posConf,hM,exX,exY);
+    // Close to the hold point, do not accumulate optical quantisation as
+    // a sustained disturbance. Keep velocity damping and the learned trim.
+    const float nearWeight=station.weight-station.restore;
+    const float deltaKp=KP_H*(1.7f*station.restore-.8f*nearWeight);
+    const float deltaKv=KV_H*(.95f*station.restore-.1f*nearWeight);
+    const float extraX=deltaKp*exX+deltaKv*evX;
+    const float extraY=deltaKp*exY+deltaKv*evY;
+    const float limit=1.35f/fmaxf(1.35f,hypotf(extraX,extraY));
+    const float integrate=(1.0f-nearWeight)*(1.0f-pilotWeight)*posConf*dt;
     posIntR=constrain(posIntR+g_flowSignR*KI_H*exX*integrate,-8.5f,8.5f);
     posIntP=constrain(posIntP+g_flowSignP*KI_H*exY*integrate,-8.5f,8.5f);
-    const float tWx = constrain(g_flowSignR * (KP_H * exX + KV_H * evX + brakeX/KU_H) + posIntR, -11.0f, 11.0f);
-    const float tWy = constrain(g_flowSignP * (KP_H * exY + KV_H * evY + brakeY/KU_H) + posIntP, -11.0f, 11.0f);
+    const float tWx = constrain(g_flowSignR * (KP_H*exX+KV_H*evX+limit*extraX+brakeX/KU_H) + posIntR, -11.0f, 11.0f);
+    const float tWy = constrain(g_flowSignP * (KP_H*exY+KV_H*evY+limit*extraY+brakeY/KU_H) + posIntP, -11.0f, 11.0f);
     const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
     const float trP = -tWx * syaw + tWy * cyaw;
 #ifdef R7I_HOST_RESIDUAL_TEST
     flowTrimR=trim169(flowTrimR,constrain(trR+hoverR.trim,-11.f,11.f),posConf,dt);
     flowTrimP=trim169(flowTrimP,constrain(trP+hoverP.trim,-11.f,11.f),posConf,dt);
 #else
-    flowTrimR=trim169(flowTrimR,trR,posConf,dt);
-    flowTrimP=trim169(flowTrimP,trP,posConf,dt);
+    flowTrimR=trim169(flowTrimR,station.target(trR,rollF,dt,station.roll),posConf,dt);
+    flowTrimP=trim169(flowTrimP,station.target(trP,pitchF,dt,station.pitch),posConf,dt);
 #endif
   }
 
@@ -2288,7 +2316,7 @@ function wsCallState(limit){
     if(wsStateCb)return rej(Error('WS忙'));
     const q={res,rej,t:0};wsStateCb=q;
     q.t=setTimeout(()=>{if(wsStateCb===q){wsStateCb=null;wsOk=false;try{ws.close()}catch(e){}}rej(Error('WS超时'))},limit||350);
-    try{ws.send('G')}catch(e){if(wsStateCb===q)wsStateCb=null;clearTimeout(q.t);rej(e)}
+    try{ws.send('T')}catch(e){if(wsStateCb===q)wsStateCb=null;clearTimeout(q.t);rej(e)}
   });
 }
 function wsCall(payload,limit){
@@ -2301,17 +2329,34 @@ function wsCall(payload,limit){
   });
 }
 wsConnect();
+function unpackPilot(s){
+  const fields=('guard boot tick challenge ack arm mode thr vb hz f imu still cal quiet waking yp roll pitch yaw gy d rpm escAgeMs '+
+    'tof rs rn tofRaw tofAge nearStable fx fy fn fq flowAge flowOk altOn posOn altAct posAct altEst baroMm px py '+
+    'low al alEn bb frames why zeroAt drops dt late sat bp idx idr idt linkStage stickMs stations').split(' ');
+  if(!s||typeof s.ver!=='string'||typeof s.block!=='string'||!Array.isArray(s.t6)||s.t6.length!==fields.length)
+    throw Error('飞行台版本不匹配，请刷新');
+  const out={ver:s.ver,block:s.block};
+  fields.forEach((key,i)=>{
+    const v=s.t6[i];
+    if(['d','rpm','escAgeMs'].includes(key)?!(Array.isArray(v)&&v.length===4&&v.every(Number.isFinite)):!Number.isFinite(v))
+      throw Error('遥测字段异常 '+key);
+    out[key]=v;
+  });
+  if(out.guard!==6||!out.boot||!Number.isInteger(out.tick))throw Error('飞控状态异常');
+  return out;
+}
 async function api(path,data=null,limit=350,ctl=null){
-  if(wsOk&&path==='state')return wsCallState(limit||350);
+  if(wsOk&&path==='state')return unpackPilot(await wsCallState(limit||350));
   if(wsOk&&path==='stick'&&data)return wsCall('S '+data.lease+' '+data.seq+' '+data.tick+' '+data.thr+' '+data.r+' '+data.p+' '+data.y,limit||900);
   const controller=ctl||new AbortController(),timer=setTimeout(()=>controller.abort(),limit);
   try{
     const options={cache:'no-store',signal:controller.signal,redirect:'error',headers:{}};
     if(local)options.headers['X-Console']=token;
     if(data!==null){options.method='POST';options.body=new URLSearchParams(data)}
-    const res=await fetch('/api/'+path,options);
+    const res=await fetch('/api/'+(path==='state'?'pilot-state':path),options);
     if(!res.ok)throw Error('HTTP '+res.status);
-    return await res.json();
+    const decoded=await res.json();
+    return path==='state'?unpackPilot(decoded):decoded;
   }finally{clearTimeout(timer)}
 }
 function accept(s,start){
@@ -3029,6 +3074,35 @@ static void sendJson(const char* s) {
 
 // 状态 / 参数的 JSON 由 HTTP 与串口共用，保证"本地页和手机页看到的是同一份数据"
 static bool canArm(String& why);
+// Compact, versioned pilot telemetry. Keep the full state and UDP formats
+// for tools. Never infer arming readiness in the browser from a partial frame.
+static bool pilotStateJson(char* j,size_t n){
+  String reason;
+  if(!g_armed)canArm(reason);
+  const Range12 r=readRange();
+  const uint32_t t=millis();
+  const int len=snprintf(j,n,
+    "{\"ver\":\"" FW_VER "\",\"block\":\"%s\",\"t6\":[6,%lu,%lu,%lu,%lu,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%d,"
+    "%.2f,%.1f,%.1f,%.1f,%.1f,[%d,%d,%d,%d],[%lu,%lu,%lu,%lu],[%u,%u,%u,%u],"
+    "%d,%u,%lu,%d,%lu,%d,%d,%d,%lu,%u,%lu,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,"
+    "%d,%d,%d,%lu,%d,%lu,%lu,%lu,%.1f,%lu,%d,%d,%d,%d,%d,%d,%lu,%d]}",
+    reason.c_str(),(unsigned long)bootId,(unsigned long)t,(unsigned long)armChallenge,(unsigned long)lastSeq,
+    (int)g_armed,(int)g_mode,g_thr,(unsigned long)vbatMv,(unsigned long)g_loopHz,(unsigned long)g_fault,
+    (int)imuOK,(int)gyroReady(t),(int)calibrating,(int)escQuiet,(int)escWaking,
+    (double)P.yp,(double)g_roll,(double)g_pitch,(double)g_yaw,(double)g_gy,
+    g_out[0],g_out[1],g_out[2],g_out[3],(unsigned long)g_rpm[0],(unsigned long)g_rpm[1],(unsigned long)g_rpm[2],(unsigned long)g_rpm[3],
+    (unsigned)escAgeMs(t,lastEscAt[0]),(unsigned)escAgeMs(t,lastEscAt[1]),(unsigned)escAgeMs(t,lastEscAt[2]),(unsigned)escAgeMs(t,lastEscAt[3]),
+    r.value(t),(unsigned)r.status,(unsigned long)r.seq,r.mm,(unsigned long)(t-r.at),(int)r.nearStable,
+    flowX,flowY,(unsigned long)flowSeq,(unsigned)flowQuality,(unsigned long)(t-flowSampleMs),(int)flowVerified(),
+    (int)g_altHold,(int)g_posHold,(int)g_altActive,(int)g_posActive,(int)lrintf(altFiltMm),
+    hasBaro?(int)lrintf(baroAltMm):-9999,(double)posEstX,(double)posEstY,
+    (int)g_lowBatSt,(int)g_autoLandSt,(int)g_autoLandEn,(unsigned long)bbSeq,(int)bbCount,
+    (unsigned long)bbReason,(unsigned long)g_zeroMs,(unsigned long)i2cFail,g_loopHz?1000./g_loopHz:0.,
+    (unsigned long)longPeriods,(int)mixLimited,(int)(t-lastBbpAt<4000u),(int)ident168.info(),(int)ident168.reason,
+    ident168.state==1||ident168.state==2?(int)((t-ident168.start)/1000u):0,(int)linkStage,
+    (unsigned long)(g_armed?t-g_lastStick:0u),(int)WiFi.softAPgetStationNum());
+  return len>0 && (size_t)len<n;
+}
 static void buildStateJson(char* j, size_t n) {
   String reason;
   if (!g_armed) canArm(reason);
@@ -3476,6 +3550,10 @@ static esp_err_t wsHandler(httpd_req_t* req){
   if (httpd_ws_recv_frame(req, &fr, fr.len) != ESP_OK) return ESP_OK;
   buf[fr.len] = 0;
   char j[1400];
+  if(fr.len==1 && buf[0]=='T'){
+    if(!pilotStateJson(j,sizeof j))return ESP_FAIL;
+    return wsSendText(req,j,strlen(j));
+  }
   if (buf[0] == 'G') {
     const uint32_t gn=millis();
     if (g_lastGAt) { const uint32_t gap=gn-g_lastGAt; g_gGap=(uint16_t)constrain((float)gap,0.0f,2000.0f); }
@@ -3780,6 +3858,32 @@ static void batterySampler(void*) {
   }
 }
 
+#include "pilot_page6.h"
+// Send short writes on the control AP. A stalled download must not occupy
+// the HTTP task while a pilot is already flying.
+static void servePilot(){
+  if(g_armed || armReq || otaOpen){server.send(409,"text/plain","busy");return;}
+  auto client=server.client();
+  client.setNoDelay(true);
+  server.sendHeader("Cache-Control","no-store");
+  server.sendHeader("Vary","Accept-Encoding");
+  const bool packed=server.header("Accept-Encoding").indexOf("gzip")>=0 &&
+                    pilotPage6Matches(PAGE_HTML,sizeof(PAGE_HTML)-1);
+  if(packed)server.sendHeader("Content-Encoding","gzip");
+  const uint8_t* data=packed?pilotGz6:reinterpret_cast<const uint8_t*>(PAGE_HTML);
+  const size_t bytes=packed?sizeof(pilotGz6):sizeof(PAGE_HTML)-1;
+  server.setContentLength(bytes);
+  server.send(200,"text/html; charset=utf-8","");
+  for(size_t offset=0;offset<bytes;){
+    if(!client.connected() || g_armed || armReq || otaOpen){client.stop();return;}
+    const size_t n=bytes-offset>320 ? 320 : bytes-offset;
+    const size_t sent=client.write(data+offset,n);
+    if(!sent){client.stop();return;}
+    offset+=sent;
+    if(offset<bytes)delay(12);
+  }
+}
+
 void setup() {
   boardInit();
   // Allocate after camera and network startup.
@@ -3874,10 +3978,15 @@ void setup() {
   dns.setErrorReplyCode(DNSReplyCode::NoError);
   dns.start(53, "*", WiFi.softAPIP());
 
-  server.on("/", []() { server.sendHeader("Cache-Control","no-store"); server.send_P(200, "text/html; charset=utf-8", PAGE_HTML); });
+  server.on("/", servePilot);
   // favicon 不许落进 302，否则浏览器每次都拉一遍整页
   server.on("/favicon.ico", []() { server.send(204, "text/plain", ""); });
   server.on("/api/state", handleState);
+  server.on("/api/pilot-state", HTTP_GET, [](){
+    char j[768];
+    if(pilotStateJson(j,sizeof j))sendJson(j);
+    else server.send(500,"text/plain","pilot state unavailable");
+  });
   server.on("/api/bb", HTTP_GET, handleBB);
   server.on("/api/bbl", HTTP_GET, handleBB); // full-rate CSV alias
   server.on("/api/bbp",HTTP_GET,handlePages164);
@@ -3936,8 +4045,8 @@ void setup() {
     snprintf(out,sizeof(out),"{\"revision\":\"r7i-fb1\",\"build\":\"fb2\",\"uiGuard\":6,\"accCal\":%d,\"previewOnly\":true,\"mix\":[%d,%d,%d,%d],\"axis\":[%.2f,%.2f,%.2f]}",accCal?1:0,o[0],o[1],o[2],o[3],r,p,y);
     sendJson(out);
   });
-  static const char* headers[]={"X-Pilot"};
-  server.collectHeaders(headers,1);
+  static const char* headers[]={"X-Pilot","Accept-Encoding"};
+  server.collectHeaders(headers,2);
   // v11.0: WebServer in esp32 core 3.3.2 has no setNoDelay(); small responses are flushed by send() itself
   server.begin();
   startCamStreamServer();

@@ -94,6 +94,33 @@ struct HoverResidual12 {
   }
 };
 
+// Smooth only the settled hold. Manual velocity commands and the first part
+// of a stop retain the original path. All filter state belongs to one hold.
+struct Station12 {
+  float quiet=0,weight=0,restore=0,roll=0,pitch=0;
+  float releaseTime=0;
+  void step(float dt,float pilot,float yaw,float trust,float height,float x,float y){
+    if(trust<.65f || height<.25f){
+      *this={};return;
+    }
+    if(fabsf(yaw)>.02f || pilot>.01f){
+      *this={};releaseTime=.55f;return;
+    }
+    if(releaseTime>0.f){releaseTime-=dt;return;}
+    quiet=fminf(1.f,quiet+dt);
+    auto ramp=[](float s){s=fminf(1.f,fmaxf(0.f,s));return s*s*(3.f-2.f*s);};
+    const float settle=ramp((quiet-.40f)/.40f);
+    const float displaced=ramp((hypotf(x,y)-.004f)/.010f);
+    weight+=(settle-weight)*dt/(.12f+dt);
+    restore+=(settle*displaced-restore)*dt/(.12f+dt);
+  }
+  float target(float request,float measured,float dt,float& filtered)const{
+    const float upright=request-weight*.4f*fminf(3.f,fmaxf(-3.f,measured));
+    filtered+=(upright-filtered)*dt/(.080f+dt);
+    return fminf(11.f,fmaxf(-11.f,request+weight*(filtered-request)));
+  }
+};
+
 struct Range12 {
   int mm=-1;
   uint8_t status=255;

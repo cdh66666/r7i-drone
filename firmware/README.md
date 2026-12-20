@@ -1,8 +1,12 @@
 # R7i 主控源码与调试记录
 
-## rc12-nav5-bench · 2026-12-20 仅离线候选
+## rc12-nav6a-bench · 2026-12-20 已烧录并读回
 
-[当前源码](r7i_flight_cam/r7i_flight_cam.ino) · [失联悬停、重连和返航试验](../docs/validation/rc12-nav5.md)。取代 nav4 的 900 ms 页面自动降落和 2.5 s 机载定高失联降落策略。健康条件下等待重连至最后有效杆量后 5 秒。实机仍是 nav3，暂停复飞。仅在独立仿真中试验了光流返航。
+[当前源码](r7i_flight_cam/r7i_flight_cam.ino) · [悬停算法、对照测试和地面检查](../docs/validation/rc12-nav6.md)。机上依次核对 nav5、nav6、nav6a。未解锁或试飞。修改页面后使用 `python docs/validation/pack_pilot6.py --write` 刷新压缩副本。旧飞行台须重新加载，不能将已打开的旧版页面用于操控。
+
+## rc12-nav5-bench · 2026-12-20 已被 nav6 系列替代
+
+[失联悬停、重连和返航试验](../docs/validation/rc12-nav5.md)。取代 nav4 的 900 ms 页面自动降落和 2.5 s 机载定高失联降落策略。健康条件下等待重连至最后有效杆量后 5 秒。仅在独立仿真中试验了光流返航。
 
 ## rc12-nav4-bench · 2026-12-20 仅离线候选
 

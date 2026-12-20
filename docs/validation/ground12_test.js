@@ -25,3 +25,16 @@ for(const [edits,pattern] of [
   [{rn:0,fn:0},/测距未采样.*光流未采样/]
 ])assert.match(format({...ok,...edits}),pattern)
 console.log('PASS pilot JS syntax and 9 diagnostic display cases')
+if(process.argv.includes('--packets')){
+  const unpack=vm.runInNewContext(`(${page.slice(page.indexOf('function unpackPilot('),page.indexOf('async function api('))})`)
+  const [a,b]=JSON.parse(fs.readFileSync(0,'utf8'))
+  const x=unpack(a),y=unpack(b)
+  assert.equal(x.block,'光流未就绪')
+  assert.equal(y.block,'')
+  assert.deepEqual([x.guard,x.boot,x.tick,x.challenge,x.ack,x.vb,x.still,x.yp],[6,12,1000,31,654,3860,1,1.05])
+  assert.deepEqual([x.tofRaw,x.tofAge,x.fq,x.fn,x.flowAge,x.flowOk,x.frames],[21,20,21,300,19,0,9550])
+  assert.deepEqual([y.arm,y.thr,y.escAgeMs[3],y.rpm[1],y.d[3],y.linkStage,y.stickMs,y.px],[1,533,4,14970,650,1,500,.246])
+  assert.throws(()=>unpack({...a,t6:a.t6.slice(1)}))
+  assert.throws(()=>unpack({...b,t6:b.t6.map((n,i)=>i===4?null:n)}))
+  console.log('PASS compact state round trip',Buffer.byteLength(JSON.stringify(a)),Buffer.byteLength(JSON.stringify(b)))
+}
