@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc12-nav6a-bench"
+#define FW_VER "r7i-v12.40-rc13-groundcam"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
