@@ -6,11 +6,62 @@ struct Range12 {
   int mm=-1;
   uint8_t status=255;
   uint32_t at=0,seq=0;
+  bool nearStable=false;
   int value(uint32_t now)const{
     return status==0 && now-at<250u && mm>=15 && mm<=1300 ? mm : -1;
   }
   bool groundReady(uint32_t now)const{
-    return seq && now-at<=100u && value(now)>0 && mm<90;
+    return seq && now-at<=100u && status==0 && mm>0 && mm<90 &&
+           (mm>=15 || nearStable);
+  }
+};
+
+// Near returns are evidence of proximity only. Never pass them to value()
+// as heights. Called once per physical sample, before publishing the frame.
+struct GroundWindow12 {
+  int samples[5]={};
+  uint32_t times[5]={};
+  unsigned next=0,n=0;
+  bool push(int mm,uint8_t status,uint32_t at){
+    if(status || mm<=0 || mm>22 || (n && at-times[(next+4)%5]>85u))n=0;
+    if(status || mm<=0 || mm>22)return false;
+    if(n && at-times[(next+4)%5]<15u)return false;
+    samples[next]=mm;times[next]=at;next=(next+1)%5;
+    if(n<5)++n;
+    if(n<5 || at-times[next]<120u)return false;
+    int lo=mm,hi=mm;
+    for(int x:samples){if(x<lo)lo=x;if(x>hi)hi=x;}
+    return hi-lo<=6;
+  }
+};
+
+// The first commanded climb from a confirmed near floor starts at relative
+// z=0. IMU propagation bridges only the blind zone, never a sustained hover.
+struct Launch12 {
+  bool started=false,relative=false,bridging=false,aborting=false;
+  uint32_t start=0,lastSeq=0,lastAt=0;
+  int lastMm=0;
+  float restBias=0,accel=0;
+  unsigned restSamples=0;
+  bool begin(const Range12& r,uint32_t now){
+    if(!r.groundReady(now))return false;
+    started=true; start=now; lastSeq=r.seq;
+    relative=bridging=r.mm<15;
+    return true;
+  }
+  void observe(const Range12& r,uint32_t now,float z,float vz){
+    if(!bridging || aborting)return;
+    const uint32_t elapsed=now-start;
+    if(elapsed>=1200u || z>85.f || !r.seq || now-r.at>100u ||
+       (elapsed<350u && (r.status || r.mm<=0 || r.mm>=90))){aborting=true;return;}
+    if(r.seq==lastSeq)return;
+    const bool consecutive=(r.seq-lastSeq==1u && r.at-lastAt>=15u && r.at-lastAt<=85u);
+    lastSeq=r.seq;lastAt=r.at;
+    const bool plausible=elapsed>=400u && now-r.at<=100u && r.value(now)>=40 &&
+      z>3.f && vz>50.f && fabsf(float(r.mm)-z)<100.f;
+    if(plausible && consecutive && lastMm>=40 && r.mm-lastMm>=2 && r.mm-lastMm<=120)
+      bridging=false;
+    lastMm=plausible?r.mm:0;
   }
 };
 

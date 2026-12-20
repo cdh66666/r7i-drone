@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc12-nav2"
+#define FW_VER "r7i-v12.40-rc12-nav3"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -278,6 +278,7 @@ static Release12 release;
 static bool softLandPrev=false; static float landThr=0;
 static uint32_t touchNearMs=0;   // rc9: require a real near-ground interval before touchdown latch
 static Contact10 ground10;
+static Launch12 launch12;
 static float stkRollF=0, stkPitchF=0, stkYawF=0, yawHoldDeg=0;
 static float posEstX=0, posEstY=0, posRefX=0, posRefY=0;
 static volatile bool g_altActive=false, g_posActive=false;
@@ -288,6 +289,7 @@ static volatile bool mixLimited=false;
 #define F_YAW 16
 #define F_SENSOR_TIME 32
 #define F_ESC 64
+#define F_LAUNCH 128
 static volatile bool imuOK = false;
 static uint32_t i2cFail = 0;
 
@@ -810,8 +812,10 @@ static void pollMeasurements(){
       const int mm=ranger.read(false);
       const uint8_t status=ranger.last_status ? 255 : (uint8_t)ranger.ranging_data.range_status;
       const uint32_t stamp=millis();
+      static GroundWindow12 groundWindow;
+      const bool nearStable=groundWindow.push(mm,status,stamp);
       portENTER_CRITICAL(&rangeMux);
-      latestRange={mm,status,stamp,latestRange.seq+1u};
+      latestRange={mm,status,stamp,latestRange.seq+1u,nearStable};
       portEXIT_CRITICAL(&rangeMux);
     }
   }
@@ -1336,6 +1340,7 @@ static void controlStep(float dt) {
       escQuiet=false; escWaking=false; idleStart=0;
       g_thr=0; g_stkRoll=0; g_stkPitch=0; g_stkYaw=0;
       g_fault=0; armRamp=0; slewThr=0;
+      launch12=Launch12{};
       angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
       altFiltMm=0; vzMmS=0; altInt=0; altThrSlew=0; altAzBias=0; altZInt=0; altRefZ=0; altRefV=0; altKfReady=false; touchOk=false; touchProb=0.0f; g_thrOutPrev=0;
       baroZeroPa=baroPa; baroAltMm=0;
@@ -1457,7 +1462,21 @@ static void controlStep(float dt) {
   // Use one coherent distance, status and sequence for this entire control frame.
   const Range12 rangeFrame=readRange();
   const uint32_t tofSeq=rangeFrame.seq,tofAt=rangeFrame.at;
-  const int rngNow = rangeFrame.value(millis());
+  const uint32_t rangeNow=millis();
+  if(!cmdRaw)launch12=Launch12{};
+  if(g_altHold && cmdRaw && !launch12.started){
+    // Recheck the ground at the first powered command, even after a long
+    // zero-throttle wait. A land command on the ground must not start motors.
+    if(requested<420 || !hasRanger || !gyroReady(rangeNow) ||
+       !launch12.begin(rangeFrame,rangeNow)){
+      disarm(requested<420 ? 0 : F_LAUNCH);return;
+    }
+    if(launch12.relative)altKfReady=false;
+  }
+  launch12.observe(rangeFrame,rangeNow,altFiltMm,vzMmS);
+  if(launch12.bridging && (requested<420 || lowBat || autoLowLand))
+    launch12.aborting=true;
+  const int rngNow = launch12.bridging ? -1 : rangeFrame.value(rangeNow);
   const float rCos = cosf(constrain(rollF,-35.f,35.f)/R2D) * cosf(constrain(pitchF,-35.f,35.f)/R2D);
   const float azWorld = (g_az * fmaxf(0.75f, rCos) - 1.0f) * 9810.0f;
   const float yawRel = g_yaw;   // heading relative to takeoff heading
@@ -1473,13 +1492,19 @@ static void controlStep(float dt) {
   if (!g_armed) { altKfReady = false; altFiltMm = 0.0f; vzMmS = 0.0f; terrOffMm = 0.0f; }
   // Ground / (re)initialisation: on the ground (low throttle + short ToF) the observer is reset every tick so
   // z = measured height, bB = static offset, t = 0. The first valid ToF after boot in flight initialises too.
-  const bool kfGround = (thr < 120 && rngNow > 0 && rngNow < 90);
+  const bool relativeGround=launch12.bridging && (!altKfReady || g_thrOutPrev<450);
+  const bool kfGround = relativeGround || (thr < 120 && rngNow > 0 && rngNow < 90);
   // v12.11 (KingKing review): the horizontal KF also stays reset on the ground, so sitting armed on a slightly tilted
   // floor (posConf = 0, no flow updates) can never integrate fake velocity; prediction starts only once airborne.
   if (kfGround) hKfReset(); else if (g_armed && g_mode == M_FLY) hKfPredict(aWxW, aWyW, dt);
   hVelX = hKf.v[0]; hVelY = hKf.v[1];
-  if (rngNow > 0 && (kfGround || !altKfReady)) {
-    altKfReset((float)rngNow * fmaxf(0.75f, rCos), hasBaro ? baroAltMm : -9999.0f, thr);
+  if (relativeGround || (rngNow > 0 && (kfGround || !altKfReady))) {
+    altKfReset(relativeGround ? 0.f : (float)rngNow * fmaxf(0.75f, rCos), hasBaro ? baroAltMm : -9999.0f, thr);
+    if(relativeGround){
+      if(g_thrOutPrev<320)
+        launch12.restBias+=(azWorld-launch12.restBias)/float(++launch12.restSamples);
+      altKf.x[2]=constrain(launch12.restBias,-300.f,300.f);
+    }
     altKfReady = true;
     altLastSeq = tofSeq; baroLastSeq = baroSeq;
   }
@@ -1489,7 +1514,7 @@ static void controlStep(float dt) {
       altKfTofUpdate((float)rngNow * fmaxf(0.75f, rCos), nowMs);
       altLastSeq = tofSeq;
     }
-    if (hasBaro && baroSeq != baroLastSeq) {
+    if (hasBaro && !launch12.bridging && baroSeq != baroLastSeq) {
       altKfBaroUpdate(baroAltMm, g_thrOutPrev, nowMs);   // v12.8: actual throttle (not stick-mapped thr)
       baroLastSeq = baroSeq;
     }
@@ -1537,11 +1562,15 @@ static void controlStep(float dt) {
   // -220 mm/s (was a fixed -320/s throttle ramp: from 1.24 m it hit the ground in 1.2 s -> F_TILT). The open-loop throttle
   // ramp is kept only as the fallback when the altitude KF is unavailable and as the touchdown finish (cuts at once).
   const bool softLandCL = softLanding && g_altActive && requested > 0 && altKfReady && altFiltMm > 1.0f && !touchedDown && !(softLandPrev && rngNow>0 && rngNow<=35 && altFiltMm<=35);
-  const bool altHoldRun = g_altHold && ((requested >= 420 && !autoLowLand) || softLandCL) && altKfReady && altFiltMm > 1.0f;
+  const bool altHoldRun = g_altHold && ((requested >= 420 && !autoLowLand) || softLandCL) && altKfReady && (altFiltMm > 1.0f || launch12.bridging);
   const bool groundPending = ground10.flew && wantsLanding && rngNow>0 &&
       rngNow<=35 && altFiltMm<=35 && !g_altActive;
   const bool softLandRun = softLanding && g_altActive && requested > 0 && !softLandCL;
-  if (softLandRun) {
+  if(launch12.aborting){
+    // A failed acquisition cannot be restarted by a delayed climb packet.
+    // Ramp down from the last actual output, after battery compensation.
+    thr=0;
+  } else if (softLandRun) {
     // rc9: keep thrust at the current controlled value when touchdown is confirmed, then
     // remove it over a short ramp. This avoids the rc8 instant cut that caused the final bump.
     if (!softLandPrev) landThr = constrain(altThrSlew, 0.0f, 930.0f);
@@ -1567,8 +1596,14 @@ static void controlStep(float dt) {
     // Critically damped 2nd-order S-curve reference trajectory (wn=3.2 rad/s, zero jerk!)
     const float wn = 3.2f;
     const float accRef = constrain(wn * wn * (goalMm - altRefZ) - 2.0f * wn * altRefV, -900.0f, 900.0f);
-    altRefV = constrain(altRefV + accRef * dt, softLandCL ? -220.0f : -380.0f, softLandCL ? 220.0f : 380.0f);
-    altRefZ = fmaxf(0.0f, altRefZ + altRefV * dt);
+    if(launch12.bridging){
+      // Do not wind up a 50 cm climb while the aircraft is still on the floor.
+      altRefV=constrain(vzMmS,0.f,300.f);
+      altRefZ=altFiltMm;
+    }else{
+      altRefV = constrain(altRefV + accRef * dt, softLandCL ? -220.0f : -380.0f, softLandCL ? 220.0f : 380.0f);
+      altRefZ = fmaxf(0.0f, altRefZ + altRefV * dt);
+    }
 
     // Outer Z PI -> Target Vz (trained v8-Pro: kp_z=2.63, ki_z=1.11)
     const float zErr = altRefZ - altFiltMm;
@@ -1582,14 +1617,22 @@ static void controlStep(float dt) {
     // (transfer 0.22/s, sum altHoverBase+altInt preserved). Added weight / CG / battery sag are absorbed
     // without retuning; no threshold. altHoverBase survives across flights (reset only at boot).
     {
-      const float tr = 0.22f * altInt * dt;
+      const float tr = launch12.bridging ? 0.f : 0.22f * altInt * dt;
       const float nb = constrain(altHoverBase + tr, 420.0f, 900.0f);
       altInt -= (nb - altHoverBase);
       altHoverBase = nb;
     }
     const float altThr = constrain(altHoverBase + 0.55f * vErr + altInt + 0.044f * accRef - 0.0075f * constrain(azWorld - altAzBias, -12000.0f, 12000.0f), 460.0f, 930.0f);   // v12.8: azCorr inline (KF bias aB)
     // 0.6s soft spin-up from 0 -> 560 prevents 1S inrush brownout reset; zero lag once >= 560!
-    if (altThrSlew < 560.0f) {
+    if (launch12.bridging) {
+      // Short velocity-controlled climb while waiting for rising range data.
+      // Anticipate the motor lag with filtered acceleration, in mm/s^2.
+      launch12.accel+=(azWorld-altAzBias-launch12.accel)*dt/(.020f+dt);
+      const float lift=constrain(640.f+.45f*(210.f-vzMmS)-.025f*launch12.accel,460.f,760.f);
+      altThrSlew=fminf(lift,altThrSlew+950.f*dt);
+    } else if (launch12.relative && rangeNow-launch12.start<1600u) {
+      altThrSlew=fminf(altThr,altThrSlew+950.f*dt);
+    } else if (altThrSlew < 560.0f) {
       altThrSlew = fminf(altThr, altThrSlew + 950.0f * dt);
     } else {
       altThrSlew = altThr;
@@ -1620,6 +1663,10 @@ static void controlStep(float dt) {
     thr = (int)(thr * vc); if (thr > 930) thr = 930;
   }
   if(groundPending && thr>g_thrOutPrev)thr=g_thrOutPrev;
+  if(launch12.aborting){
+    thr=requested>0 ? g_thrOutPrev-(int)ceilf(850.f*dt) : 0;
+    if(thr<=0){disarm(F_LAUNCH);return;}
+  }
   g_thrOutPrev = thr;   // v12.8: final throttle for next tick's baro feed-forward (= blackbox thr column)
 
   DIAG_STAGE(4);
@@ -1904,7 +1951,15 @@ static void controlStep(float dt) {
     r.flight = bbCurFlight;
     r.chirpR = (int16_t)lrintf(identRoll * 100.0f); r.chirpP = (int16_t)lrintf(identPitch * 100.0f);
     r.identInfo = ident168.info();
-    r.dtUs=lrintf(dt*1.e6f); r.flags=(mixLimited?1:0)|(lowBat?2:0);
+    r.dtUs=lrintf(dt*1.e6f); r.flags=(mixLimited?1:0)|(lowBat?2:0)|
+      (launch12.bridging?4:0)|(launch12.aborting?8:0);
+    // Preserve the rejected short return for diagnosis without changing the
+    // meaning of rangeMm or the packed record size. 0xfff denotes unavailable.
+    if(launch12.bridging){
+      const int raw=rangeFrame.mm;
+      const bool valid=rangeFrame.status==0 && raw>=0 && raw<4095 && rangeNow-tofAt<=100u;
+      r.flags|=uint16_t((valid?raw:4095)<<4);
+    }
     uint32_t depth=pending164.fetch_add(1)+1;
     if(xQueueSend(bbQ,&r,0)!=pdTRUE){lost164.fetch_add(1);pending164.fetch_sub(1);}
     else if(depth>peak164.load())peak164.store(depth);
@@ -2171,7 +2226,7 @@ const ready=()=>!practice&&!arming&&!owner&&!confirmStop&&zeroAt<0&&fresh()&&goo
 const zeroReady=()=>!practice&&!arming&&!owner&&!confirmStop&&fresh()&&state?.guard===6&&!state.arm&&!state.mode&&!state.cal&&!state.saving&&!state.d.some(Boolean)&&!state.rpm.some(Boolean)&&zeroAt<0;
 function message(msg,ms=4000){note=msg;noteUntil=performance.now()+ms}
 function clear(){keys.clear();fingers.clear();throttle=0;airborne=false;landing=false;buttons.forEach(b=>b.classList.remove('down'))}
-function faults(f){return ['IMU 异常','操控失联','倾角过大','低电压或电压数据失效','偏航过速','控制超时','电机停转'].filter((x,i)=>f&(1<<i)).join('、')}
+function faults(f){return ['IMU 异常','操控失联','倾角过大','低电压或电压数据失效','偏航过速','控制超时','电机停转','起飞中止，检查地面静置和测距恢复'].filter((x,i)=>f&(1<<i)).join('、')}
 let ws=null,wsOk=false,wsQ=[],wsStateCb=null;
 function wsConnect(){
   if(ws&&(ws.readyState===0||ws.readyState===1))return;
@@ -2235,7 +2290,8 @@ function accept(s,start){
 function groundChecks(s){
   if(s.tofRaw===undefined)return '';
   let z=!s.rn?'测距未采样':s.tofAge>100?'测距过期 '+s.tofAge+' ms':
-    s.rs!==0?'测距状态 '+s.rs:s.tofRaw<15?'测距过近 '+s.tofRaw+' mm':
+    s.rs!==0?'测距状态 '+s.rs:s.tofRaw<=0?'测距无效 '+s.tofRaw+' mm':
+    s.tofRaw<15?(s.nearStable?'已确认近地':'等待近地稳定')+'（原始 '+s.tofRaw+' mm）':
     s.tofRaw>=90?'测距超出起飞范围 '+s.tofRaw+' mm':'测距 '+s.tofRaw+' mm';
   let q=!s.fn?'光流未采样':s.flowAge>40?'光流过期 '+s.flowAge+' ms':
     s.fq<25?'光流偏低 Q '+s.fq:s.flowOk?'光流 Q '+s.fq:'光流未连续 Q '+s.fq;
@@ -2284,7 +2340,7 @@ function render(){
   text('bb',live?(s.saving?'保存中':s.frames?(s.saved?'已保存 ':'')+s.frames+' 帧':'等待记录'):'—');
   text('mode',practice?'离线按键练习':(live&&s.altOn&&s.posOn?'光流定点 + 串级定高':live&&s.altOn?'纯水平悬停 · 串级定高':'自稳 · 手动油门'));
   // v11.0 sensor deck (all values from /api/state; rtt measured locally by fetch round-trip)
-  text('dkAlt',live?((s.altEst!==undefined?s.altEst:'—')+' / '+(s.tof>0?s.tof:s.rn&&s.tofRaw!==undefined?'无效 ('+s.tofRaw+')':'—')+' mm'):'—');
+  text('dkAlt',live?((s.altEst!==undefined?s.altEst:'—')+' / '+(s.tof>0?s.tof:s.rn&&s.tofRaw!==undefined?(s.nearStable?'近地原始 ':'无效 ')+s.tofRaw:'—')+' mm'):'—');
   text('dkFlow',live&&s.fn>0?(s.fx+' / '+s.fy+' / '+s.fq):'—');
   text('dkAtt',live?(s.roll.toFixed(1)+' / '+s.pitch.toFixed(1)+' / '+s.yaw.toFixed(0)+'°'):'—');
   text('dkPow',live?((s.vb/1000).toFixed(2)+'V / '+s.thr):'—');
@@ -2908,10 +2964,10 @@ static void buildStateJson(char* j, size_t n) {
   // Diagnostics only on the larger HTTP and WS buffers. Keep the UDP wire format.
   if(n>=1280 && !g_armed){
     const size_t len=strlen(j);
-    if(len && j[len-1]=='}' && n-len>=100){
-      snprintf(j+len-1,n-len+1,",\"tofRaw\":%d,\"tofAge\":%lu,\"flowAge\":%lu,\"flowOk\":%d}",
+    if(len && j[len-1]=='}' && n-len>=120){
+      snprintf(j+len-1,n-len+1,",\"tofRaw\":%d,\"tofAge\":%lu,\"flowAge\":%lu,\"flowOk\":%d,\"nearStable\":%d}",
         rangeFrame.mm,(unsigned long)(sampled-rangeFrame.at),
-        (unsigned long)(millis()-flowSampleMs),flowVerified()?1:0);
+        (unsigned long)(millis()-flowSampleMs),flowVerified()?1:0,rangeFrame.nearStable?1:0);
     }
   }
 }
