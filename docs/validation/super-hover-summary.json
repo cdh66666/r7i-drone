@@ -1,0 +1,30 @@
+{
+  "gains": {
+    "kp": 0.85,
+    "kv": 2.6,
+    "ki": 0.06,
+    "kb": 0.25,
+    "tilt_limit": 8.0,
+    "flow_tau": 0.012,
+    "observer_tau": 0.14,
+    "deadband": 0.002
+  },
+  "summary": {
+    "nav6-baseline": {
+      "max_dev_mm": 19.822331956503625,
+      "path_mm": 45.59432599795923,
+      "rms_rate_dps": 7.017695869707564,
+      "final_mm": 16.60247903206527,
+      "max_dev_p95_mm": 59.71807310985961,
+      "pass_joint": 58
+    },
+    "super-candidate": {
+      "max_dev_mm": 18.02388212450399,
+      "path_mm": 38.57530395606448,
+      "rms_rate_dps": 5.937554895643684,
+      "final_mm": 16.63203727014434,
+      "max_dev_p95_mm": 51.737011353617724,
+      "pass_joint": 49
+    }
+  }
+}

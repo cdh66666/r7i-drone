@@ -2,6 +2,8 @@
 
 **2026-12-20 当前实机 · `rc12-nav6a-bench`**　已烧录并读回，含定高失联等待、水平位移和悬停控制更新、紧凑遥测与压缩首页。新版飞行台已验证，外接供电锁生效，未解锁试飞。摔后检查与拆桨台架验证仍待完成。[飞控与通信实测](docs/validation/rc12-nav6.md) · [单轴悬停仿真](docs/validation/hover6-comparison.png)
 
+**2026-12-20 超级仿真验收**　已建立 500 Hz、142.9 g、光流延迟/偏置/掉帧、IMU 偏差、电机延迟和扰动注入环境。超级候选降低了平均偏移，却降低了联合验收通过数量，未刷入实机。[问题地图和逐场结果](docs/validation/super-hover.md) · [可视化](docs/validation/super-hover-dashboard.png)
+
 **2026-12-20 失联处理更新**　机主确认掉落前没有额外操作，操控与图传均卡顿。`rc12-nav5-bench` 已在后续更新中烧录并被 nav6 系列替代。定高飞行中断联先刹停，等待重连，未获得可靠起点时超时缓降。返航仅做了仿真实验。[失联和重连验证](docs/validation/rc12-nav5.md) · [对照图](docs/validation/nav5-comparison.png)
 
 **2026-12-20 试飞后暂停复飞**　试飞版本为 `rc12-nav3`。机主报告持续漂移后掉落。已取回全部 9,550 帧，末帧仍有高度及动力，停桨来源未记录。旧控制台在多种非急停操作下可能发送停桨请求。`rc12-nav4-bench` 为离线候选，未上机。[事故复盘与修复验证](docs/validation/rc12-nav4.md) · [实机记录图](docs/validation/nav3-review.png)
