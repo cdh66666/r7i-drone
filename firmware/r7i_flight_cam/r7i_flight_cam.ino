@@ -76,7 +76,8 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc15-flowbias-groundcam"
+#include "vision16.h"
+#define FW_VER "r7i-v12.40-rc16-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -281,9 +282,14 @@ static FlowFrame12 motion;
 static Release12 release;
 static Station12 station;
 static float leadX=0,leadY=0;
-#ifdef R7I_HOST_RESIDUAL_TEST
 static HoverResidual12 hoverR,hoverP;
-#endif
+static Vision16 g_vis;
+static portMUX_TYPE g_visMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool g_visNav = true;
+static volatile uint32_t g_camLastClientMs = 0;
+static uint8_t* g_camTxBuf = nullptr;
+static constexpr size_t CAM_TX_CAP = 65536u;
+static inline uint32_t visNowUs() { return (uint32_t)micros(); }
 static bool softLandPrev=false; static float landThr=0;
 static uint32_t touchNearMs=0;   // rc9: require a real near-ground interval before touchdown latch
 static Contact10 ground10;
@@ -990,9 +996,7 @@ static void bbStart() {
 static void resetFlowHistory(){
   release={};
   station={};
-#ifdef R7I_HOST_RESIDUAL_TEST
   hoverR.seeded=hoverP.seeded=false;
-#endif
   flowVxF=flowVyF=velWx=velWy=flowAx=flowAy=0;
   flowBiasWx=flowBiasWy=0; flowBiasSince=0;
   sampleConf169=posConf=0;
@@ -1001,9 +1005,10 @@ static void resetFlowHistory(){
 static void resetNavigation(){
   motion={};
   leadX=leadY=0;
-#ifdef R7I_HOST_RESIDUAL_TEST
   hoverR={};hoverP={};
-#endif
+  portENTER_CRITICAL(&g_visMux);
+  g_vis.reanchorReq=true;
+  portEXIT_CRITICAL(&g_visMux);
   resetFlowHistory();
   hKfReset();
   posEstX=posEstY=posRefX=posRefY=0;
@@ -1737,16 +1742,13 @@ static void controlStep(float dt) {
     const float wTiltP = 1.0f / (1.0f + tq4);
     sampleConf169 = wThrP * fminf(1.f,fmaxf(0.f,wAltP)) * wFlowP * wTiltP;
     posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
-#ifdef R7I_HOST_RESIDUAL_TEST
     const bool learnTrim=posConf>.65f && hM>.25f && fabsf(stkYawF)<.02f &&
        hypotf(stkRollF,stkPitchF)<.02f && hypotf(vxOut,vyOut)<.20f &&
        tiltD<5.f;
     hoverR.update(rollF,vxOut,flowDt,learnTrim);
     hoverP.update(pitchF,vyOut,flowDt,learnTrim);
-#endif
     {
-      // v12.4 clean world-frame optical-flow velocity (LPF + spike clamp above); flight-verified axes:
-      // +roll -> +dx (right = +x), +pitch -> +dy (v12.2 convention, reconfirmed by v12.3 data)
+      // v12.40-rc16-pro: apply constrained optical-flow bias observer to BOTH KF velocity and position integration
       const float vxB = flowVxF;
       const float vyB = flowVyF;
       const float rawWvx = vxB * cyaw - vyB * syaw;   // standard body->Earth rotation [[c,-s],[s,c]]
@@ -1759,23 +1761,23 @@ static void controlStep(float dt) {
         if (!flowBiasSince) flowBiasSince=millis();
         if (millis()-flowBiasSince>=350u) {
           const float kb=fminf(.08f,flowDt/.80f);
-          flowBiasWx += kb*(rawWvx-flowBiasWx);
-          flowBiasWy += kb*(rawWvy-flowBiasWy);
+          flowBiasWx = constrain(flowBiasWx + kb*(rawWvx-flowBiasWx), -0.08f, 0.08f);
+          flowBiasWy = constrain(flowBiasWy + kb*(rawWvy-flowBiasWy), -0.08f, 0.08f);
         }
       } else if (fabsf(stkRollF)>.03f || fabsf(stkPitchF)>.03f || fabsf(stkYawF)>.03f) {
         flowBiasSince=0;
       }
       const float vWx = rawWvx-flowBiasWx;
       const float vWy = rawWvy-flowBiasWy;
-      // Filtered m/s at the measured interval, with the existing KF confidence gate.
+      // Filtered m/s at the measured interval, with bias removed and existing KF confidence gate.
       if (hKf.ready) {
         const float vxBm = vxOut;
         const float vyBm = vyOut;
-        const float vWxm = vxBm * cyaw - vyBm * syaw;
-        const float vWym = vxBm * syaw + vyBm * cyaw;
+        const float vWxm = (vxBm * cyaw - vyBm * syaw) - flowBiasWx;
+        const float vWym = (vxBm * syaw + vyBm * cyaw) - flowBiasWy;
         // v12.13: flow velocity quantum grows with height (1 px ~ hM/18 m/s) -> measurement variance ~ hM^2
         const float hSc = hM / 0.35f;
-        const float Rm = 0.0080f * hSc * hSc + 0.0040f * (1.0f - posConf);   // v12.19: flow velocity variance scales with hM^2 (1 px quantum = hM/18 m/s); hSc^3 made the KF ignore flow above 1 m -> 1.5 m drift
+        const float Rm = 0.0080f * hSc * hSc + 0.0040f * (1.0f - posConf);
         hKfUpdateAxis(0, vWxm, Rm,blend169(posConf));
         hKfUpdateAxis(1, vWym, Rm,blend169(posConf));
         hVelX = hKf.v[0]; hVelY = hKf.v[1];
@@ -1797,8 +1799,10 @@ static void controlStep(float dt) {
   leadX=leadY=0;
   if(result==FlowFrame12::Accepted){
     const float navDt=motion.distanceStep(g_posHold,hKf.ready,posConf,age169,motion.seconds);
-    posEstX=constrain(posEstX+(vxOut*cyaw-vyOut*syaw)*navDt,-30.f,30.f);
-    posEstY=constrain(posEstY+(vxOut*syaw+vyOut*cyaw)*navDt,-30.f,30.f);
+    const float navVx=(vxOut*cyaw-vyOut*syaw)-flowBiasWx;
+    const float navVy=(vxOut*syaw+vyOut*cyaw)-flowBiasWy;
+    posEstX=constrain(posEstX+navVx*navDt,-30.f,30.f);
+    posEstY=constrain(posEstY+navVy*navDt,-30.f,30.f);
   }
   if(motion.valid && g_posHold && hKf.ready && posConf>.65f && age169<=FlowFrame12::maxAgeMs){
     const float speed=hypotf(hVelX,hVelY);
@@ -1830,42 +1834,41 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
+    // v12.40-rc16-pro: smooth overdamped analytic state feedback (wn=1.15, zeta=1.05, c=0.95)
+    // Removes the Station12 80%-drop/270%-spike deadzone limit cycle and adds bounded Core-0 visual anchor fusion.
     const float KU_H = 9.81f * PI_F / 180.0f;             // (m/s^2) per deg of tilt
-    // Offline replay of the v12.39-r blackbox shows good flow quality in released-stick
-    // windows, but the 0.7 rad/s loop takes too long to correct a small position error.
-    // Increase the closed-loop response conservatively while keeping the same damping,
-    // tilt limits, flow confidence gate, and integral limits.
-    const float WN_H = 0.85f, ZETA_H = 1.0f, CH_H = 0.85f;
+    const float WN_H = 1.15f, ZETA_H = 1.05f, CH_H = 0.95f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
+    // Bounded front-camera visual anchor absolute-drift correction (only when hovering level with high scene confidence)
+    if (g_visNav && g_armed && posConf > 0.65f && pilotWeight < 0.05f &&
+        fabsf(stkYawF) < 0.02f && fabsf(rollF) < 4.5f && fabsf(pitchF) < 4.5f) {
+      float vConf, vDxPx; bool vLock; uint32_t vMs;
+      portENTER_CRITICAL(&g_visMux);
+      vConf = g_vis.conf; vDxPx = g_vis.dxPx; vLock = g_vis.locked; vMs = g_vis.lastMs;
+      portEXIT_CRITICAL(&g_visMux);
+      if (vLock && vConf >= 65.0f && (uint32_t)(nowMs - vMs) < 350u) {
+        // Scene shifting +dxPx right implies drone drifted left (-x body); gently pull posEst to eliminate unobservable drift
+        const float visErrB = constrain(-vDxPx * 0.0022f, -0.06f, 0.06f);
+        const float corrRate = constrain((visErrB - (posEstX - posRefX) * cyaw - (posEstY - posRefY) * syaw) * 0.35f, -0.008f, 0.008f);
+        posEstX = constrain(posEstX + corrRate * cyaw * dt, -30.0f, 30.0f);
+        posEstY = constrain(posEstY + corrRate * syaw * dt, -30.0f, 30.0f);
+      }
+    }
     float brakeX,brakeY;
     release.step(vRefX,vRefY,hVelX,hVelY,dt,wPosBlend,posRefX,posRefY,brakeX,brakeY);
     const float exX = posRefX - posEstX, exY = posRefY - posEstY;
     const float evX = vRefX - hVelX,     evY = vRefY - hVelY;
-    station.step(dt,pilotWeight,stkYawF,posConf,hM,exX,exY);
-    // Close to the hold point, do not accumulate optical quantisation as
-    // a sustained disturbance. Keep velocity damping and the learned trim.
-    const float nearWeight=station.weight-station.restore;
-    const float deltaKp=KP_H*(1.7f*station.restore-.8f*nearWeight);
-    const float deltaKv=KV_H*(.95f*station.restore-.1f*nearWeight);
-    const float extraX=deltaKp*exX+deltaKv*evX;
-    const float extraY=deltaKp*exY+deltaKv*evY;
-    const float limit=1.35f/fmaxf(1.35f,hypotf(extraX,extraY));
-    const float integrate=(1.0f-nearWeight)*(1.0f-pilotWeight)*posConf*dt;
+    const float integrate=(1.0f-pilotWeight)*posConf*dt;
     posIntR=constrain(posIntR+g_flowSignR*KI_H*exX*integrate,-8.5f,8.5f);
     posIntP=constrain(posIntP+g_flowSignP*KI_H*exY*integrate,-8.5f,8.5f);
-    const float tWx = constrain(g_flowSignR * (KP_H*exX+KV_H*evX+limit*extraX+brakeX/KU_H) + posIntR, -11.0f, 11.0f);
-    const float tWy = constrain(g_flowSignP * (KP_H*exY+KV_H*evY+limit*extraY+brakeY/KU_H) + posIntP, -11.0f, 11.0f);
+    const float tWx = constrain(g_flowSignR * (KP_H*exX+KV_H*evX+brakeX/KU_H) + posIntR, -11.0f, 11.0f);
+    const float tWy = constrain(g_flowSignP * (KP_H*exY+KV_H*evY+brakeY/KU_H) + posIntP, -11.0f, 11.0f);
     const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
     const float trP = -tWx * syaw + tWy * cyaw;
-#ifdef R7I_HOST_RESIDUAL_TEST
     flowTrimR=trim169(flowTrimR,constrain(trR+hoverR.trim,-11.f,11.f),posConf,dt);
     flowTrimP=trim169(flowTrimP,constrain(trP+hoverP.trim,-11.f,11.f),posConf,dt);
-#else
-    flowTrimR=trim169(flowTrimR,station.target(trR,rollF,dt,station.roll),posConf,dt);
-    flowTrimP=trim169(flowTrimP,station.target(trP,pitchF,dt,station.pitch),posConf,dt);
-#endif
   }
 
   DIAG_STAGE(5);
@@ -3001,6 +3004,7 @@ static bool camInit() {
     return false;
   }
   g_camOK = true;
+  if (!g_camTxBuf && psramFound()) g_camTxBuf = (uint8_t*)ps_malloc(CAM_TX_CAP);
   sensor_t* s = esp_camera_sensor_get();
   if (s) {
     s->set_vflip(s, 0);
@@ -3010,8 +3014,36 @@ static bool camInit() {
   return true;
 }
 
-// v12.36: console state-poll cadence (ms between 'G'/HTTP /api/state requests) used as a continuous Wi-Fi
-// contention signal for the camera stream; see camStreamHandler. No threshold switch: it only feeds pressure.
+static void runVisionOnFrame(const camera_fb_t* fb) {
+  if (!fb || !fb->buf || fb->len < 64) return;
+  const uint32_t t0 = visNowUs();
+  const uint32_t nowMs = millis();
+  // Run JPEG Y-DC extraction + sub-pixel ZSAD anchor tracking on Core 0 (zero impact on Core 1)
+  Vision16* v = &g_vis;
+  bool reReq = false;
+  portENTER_CRITICAL(&g_visMux);
+  reReq = v->reanchorReq;
+  portEXIT_CRITICAL(&g_visMux);
+  if (reReq) v->reanchorReq = true;
+  v->processJpeg(fb->buf, fb->len, nowMs, t0, visNowUs);
+}
+
+static void visionIdleTask(void*) {
+  for (;;) {
+    if (!g_camOK || otaOpen || (uint32_t)(millis() - g_camLastClientMs) < 1500u) {
+      vTaskDelay(pdMS_TO_TICKS(150));
+      continue;
+    }
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (fb) {
+      runVisionOnFrame(fb);
+      esp_camera_fb_return(fb);
+    }
+    vTaskDelay(pdMS_TO_TICKS(g_armed ? 80 : 100));  // ~10-12 Hz onboard visual anchor when FPV stream is closed
+  }
+}
+
+// v12.40-rc16-pro: single-write PSRAM MJPEG + TCP_NODELAY + Core-0 onboard visual anchor
 static volatile uint32_t g_lastGAt=0;
 static volatile uint16_t g_gGap=140;
 static esp_err_t camStreamHandler(httpd_req_t* req) {
@@ -3019,6 +3051,11 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
   if (!g_camOK) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera not initialized");
     return ESP_FAIL;
+  }
+  {
+    int fd = httpd_req_to_sockfd(req);
+    int one = 1;
+    if (fd >= 0) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   }
   static const char* _CT = "multipart/x-mixed-replace;boundary=r7iframe";
   static const char* _PART = "\r\n--r7iframe\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
@@ -3028,29 +3065,36 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
   char hdr[96];
   while (!otaOpen) {
     const uint32_t fStart = millis();
+    g_camLastClientMs = fStart;
     unsigned period=video.period(g_armed,fStart-g_lastStick,linkStage!=0);
-    // The state endpoint and pilot acknowledgements share the same radio.
-    // If their observed cadence widens, reduce camera airtime immediately.
-    // This keeps the control/telemetry path responsive during FPV viewing.
-    if (g_gGap >= 320u) period = period < 500u ? 500u : period;
-    else if (g_gGap >= 200u) period = period < 300u ? 300u : period;
-    if(!period){vTaskDelay(pdMS_TO_TICKS(40));continue;}
+    // Smooth 16 FPS on ground when link is healthy; never false-throttle on normal /api/state poll cadence
+    if (!g_armed && !video.slow) period = 62u;
+    if(!period){vTaskDelay(pdMS_TO_TICKS(35));continue;}
     camera_fb_t* fb = esp_camera_fb_get();
-    if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
-    // Capture can block. Do not enqueue a frame after a new control gap.
+    if (!fb) { vTaskDelay(pdMS_TO_TICKS(15)); continue; }
+    // Run onboard 40x30 JPEG-DC visual anchor right here on Core 0 (< 1.5 ms)
+    runVisionOnFrame(fb);
     if(!video.period(g_armed,millis()-g_lastStick,linkStage!=0)){
       esp_camera_fb_return(fb);continue;
     }
     int hlen = snprintf(hdr, sizeof(hdr), _PART, (unsigned)fb->len);
-    esp_err_t res = httpd_resp_send_chunk(req, hdr, hlen);
-    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
-    esp_camera_fb_return(fb);
+    esp_err_t res = ESP_OK;
+    if (g_camTxBuf && hlen > 0 && (size_t)hlen + fb->len <= CAM_TX_CAP) {
+      memcpy(g_camTxBuf, hdr, (size_t)hlen);
+      memcpy(g_camTxBuf + hlen, fb->buf, fb->len);
+      esp_camera_fb_return(fb);
+      res = httpd_resp_send_chunk(req, (const char*)g_camTxBuf, (size_t)hlen + fb->len);
+    } else {
+      res = httpd_resp_send_chunk(req, hdr, hlen);
+      if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
+      esp_camera_fb_return(fb);
+    }
     const uint32_t spent = (uint32_t)(millis() - fStart);
     if (res != ESP_OK) break;
     video.sent(millis(),spent);
-    const unsigned next=video.period(g_armed,millis()-g_lastStick,linkStage!=0);
+    const unsigned next = (!g_armed && !video.slow) ? 62u : video.period(g_armed,millis()-g_lastStick,linkStage!=0);
     const unsigned interval=next>period?next:period;
-    vTaskDelay(pdMS_TO_TICKS(interval>spent+10u ? interval-spent : 10u));
+    vTaskDelay(pdMS_TO_TICKS(interval>spent+5u ? interval-spent : 5u));
     g_camFrames++;
   }
   return ESP_OK;
@@ -3071,19 +3115,25 @@ static void startCamStreamServer() {
   }
 }
 
-static const char CAM_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>R7i FPV</title>
-<style>body{margin:0;background:#111;color:#eee;font-family:system-ui;text-align:center}img{max-width:100%;max-height:78vh;background:#000;border-radius:8px;margin-top:8px}.bar{padding:8px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}button{padding:6px 12px;border-radius:6px;border:1px solid #444;background:#222;color:#eee;cursor:pointer}</style></head>
-<body><div class=bar><b id=st>R7i FPV</b>
-<button onclick="cfg('qvga',14)">QVGA 320x240</button>
-<button onclick="cfg('cif',14)">CIF 400x296</button>
-<button onclick="cfg('vga',16)">VGA 640x480</button>
-<button onclick="window.open('/api/cam/jpg')">抓拍 JPG</button>
-<button onclick="fetch('/api/cam/reinit').then(()=>location.reload())">重连摄像头</button></div>
-<img id=v>
+static const char CAM_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>R7i FPV + Visual Anchor</title>
+<style>body{margin:0;background:#111;color:#eee;font-family:system-ui;text-align:center}.wrap{position:relative;display:inline-block;margin-top:8px}img{max-width:100%;max-height:76vh;background:#000;border-radius:8px;display:block}canvas{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}.bar{padding:8px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;align-items:center}button{padding:6px 12px;border-radius:6px;border:1px solid #444;background:#222;color:#eee;cursor:pointer}.hud{font-size:13px;color:#7ee787;font-family:monospace;padding:4px 10px;background:#1b222c;border-radius:6px}</style></head>
+<body><div class=bar><b id=st>R7i FPV</b><span class=hud id=vh>视觉锚点初始化...</span>
+<button onclick="fetch('/api/cam/reanchor',{method:'POST'})">重新锁定视觉锚点</button>
+<button onclick="window.open('/api/cam/jpg')">抓拍 JPG</button></div>
+<div class=wrap><img id=v><canvas id=c width=320 height=240></canvas></div>
 <script>
 const host=location.hostname;document.getElementById('v').src='http://'+host+':81/stream';
-function cfg(sz,q){fetch('/api/cam/config?size='+sz+'&q='+q).then(r=>r.json()).then(d=>document.getElementById('st').textContent='R7i FPV '+JSON.stringify(d));}
-fetch('/api/cam/status').then(r=>r.json()).then(d=>document.getElementById('st').textContent='R7i FPV ok='+d.ok+' psram='+d.psram+(d.ok?'':' err='+d.err));
+const ctx=document.getElementById('c').getContext('2d');
+setInterval(()=>fetch('/api/state').then(r=>r.json()).then(d=>{
+  document.getElementById('vh').textContent='LOCK='+(d.visLock?1:0)+' CONF='+(d.visConf||0).toFixed(0)+'% DX='+(d.visDx||0).toFixed(1)+'px DY='+(d.visDy||0).toFixed(1)+'px '+((d.visUs||0)/1000).toFixed(2)+'ms '+(d.visFps||0).toFixed(1)+'Hz';
+  ctx.clearRect(0,0,320,240);
+  ctx.strokeStyle='rgba(255,255,255,0.45)';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(150,120);ctx.lineTo(170,120);ctx.moveTo(160,110);ctx.lineTo(160,130);ctx.stroke();
+  const x=160+(d.visDx||0),y=120+(d.visDy||0);
+  ctx.strokeStyle=(d.visConf||0)>=65?'#3fb950':'#f0883e';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(160,120);ctx.lineTo(x,y);ctx.stroke();
+  ctx.beginPath();ctx.arc(x,y,8,0,Math.PI*2);ctx.stroke();
+}).catch(()=>{}),250);
 </script></body></html>)HTML";
 
 
@@ -3203,7 +3253,7 @@ static void buildParamsJson(char* j, size_t n) {
 static void handleState() {
   // Extend only HTTP state; UDP and WebSocket packet sizes stay unchanged.
   { const uint32_t gn=millis(); if (g_lastGAt) { const uint32_t gap=gn-g_lastGAt; g_gGap=(uint16_t)constrain((float)gap,0.0f,2000.0f); } g_lastGAt=gn; }
-  char j[1400];
+  char j[1650];
   buildStateJson(j, sizeof(j));
   const size_t len = strlen(j);
   if (!len || j[len-1] != '}') { server.send(500,"text/plain","state truncated"); return; }
@@ -3212,13 +3262,14 @@ static void handleState() {
   const uint32_t now=millis();
   const size_t room=sizeof(j)-len+1;
   const IPAddress lip = WiFi.localIP();
-  // v12.14: sta (connected?), sip (our STA address), rssi (dBm) so remote users see where/how strong the company link is
-  const int used=snprintf(j+len-1,room,",\"escAgeMs\":[%u,%u,%u,%u],\"stations\":%d,\"sta\":%d,\"sip\":\"%u.%u.%u.%u\",\"rssi\":%d,\"kr\":%.1f,\"kp\":%.1f,\"cr\":%.2f,\"cp\":%.2f}",
+  const int used=snprintf(j+len-1,room,",\"escAgeMs\":[%u,%u,%u,%u],\"stations\":%d,\"sta\":%d,\"sip\":\"%u.%u.%u.%u\",\"rssi\":%d,\"kr\":%.1f,\"kp\":%.1f,\"cr\":%.2f,\"cp\":%.2f,\"visOk\":%d,\"visLock\":%d,\"visConf\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visUs\":%lu,\"visFps\":%.1f,\"visNav\":%d,\"fbx\":%.4f,\"fby\":%.4f}",
     (unsigned)escAgeMs(now,last[0]),(unsigned)escAgeMs(now,last[1]),
     (unsigned)escAgeMs(now,last[2]),(unsigned)escAgeMs(now,last[3]),
     (int)WiFi.softAPgetStationNum(), (WiFi.status()==WL_CONNECTED)?1:0,
     (unsigned)lip[0],(unsigned)lip[1],(unsigned)lip[2],(unsigned)lip[3], (int)WiFi.RSSI(),
-    0.0,(double)0.0,1.0,(double)1.0);
+    0.0,(double)0.0,1.0,(double)1.0,
+    g_camOK?1:0, g_vis.locked?1:0, (double)g_vis.conf, (double)g_vis.dxPx, (double)g_vis.dyPx,
+    (unsigned long)g_vis.lastUs, (double)g_vis.fps, g_visNav?1:0, (double)flowBiasWx, (double)flowBiasWy);
   if (used<0 || (size_t)used>=room) { server.send(500,"text/plain","state overflow"); return; }
   sendJson(j);
 }
@@ -4033,10 +4084,18 @@ void setup() {
   server.on("/cam", []() { server.send_P(200, "text/html; charset=utf-8", CAM_HTML); });
   server.on("/api/cam/status", []() {
   
-    char buf[160];
-    snprintf(buf, sizeof(buf), "{\"ok\":%d,\"err\":\"0x%x\",\"psram\":%d,\"frames\":%u}",
-             g_camOK ? 1 : 0, (unsigned)g_camErr, psramFound() ? 1 : 0, (unsigned)g_camFrames);
+    char buf[220];
+    snprintf(buf, sizeof(buf), "{\"ok\":%d,\"err\":\"0x%x\",\"psram\":%d,\"frames\":%u,\"visLock\":%d,\"visConf\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visUs\":%lu,\"visFps\":%.1f}",
+             g_camOK ? 1 : 0, (unsigned)g_camErr, psramFound() ? 1 : 0, (unsigned)g_camFrames,
+             g_vis.locked ? 1 : 0, (double)g_vis.conf, (double)g_vis.dxPx, (double)g_vis.dyPx,
+             (unsigned long)g_vis.lastUs, (double)g_vis.fps);
     server.send(200, "application/json", buf);
+  });
+  server.on("/api/cam/reanchor", HTTP_POST, []() {
+    portENTER_CRITICAL(&g_visMux);
+    g_vis.reanchorReq = true;
+    portEXIT_CRITICAL(&g_visMux);
+    sendJson("{\"ok\":1,\"reanchor\":1}");
   });
   server.on("/api/cam/jpg", []() {
     // v9.7: allow low-rate FPV snapshot while armed (Core 0)
@@ -4097,6 +4156,7 @@ void setup() {
   xTaskCreatePinnedToCore(ctrlTask, "ctrl", 4096, nullptr, 5, nullptr, 1);
   // v12.8: I2C/SPI sensor polling runs in its own task on core 0 (was in loop() on core 1 together with HTTP/DNS)
   xTaskCreatePinnedToCore(measTask, "meas", 4096, nullptr, 4, nullptr, 0);
+  if (g_camOK) xTaskCreatePinnedToCore(visionIdleTask, "vis", 4096, nullptr, 1, nullptr, 0);
 
   Serial.println();
   Serial.println("#BOOT,R7i," FW_VER ",AP_MODE,X4,PID");
@@ -4138,13 +4198,15 @@ void loop() {
   }
 
   { const uint8_t ids=ident168.state; digitalWrite(PIN_LED, g_armed ? (ids==2?((now/100)&1):(ids==1?((now/250)&1):HIGH)) : ((now/500)&1)); }
-  // 状态快照（200 ms）：本地 Web Serial 页靠这个刷界面，内容与 /api/state 完全一致
+  // 状态快照（200 ms）：仅在未解锁且 USB 串口确实有写缓冲时组装 JSON，避免空跑抢占 Core 1
   static uint32_t lastS = 0;
   if (now - lastS >= 200) {
     lastS = now;
-    char js[1024];
-    buildStateJson(js, sizeof(js));
-    if (!g_armed && Serial.availableForWrite() > 600) Serial.printf("#S,%s\n", js);   // v12.12: no USB-serial dump while armed
+    if (!g_armed && Serial.availableForWrite() > 600) {
+      char js[1024];
+      buildStateJson(js, sizeof(js));
+      Serial.printf("#S,%s\n", js);
+    }
   }
   delay(1);
 }
