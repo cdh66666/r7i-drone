@@ -1,36 +1,62 @@
 {
+  "model": {
+    "dt_s": 0.01,
+    "duration_s": 20.0,
+    "mass_g": 142.9,
+    "plant": "horizontal acceleration with motor/attitude lag, drag and bounded gust",
+    "observer": "IMU prediction + delayed optical-flow innovation and slow bias estimate",
+    "status": "offline simulation only"
+  },
   "theta": [
-    1.1978502703875393,
-    2.428634563308821,
-    0.1392325386169782,
-    0.061839828785278744,
-    0.20237805997140912,
-    0.0177578840216324
+    1.0369492248647778,
+    2.820310561329398,
+    0.600224099590301,
+    0.7514893956836644,
+    0.10596173036956848,
+    1.6872051173882163,
+    0.02930261264336386,
+    0.10341753363029607
   ],
   "learning": [
-    3.860617258751922,
-    3.86121340103378,
-    3.857320984938176,
-    3.859016136113676,
-    3.859318955239311,
-    3.858648529023738,
-    3.8594121097689142,
-    3.858862682587606
+    3.378392197340044,
+    2.934728902811229,
+    2.9823984368808736,
+    2.8970456488130467,
+    2.8936679437637776,
+    2.8744769854815537,
+    2.8728227622927363,
+    2.8921246207334774,
+    2.861823638411189,
+    2.8581833669305694
   ],
   "summary": {
     "baseline": {
-      "max_error_mm": 531.1060143098898,
-      "path_mm": 192.23529546230483,
-      "end_error_mm": 184.48677638729023,
-      "dock_success": 0,
-      "return_success": 2
+      "all_max_error_p50_mm": 280.28781972918864,
+      "all_max_error_p95_mm": 358.75581685709926,
+      "all_path_p50_mm": 1106.600156107428,
+      "hover_max_error_p50_mm": 68.78387965757177,
+      "hover_max_error_p95_mm": 157.70279094207976,
+      "hover_10s_path_p50_mm": 60.470846500295224,
+      "hover_pass_5mm": 0,
+      "return_end_p50_mm": 73.82197983996315,
+      "return_under_50mm": 6,
+      "dock_success": 7,
+      "level_rms_p50_deg": 0.2014514355818799,
+      "high_frequency_acc_rms_p50": 0.021826842845754278
     },
     "rl_candidate": {
-      "max_error_mm": 531.9403244945627,
-      "path_mm": 192.23529546230483,
-      "end_error_mm": 182.1889510368273,
-      "dock_success": 0,
-      "return_success": 2
+      "all_max_error_p50_mm": 77.08946083298551,
+      "all_max_error_p95_mm": 250.0,
+      "all_path_p50_mm": 1170.2938543762443,
+      "hover_max_error_p50_mm": 35.200669492668396,
+      "hover_max_error_p95_mm": 68.82653971060495,
+      "hover_10s_path_p50_mm": 32.70912488568824,
+      "hover_pass_5mm": 0,
+      "return_end_p50_mm": 68.71805232858831,
+      "return_under_50mm": 10,
+      "dock_success": 6,
+      "level_rms_p50_deg": 0.339210142588342,
+      "high_frequency_acc_rms_p50": 0.025868956394291154
     }
   }
 }
