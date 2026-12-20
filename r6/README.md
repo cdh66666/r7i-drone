@@ -1,5 +1,7 @@
 # R6 无护架 · 2026-12-19
 
+[方案 A 闭环测试](plan_a.md) · [悬停视频](logs/planA.mp4) · [往返和停车](logs/routeA.png) · 离线候选，未达标。
+
 ## 机主选定的飞行观感目标
 
 以 Bitcraze [Crazyflie 2.0 Flow deck](https://www.youtube.com/watch?v=90Eho7ocZfg) 为参考。允许轻微低频摆动，重点看悬停时有无持续走远、密集抖动，轨迹转向是否流畅、停下是否反复回摆。保留最大偏移、最差 10 秒路程与高频角速度作为独立量化记录。不得从演示片推断达到了毫米级指标。

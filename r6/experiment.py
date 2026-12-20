@@ -64,6 +64,9 @@ if os.environ.get('R6_FUSION4')=='1':
     if os.environ.get('R6_SENSOR11')=='1':
         from sensor_run import extend11
         extend11(patch)
+        if os.environ.get('R6_A')=='1':
+            from vertical_a import couple
+            couple(patch)
         if os.environ.get('R6_ORIGIN5')=='1':
             from origin5 import origin_patch
             origin_patch(patch)

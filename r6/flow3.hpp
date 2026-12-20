@@ -1,6 +1,8 @@
 #pragma once
 // Causal per-axis rotation discrimination. The state contains no plant data.
 struct Optical3{
+  bool rawRotation=false;
+  double evidence=0;
   Rotation5 hist;
   double previous[2]={},power[2]={.002,.002},clock=0,integral=0,old=0,weight=.5;
   bool primed=false;
@@ -17,7 +19,10 @@ struct Optical3{
         previous[j]=v[j];
       }
       // Use the preceding frames' evidence when correcting the current count.
-      out+=weight*(exposure-inst);
+      if(rawRotation){
+        evidence=clamp(.995*evidence+log((power[0]+.00015)/(power[1]+.00015)),-20.,20.);
+        out+=(exposure-inst)/(1+exp(-evidence));
+      }else out+=weight*(exposure-inst);
       weight=1/(1+pow((power[1]+.00015)/(power[0]+.00015),5));
       old=integral;primed=true;
     }else primed=false;

@@ -1,4 +1,8 @@
 def extend11(patch):
+    patch(' Optical3 flowR,flowP;', ''' Optical3 flowR,flowP;
+    flowR.rawRotation=flowP.rawRotation=(version&4096);''')
+    for name,raw,filtered in [('flowR','gx11','g_gr'),('flowP','gy11','g_gp')]:
+        patch(name+'.correct('+filtered+',',name+'.correct((version&4096)?'+raw+':'+filtered+',')
     patch('#include "imu4.hpp"','#include "imu4.hpp"\n#include "../firmware/r7i_flight_cam/sensor11.h"')
     patch('    Fusion4 fx,fy;', '''    Fusion4 fx,fy;
     Imu11 ix,iy;Flow11 smooth11x,smooth11y,px11,py11;
@@ -33,6 +37,12 @@ def extend11(patch):
      time11=0;
    }
    if(version&256){''')
+    patch('   time11+=dt;', '''   if(fresh && (version&4096)){
+      double k=.15+.046/(.001*altFiltMm);
+      flowX+=k*(gx11-g_gr);flowY+=k*(gy11-g_gp);
+   }
+   fx.sync=fy.sync=(version&8192);
+   time11+=dt;''')
     patch('rollF,g_gr,ax4,fresh','rollF,g_gr,(version&512)?ix.a:ax4,fresh')
     patch('pitchF,g_gp,ay4,fresh','pitchF,g_gp,(version&512)?iy.a:ay4,fresh')
     patch('%.6f,%.6f\\n",2*i','%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d\\n",2*i')

@@ -1,8 +1,10 @@
 import os
-os.environ['REVIEW_TRACE']='logs/audit2.csv'
+plan=os.getenv('R6_VIDEO_A')=='1'
+name='logs/planA' if plan else 'logs/audit5'
+os.environ['REVIEW_TRACE']='logs/planA1.csv' if plan else 'logs/audit2.csv'
 from review_movie import *
-old=np.loadtxt('logs/audit0.csv',delimiter=',')
-assert np.array_equal(old[:,:30],np.loadtxt('logs/review1.csv',delimiter=','))
+old=np.loadtxt('logs/planA0.csv' if plan else 'logs/audit0.csv',delimiter=',')
+if not plan:assert np.array_equal(old[:,:30],np.loadtxt('logs/review1.csv',delimiter=','))
 assert np.array_equal(old[:,0],t[:,0]) and np.any(old[:,9:13]!=t[:,9:13])
 def metrics(a):
     dist=np.linalg.norm(a[:,1:3],axis=1)
@@ -23,7 +25,7 @@ def draw(i):
     label(395,47,'R6    ·    142.9 g    ·    50 cm    ·    闭环仿真    /    1115',20,light)
     pen.line((28,82,28+880*i/7500,82),green,3)
     label(28,122,'01    原版  /  光流 + IMU',23,orange,True)
-    label(478,122,'02    新版  /  加模拟前摄标记',23,green,True)
+    label(478,122,'02    方案 A   /   光流 + IMU + 测距' if plan else '02    新版  /  加模拟前摄标记',23,green,True)
     label(30,443,'机体真值',20,green,True)
     label(152,443,'位置估计',20,blue,True)
     label(299,443,'白圈半径 5 mm    ·    每格 5 mm    ·    固定镜头与比例',19,light)
@@ -42,6 +44,8 @@ def draw(i):
         f.clear(.805,.86,.90,1);body.render();rotors.render()
         im=Image.frombytes('RGB',f.size,f.read(components=3)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
         out.paste(im.crop((0,96,1440,956)).resize((432,258),Image.Resampling.BILINEAR),(left,151))
+        if plan:
+            label(left+8,169,f'横滚 {z[5]:+.2f}°    俯仰 {z[6]:+.2f}°    高 {z[30]:.1f} mm',16,'#223950',True)
         x,y=left+260,599
         pen.rectangle((left,473,left+432,725),'#0f2235')
         for k in range(-7,5):
@@ -59,10 +63,10 @@ def draw(i):
             s=f'{series[i-delay]:.2f} {unit}' if i>=delay else '—'
             label(left+395,804+48*k,s,23,green if j else orange,True,'rm')
     label(28,1007,'目标    最大偏移 < 5 mm    /    连续 10 秒路程 ≤ 50 mm',21)
-    label(28,1049,'右侧为新版模拟信号    ·    前摄 25 Hz，延迟 38 ms    ·    桨盘为曝光示意',18,light)
+    label(28,1049,'右侧为方案 A 模拟信号   ·   无前摄   ·   画面显示水平运动与姿态，高度见读数' if plan else '右侧为新版模拟信号    ·    前摄 25 Hz，延迟 38 ms    ·    桨盘为曝光示意',18,light)
     return out
-draw(7500).save('logs/audit5.png')
-vid=ff.write_frames('logs/audit5.mp4',(1920,1080),fps=50,codec='libx264',quality=8,macro_block_size=1,output_params=['-movflags','+faststart','-threads','4','-preset','veryfast'])
+draw(7500).save(name+'.png')
+vid=ff.write_frames(name+'.mp4',(1920,1080),fps=50,codec='libx264',quality=8,macro_block_size=1,output_params=['-movflags','+faststart','-threads','4','-preset','veryfast'])
 vid.send(None)
 for i in range(0,7501,10):vid.send(draw(i).tobytes())
 vid.close()

@@ -2,6 +2,9 @@
 #include "drive_fit.hpp"
 constexpr double dt3=.002,rad3=.0174532925199433,arm3=.047,m0=.1429;
 struct RotorPlant {
+#ifdef PLAN_A
+  double z=500,vz=0,az=0,collective=1;
+#endif
   // FL FR RL RR. Fixed reference calibration, even when payload is varied.
   double rpm[4]={hoverRPM,hoverRPM,hoverRPM,hoverRPM};
   double pending[32][4]={},mass,ir,ip,tMotor;
@@ -27,6 +30,9 @@ struct RotorPlant {
     double sum=0,mr=0,mp=0;
     for(int j=0;j<4;j++){
       double f=mass*9.80665/4+(sR[j]*tr+sP[j]*tp)/(4*arm3);
+#ifdef PLAN_A
+      f+=mass*9.80665*(collective-1)/4;
+#endif
       double u=(sqrt(max(0.,f)/kT)-offRPM[j])/gainRPM[j];
       clips+=u<0||u>980;
       pending[head][j]=max(0.,offRPM[j]+gainRPM[j]*clamp(u,0.,980.));
@@ -40,6 +46,10 @@ struct RotorPlant {
     Y.g+=dt3*(mp/rad3+w.ry*1.24281e-4/.065)/ip;
     X.a+=dt3*X.g; Y.a+=dt3*Y.g;
     double r=(X.a-bias)*rad3,p=(Y.a-.65*bias)*rad3;
+#ifdef PLAN_A
+    az=1000*(sum*cos(r)*cos(p)/mass-9.80665)-.25*vz;
+    vz+=dt3*az;z+=dt3*vz;
+#endif
     X.v+=dt3*(sum*sin(r)*cos(p)+m0*(w.ax-.25*X.v))/mass;
     Y.v+=dt3*(sum*sin(p)+m0*(w.ay-.25*Y.v))/mass;
     X.x+=dt3*X.v;Y.x+=dt3*Y.v;

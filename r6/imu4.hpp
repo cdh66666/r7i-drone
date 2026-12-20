@@ -22,6 +22,8 @@ struct Params4{
  double kp,kv,inner,damp,ff,lead,filter,vg,bg,rate,slew;
 } p4;
 struct Fusion4 {
+ bool sync=false;
+ double lagArea=0,advance=0,elapsed=0;
 #ifdef ORIGIN5
  Memory5 memory;
 #endif
@@ -39,6 +41,12 @@ struct Fusion4 {
     df+=dt3/(.055+dt3)*((f-before)/dt3-df);
     before=f;
     double dv=(9.80665*sin(tilt*rad3)+accel-b)*dt3;
+    if(sync){
+      elapsed+=dt3;
+      double impulse=.0096*clamp(f,-.8,.8);
+      dv+=impulse-advance;
+      advance=impulse;
+    }
 #ifdef ORIGIN5
     if(mode5){
       // Three ticks of sensor latency and ~3.6 ms of accelerometer LPF delay.
@@ -55,6 +63,10 @@ struct Fusion4 {
       if(seen && seconds>=.008 && seconds<=.04 && q>=25 && h>.12){
         double displacement=(count+(.15+.046/h)*gyro)*h/900.;
         double residual=(displacement-area)/seconds;
+        if(sync){
+          lagArea=(lagArea*.012+area)/(.012+seconds);
+          residual=displacement/seconds-lagArea;
+        }
 #ifdef ORIGIN5
         if(mode5){
           // Use the same 12 ms displacement filter on predicted frame
@@ -65,6 +77,10 @@ struct Fusion4 {
 #endif
         double z=clamp(seconds/.020*.50/h,.6,1.4)*clamp((q-25.)/60.,0.,1.);
         double innovation=z*.115*tanh(residual/.115);
+        if(sync){
+          double width=(.018+.12*exp(-elapsed/.35))*.020/seconds*h/.50;
+          innovation=seconds/.020*width*tanh(residual/width);
+        }
 #ifdef ORIGIN5
         if(mode5){
           innovation=clamp(seconds/.020,.45,1.8)*clamp((q-25.)/60.,0.,1.)*
@@ -73,12 +89,14 @@ struct Fusion4 {
         }
 #endif
         vel+=p.vg*innovation;
-        b=clamp(b-p.bg*innovation,-.5,.5);
+        double biasGain=sync?p.bg+1.4*exp(-elapsed/.32):p.bg;
+        b=clamp(b-biasGain*innovation,-.5,.5);
         age=0;
       }
       #ifdef ORIGIN5
       if(!seen||seconds<.008||seconds>.04||q<25||h<=.12)memory.filtered=0;
       #endif
+      if(!seen||seconds<.008||seconds>.04||q<25||h<=.12)lagArea=0;
       area=seconds=0;seen=true;
     }
     pos+=vel*dt3;
