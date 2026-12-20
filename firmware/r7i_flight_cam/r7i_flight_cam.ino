@@ -76,7 +76,7 @@ struct PilotPacket;
 
 #include "navigation12.h"
 #include "contact10.h"
-#define FW_VER "r7i-v12.40-rc13-groundcam"
+#define FW_VER "r7i-v12.40-rc14-groundcam"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -3007,7 +3007,12 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
   char hdr[96];
   while (!otaOpen) {
     const uint32_t fStart = millis();
-    const unsigned period=video.period(g_armed,fStart-g_lastStick,linkStage!=0);
+    unsigned period=video.period(g_armed,fStart-g_lastStick,linkStage!=0);
+    // The state endpoint and pilot acknowledgements share the same radio.
+    // If their observed cadence widens, reduce camera airtime immediately.
+    // This keeps the control/telemetry path responsive during FPV viewing.
+    if (g_gGap >= 320u) period = period < 500u ? 500u : period;
+    else if (g_gGap >= 200u) period = period < 300u ? 300u : period;
     if(!period){vTaskDelay(pdMS_TO_TICKS(40));continue;}
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
