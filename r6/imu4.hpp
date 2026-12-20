@@ -22,6 +22,20 @@ struct Params4{
  double kp,kv,inner,damp,ff,lead,filter,vg,bg,rate,slew;
 } p4;
 struct Fusion4 {
+#ifdef PLAN_A
+ bool level=false;
+ double trimLP=0,feed=0,stickPrev=0,refAcc=0;
+ double trimTime=.09,fastPart=.5,brake=.8,follow=.9;
+ void reference(double stick){
+    // Only current and previous velocity commands, no access to release time.
+    double a=clamp((stick-stickPrev)/dt3,-.32,.32);
+    refAcc+=dt3/(.045+dt3)*(a-refAcc);
+    feed=follow*p4.kv*stick+brake*refAcc;
+    // Preserve the remaining velocity change when the stick snaps to zero.
+    // Otherwise a one-tick derivative clip discards almost the whole brake impulse.
+    stickPrev+=a*dt3;
+ }
+#endif
  bool sync=false;
  double lagArea=0,advance=0,elapsed=0;
 #ifdef ORIGIN5
@@ -102,6 +116,13 @@ struct Fusion4 {
     pos+=vel*dt3;
     double disturbance=f+clamp(p.lead*df,-.28,.28);
     double target=-(p.kp*pos+p.kv*vel+p.ff*disturbance)/k;
+#ifdef PLAN_A
+    if(level){
+      // Keep slow trim authority while limiting tilt driven by rapid force variations.
+      trimLP+=dt3/(trimTime+dt3)*(disturbance-trimLP);
+      target+=(feed+p.ff*(1-fastPart)*(disturbance-trimLP))/k;
+    }
+#endif
 #ifdef ORIGIN5
     if(mode5)target-=p.kp*velocityCorrection*vel/k;
 #endif
