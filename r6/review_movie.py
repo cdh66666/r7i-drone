@@ -1,7 +1,8 @@
 """Synchronized 1080p review. Each chart scrolls by ten simulation ticks per video frame."""
 from movie4 import *
 from scipy.signal import butter,sosfilt
-t=np.loadtxt('logs/review1.csv',delimiter=',')
+import os
+t=np.loadtxt(os.environ.get('REVIEW_TRACE','logs/review1.csv'),delimiter=',')
 unfiltered=np.loadtxt('logs/review0.csv',delimiter=',')
 blue='#86b9ff';orange='#ffac60';green='#47efd4';light='#b5c9da'
 def write(x,y,s,n=22,c=white,b=False,anchor='lm'):
@@ -87,8 +88,9 @@ def render(i):
                 change=(delta[1]/delta[0]-1)*100
                 write(1876,top,f'帧差波动 {change:+.0f}%',20,light,False,'rm')
     return out
-render(7500).save('logs/review.png')
-vid=ff.write_frames('logs/review.mp4',(1920,1080),fps=50,codec='libx264',quality=8,macro_block_size=1,output_params=['-movflags','+faststart','-threads','4','-preset','veryfast'])
-vid.send(None)
-for i in range(0,7501,10):vid.send(render(i).tobytes())
-vid.close()
+if __name__=='__main__':
+    render(7500).save('logs/review.png')
+    vid=ff.write_frames('logs/review.mp4',(1920,1080),fps=50,codec='libx264',quality=8,macro_block_size=1,output_params=['-movflags','+faststart','-threads','4','-preset','veryfast'])
+    vid.send(None)
+    for i in range(0,7501,10):vid.send(render(i).tobytes())
+    vid.close()

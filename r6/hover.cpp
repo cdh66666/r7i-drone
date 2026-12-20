@@ -267,7 +267,7 @@ void run(float tau,float bias,bool noisy,bool base,int dropout,float drift=0){
      if(!(i>=4000 && i<4000+dropout/2)){
        flowSampleMs=nowMs; flowSeq++;flowQuality=m.q;altFiltMm=m.z;
        X.rem+=drift;
-       if(five && !(version&8192)){
+       if(five){
          double a=0,b=0;
          for(int z=0;z<10;z++){
            double k=(z==0||z==9)?1./18:1./9;
@@ -277,15 +277,8 @@ void run(float tau,float bias,bool noisy,bool base,int dropout,float drift=0){
          X.rem+=(900/h-1800)*(X.x-X.prev)+.242*X.g-k*0.7897782390797109*a;
          Y.rem+=(900/h-1800)*(Y.x-Y.prev)+.242*Y.g-k*0.5731736906415402*b;
        }
-       if(version&16384){
-         double h=.001*m.z,k=.15+.046/h;
-         flowX=round(900*(X.x-X.prev)/h-k*X.g+(noisy?m.x:0));
-         flowY=round(900*(Y.x-Y.prev)/h-k*Y.g+(noisy?m.y:0));
-         X.prev=X.x;Y.prev=Y.x;
-       }else{
-         flowX=X.read(noisy?m.x:0);
-         flowY=Y.read(noisy?m.y:0);
-       }
+       flowX=X.read(noisy?m.x:0);
+       flowY=Y.read(noisy?m.y:0);
      } else {
        X.prev=X.x; Y.prev=Y.x;
      }
