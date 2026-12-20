@@ -1,0 +1,88 @@
+#pragma once
+#include <stdint.h>
+#include "sensor11.h"
+
+// Velocity reference in earth axes. Release only the part of the old command
+// that has disappeared along its previous direction. Never brake a new push.
+struct Release12 {
+  float x=0,y=0;
+  void step(float vx,float vy,float measuredX,float measuredY,float dt,float authority,
+            float& refX,float& refY,float& ax,float& ay){
+    const float t=.18f;
+    ax=ay=0;
+    if(authority<.99f){x=vx;y=vy;return;}
+    const float speed=hypotf(x,y);
+    if(speed>.004f){
+      float along=(x*vx+y*vy)/speed;
+      float reduction=fmaxf(0.f,speed-fmaxf(0.f,along));
+      float forward=fmaxf(0.f,(x*measuredX+y*measuredY)/speed);
+      // Advance the hold point during deceleration. Freezing it at release
+      // commands a return to a point behind the vehicle after it has stopped.
+      constexpr float coastSeconds=.31f;
+      float travel=coastSeconds*fminf(reduction,forward)*dt/(t+dt);
+      refX=fminf(30.f,fmaxf(-30.f,refX+travel*x/speed));
+      refY=fminf(30.f,fmaxf(-30.f,refY+travel*y/speed));
+      float a=fminf(.12f,fminf(forward*1.4f,.19f*reduction/t));
+      ax=-a*x/speed;ay=-a*y/speed;
+    }
+    x+=dt/(t+dt)*(vx-x);
+    y+=dt/(t+dt)*(vy-y);
+  }
+};
+
+// One displacement sample spans two successive sensor timestamps. All retained
+// state, including the velocity derivative used by Mahony, belongs to this epoch.
+struct FlowAxis12 {
+  Flow11 filter;
+  float input=0, output=0;
+  float update(float count,float gyro,float scale,float height,float dt){
+    // Counts per deg/s calibrated at 20 ms. Integrate over the actual exposure.
+    const float compensated=count+scale*gyro*(dt/.020f);
+    const float speed=compensated*height/(900.f*dt);
+    // At 0.5 m, 0.72 m/s already needs 26 counts per 20 ms. Restrict
+    // translation after derotation, so rotation cannot consume velocity range.
+    const float change=fminf(.333333f,fmaxf(-.333333f,speed-input));
+    input=fminf(1.f,fmaxf(-1.f,input+change));
+    output=filter.step(input,dt);
+    return output;
+  }
+};
+struct FlowFrame12 {
+  static constexpr int minQuality=25;
+  static constexpr uint32_t maxAgeMs=40;
+  GyroWindow11 rates;
+  FlowAxis12 x,y;
+  uint32_t seq=0,us=0;
+  bool started=false,valid=false;
+  float seconds=0;
+  enum Result {Waiting,Rejected,Accepted};
+  Result step(uint32_t id,uint32_t stamp,bool seen,uint32_t age,int quality,
+              float dx,float dy,float r,float p,float dt,float h){
+    if(!seen || age>maxAgeMs){
+      *this=FlowFrame12{};
+      return Rejected;
+    }
+    rates.push(r,p,dt);
+    if(started && seq==id)return Waiting;
+    uint32_t interval=stamp-us;
+    valid=started && id-seq==1u && interval>=8000 && interval<=40000 &&
+          quality>=minQuality && rates.span>=.006f && rates.span<=.044f &&
+          fabsf(rates.span-interval*1.e-6f)<=.00401f;
+    seq=id;us=stamp;started=true;
+    if(valid){
+      seconds=interval*1.e-6f;
+      float k=fminf(.38f,fmaxf(.16f,.15f+.046f/h));
+      x.update(dx,rates.x/rates.span,k,h,seconds);
+      y.update(dy,rates.y/rates.span,k,h,seconds);
+    }else{
+      x={};y={};seconds=0;
+    }
+    rates={};
+    return valid?Accepted:Rejected;
+  }
+  // Measurement trust already adjusts the KF and control authority.
+  // Never scale the unit of distance by it. Don't extrapolate through an outage.
+  float distanceStep(bool enabled,bool ready,float confidence,uint32_t age,float dt)const{
+    return enabled && ready && valid && confidence>0.f && age<=maxAgeMs ? dt : 0.f;
+  }
+};

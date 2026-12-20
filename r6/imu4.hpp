@@ -25,12 +25,17 @@ struct Fusion4 {
 #ifdef PLAN_A
  bool level=false,predictive=false;
  double trimLP=0,feed=0,stickPrev=0,refAcc=0;
+ bool shaped=false;
+ double leadState=0,stickLP=0;
  double trimTime=.09,fastPart=.5,brake=.8,follow=.9;
  void reference(double stick){
     // Only current and previous velocity commands, no access to release time.
     double a=clamp((stick-stickPrev)/dt3,-.32,.32);
     refAcc+=dt3/(.045+dt3)*(a-refAcc);
-    feed=follow*p4.kv*stick+brake*refAcc;
+    if(shaped){
+      stickLP+=dt3/(.015+dt3)*(stick-stickLP);
+      feed=follow*p4.kv*stickLP+(brake+.015*follow*p4.kv)*refAcc;
+    }else feed=follow*p4.kv*stick+brake*refAcc;
     // Preserve the remaining velocity change when the stick snaps to zero.
     // Otherwise a one-tick derivative clip discards almost the whole brake impulse.
     stickPrev+=a*dt3;
@@ -44,10 +49,13 @@ struct Fusion4 {
  double pos=0,vel=0,b=0,f=0,df=0,seconds=0,area=0,cmd=0,age=0;
  double before=0,since=0,last=0,slope=0,slow=0,gy=0;
  bool seen=false;
- double tick(double tilt,double gyro,double accel,bool fresh,double count,double h,double q){
+ double tick(double tilt,double gyro,double accel,bool fresh,double count,double h,double q,double referencePos=0){
     constexpr double k=9.80665*rad3;
     const auto &p=p4;
     age+=dt3;seconds+=dt3;
+#ifdef PLAN_A
+    if(shaped)seconds=round(seconds*1e6)*1e-6;
+#endif
     // Rotate delayed specific force into the world frame. Slow bias is updated
     // by displacement innovations. The fast path models non-gravity dynamics.
     double delta=accel-b-f;
@@ -115,9 +123,16 @@ struct Fusion4 {
     }
     pos+=vel*dt3;
     double disturbance=f+clamp(p.lead*df,-.28,.28);
-    double target=-(p.kp*pos+p.kv*vel+p.ff*disturbance)/k;
+    double target=-(p.kp*(pos-referencePos)+p.kv*vel+p.ff*disturbance)/k;
 #ifdef PLAN_A
-    if(level){
+    if(shaped){
+      // Bound the lead driven by isolated sharp changes in specific force.
+      // Maintain the DC trim. Keep stick acceleration out of this limiter.
+      trimLP+=dt3/(trimTime+dt3)*(f-trimLP);
+      leadState+=dt3/(.018+dt3)*(df-leadState);
+      double assist=.19*tanh((fastPart*(f-trimLP)+p.lead*leadState)/.19);
+      target=(feed-p.kp*(pos-referencePos)-p.kv*vel-p.ff*(trimLP+assist))/k;
+    }else if(level){
       // Keep slow trim authority while limiting tilt driven by rapid force variations.
       trimLP+=dt3/(trimTime+dt3)*(disturbance-trimLP);
       target+=(feed+p.ff*(1-fastPart)*(disturbance-trimLP))/k;

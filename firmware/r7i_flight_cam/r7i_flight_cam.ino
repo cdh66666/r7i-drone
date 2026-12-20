@@ -74,8 +74,8 @@ struct PilotPacket;
 #include <driver/spi_master.h>
 #include <esp32-hal-rmt.h>
 
-#include "sensor11.h"
-#define FW_VER "r7i-v12.40-rc11-filter"
+#include "navigation12.h"
+#define FW_VER "r7i-v12.40-rc12-nav"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -254,9 +254,9 @@ static uint32_t bootId=0;
 static volatile bool otaOpen=false, otaFinished=false;
 static float slewThr=0, angleItR=0, angleItP=0;
 static bool g_altHold=true, g_posHold=true, g_stkHoriz=true;
-static float g_altTargetMm=350.0f, g_altP=0.55f, g_altD=0.23f, g_altI=0.06f;
-static float g_flowP=0.105f, g_flowMaxDeg=8.0f, g_flowSignR=1.0f, g_flowSignP=1.0f;
-static float posIntR=0.0f, posIntP=0.0f, prevFxRaw=0.0f, prevFyRaw=0.0f;
+static float g_altTargetMm=500.0f;
+static float g_flowSignR=1.0f, g_flowSignP=1.0f;
+static float posIntR=0.0f, posIntP=0.0f;
 static bool touchOk=false;   // v12.9: touchdown confidence latch (reset on arm/disarm)
 static float sampleConf169=0.0f, posConf=0.0f;   // v12.9: continuous position-hold confidence weight [0,1]
 static float touchProb=0.0f;   // v12.9: continuous touchdown confidence (replaces the discrete 60 ms timer)
@@ -267,18 +267,17 @@ static bool altKfReady = false;   // v12.8: altitude KF initialised (defined wit
 static int g_thrOutPrev = 0;     // v12.8: actual motor throttle of the previous tick (after alt-hold, low-bat cap, vcomp) -> baro prop-wash feed-forward uses the same quantity as the blackbox thr column
 static float altFiltMm=0, vzMmS=0, altInt=0, altThrSlew=0;
 static float altAzBias=0, altZInt=0, altRefZ=0, altRefV=0;
-static uint32_t altLastSeq=0, flowLastSeq=0, baroLastSeq=0;
+static uint32_t altLastSeq=0, baroLastSeq=0;
 static float flowVxF=0, flowVyF=0, flowTrimR=0, flowTrimP=0;
-static float evxS=0, evyS=0;   // v12.17: height-adaptive smoothed velocity error
 // v12.0 Earth-frame horizontal estimator + disturbance observer + terrain offset + open-loop landing state
-static float velWx=0, velWy=0, distWx=0, distWy=0, terrOffMm=0;
+static float velWx=0, velWy=0, terrOffMm=0;
 static float flowAx=0, flowAy=0;   // v12.5: low-pass world-frame flow acceleration (m/s^2) used by Mahony quasi-static gate
-static uint32_t flowPrevMs=0;      // v12.6: previous flow sample timestamp for real flowDt integration
-static float yaw0=0, flowBiasVx=0, flowBiasVy=0;   // takeoff heading zero + learned stationary optical-flow bias
+static FlowFrame12 motion;
+static Release12 release;
 static bool softLandPrev=false; static float landThr=0;
 static uint32_t touchNearMs=0;   // rc9: require a real near-ground interval before touchdown latch
 static float stkRollF=0, stkPitchF=0, stkYawF=0, yawHoldDeg=0;
-static float posEstX=0, posEstY=0, posRefX=0, posRefY=0, prevVRefX=0, prevVRefY=0;
+static float posEstX=0, posEstY=0, posRefX=0, posRefY=0;
 static volatile bool g_altActive=false, g_posActive=false;
 static bool softLanding=false;   // v10.9: closed-loop soft landing active (0<requested<420 while hovering)
 static uint32_t tiltMs=0, yawMs=0;
@@ -699,7 +698,8 @@ static void observeFlow(uint32_t sampleMs, uint8_t quality){
   const uint32_t previous=flowSampleMs;
   const uint32_t elapsed=sampleMs-previous;
   const float q=float(quality);
-  const float credible=q*q/(q*q+8.0f*8.0f);
+  const float credible=quality>=FlowFrame12::minQuality && elapsed>=8u &&
+                       elapsed<=FlowFrame12::maxAgeMs ? q*q/(q*q+64.f) : 0.f;
   // Exponential history decays over a gap. One frame gets at most 20 ms credit.
   const float decay=expf(-0.001f*float(elapsed)/0.2f);
   const float credit=1.0f-expf(-0.001f*fminf(20.0f,float(elapsed))/0.2f);
@@ -708,8 +708,8 @@ static void observeFlow(uint32_t sampleMs, uint8_t quality){
 }
 static bool flowVerified(){
   const uint32_t last=flowSampleMs;
-  return hasFlow && last!=0 && uint32_t(millis()-last)<=100u &&
-         flowQuality>=8 && flowEvidence>=0.5f;
+  return hasFlow && last!=0 && uint32_t(millis()-last)<=FlowFrame12::maxAgeMs &&
+         flowQuality>=FlowFrame12::minQuality && flowEvidence>=0.5f;
 }
 static volatile uint32_t tofAt=0,tofSeq=0,flowSeq=0,baroSeq=0,baroAt=0;
 static volatile float baroPa=101325.0f, baroZeroPa=101325.0f, baroAltMm=0.0f;
@@ -939,7 +939,23 @@ static void bbStart() {
   bbParams = P; bbIThr = g_iThr; bbYi = g_yi; bbAngI = g_angI;
   // v12.1: multi-flight blackbox - never wipe the ring on arm; every row is tagged with a flight number (ring shared)
   bbFlights++; bbCurFlight = (uint16_t)(bbFlights & 0xFFFFu);
-  bbReason = 0; bbFrozen = false;  yawF = 0; }
+  bbReason = 0; bbFrozen = false;
+}
+
+static void resetFlowHistory(){
+  release={};
+  flowVxF=flowVyF=velWx=velWy=flowAx=flowAy=0;
+  sampleConf169=posConf=0;
+  g_posActive=false;
+}
+static void resetNavigation(){
+  motion={};
+  resetFlowHistory();
+  hKfReset();
+  posEstX=posEstY=posRefX=posRefY=0;
+  posIntR=posIntP=flowTrimR=flowTrimP=0;
+  terrOffMm=0;
+}
 
 static void disarm(uint32_t fault) {
   lease=0; armChallenge=esp_random()|1u;
@@ -950,7 +966,10 @@ static void disarm(uint32_t fault) {
   if (g_armed && !bbFrozen) { bbFrozen = true; bbReason = fault; bbSeq++; }
   g_armed = false;
   ident168=Id170{};  // v12.29: request (g_identEn) persists across disarm so a re-arm retries; cleared by reboot or ident=0
-  g_altActive = false; g_posActive = false; sampleConf169=posConf=0.0f; softLanding = false; hKfReset(); evxS = evyS = 0; altInt = 0; altZInt = 0; altRefV = 0; posIntR = 0; posIntP = 0; posEstX = 0; posEstY = 0; posRefX = 0; posRefY = 0; flowTrimR = 0; flowTrimP = 0; prevFxRaw = 0; prevFyRaw = 0; velWx = 0; velWy = 0; distWx = 0; distWy = 0; flowAx = 0; flowAy = 0; terrOffMm = 0; softLandPrev = false; landThr = 0; touchNearMs = 0; mahIR = 0; mahIP = 0; flowPrevMs = 0; altKfReady = false; touchOk = false; touchProb = 0.0f; g_thrOutPrev = 0;
+  resetNavigation();
+  g_altActive=softLanding=softLandPrev=altKfReady=touchOk=false;
+  altInt=altZInt=altRefV=landThr=touchProb=mahIR=mahIP=0;
+  touchNearMs=g_thrOutPrev=0;
   g_mode = M_IDLE;
   g_thr = 0;
   g_spin = 0;
@@ -1301,13 +1320,12 @@ static void controlStep(float dt) {
       angleItR=angleItP=0; tiltMs=yawMs=0; mixLimited=false;
       altFiltMm=0; vzMmS=0; altInt=0; altThrSlew=0; altAzBias=0; altZInt=0; altRefZ=0; altRefV=0; altKfReady=false; touchOk=false; touchProb=0.0f; g_thrOutPrev=0;
       baroZeroPa=baroPa; baroAltMm=0;
-      flowVxF=0; flowVyF=0; flowTrimR=0; flowTrimP=0; posIntR=0; posIntP=0; prevFxRaw=0; prevFyRaw=0; velWx=0; velWy=0; distWx=0; distWy=0; flowAx=0; flowAy=0; terrOffMm=0; softLandPrev=false; landThr=0; touchNearMs=0; mahIR=0; mahIP=0; flowPrevMs=0;
-      stkRollF=0; stkPitchF=0; stkYawF=0; yawHoldDeg=g_yaw;
-      posEstX=0; posEstY=0; posRefX=0; posRefY=0; prevVRefX=0; prevVRefY=0;
-      g_altActive=false; g_posActive=false; sampleConf169=posConf=0.0f; hKfReset(); evxS = evyS = 0;
+      resetNavigation();
+      softLandPrev=g_altActive=false; landThr=0; touchNearMs=0; mahIR=mahIP=0;
+      stkRollF=stkPitchF=stkYawF=0;
+      yawF=yawHoldDeg=0;g_yaw=0;
       pidR.reset(g_gr); pidP.reset(g_gp); pidY.reset(g_gy);
       bbStart();
-      yaw0 = 0.0f; g_yaw = 0.0f;   // takeoff heading is defined as 0
       g_lastStick=nowMs; g_armMs=nowMs; lastSeq=0; lease=nl;
       ident168=Id170{};
       g_mode=M_FLY; g_armed=true;
@@ -1366,10 +1384,8 @@ static void controlStep(float dt) {
       // v12.10 (极简/鲁棒): landing only resets NAVIGATION references (height/position/terrain), which belong to one
       // flight; it no longer wipes the attitude rate integrators, the angle integrator or the learned gyro bias
       // (mahIR/mahIP) - those are the CG/offset trim that v12.9 made persistent for the whole armed session.
-      altInt = 0; altZInt = 0; altAzBias = 0; altRefV = 0; terrOffMm = 0; velWx = 0; velWy = 0; flowAx = 0; flowAy = 0; flowPrevMs = 0; yaw0 = 0.0f;
-      posEstX = 0; posEstY = 0; posRefX = 0; posRefY = 0; prevVRefX = 0; prevVRefY = 0;
-      flowTrimR = 0; flowTrimP = 0; posIntR = 0; posIntP = 0; prevFxRaw = 0; prevFyRaw = 0; evxS = 0; evyS = 0;
-      hKfReset();
+      altInt=altZInt=altAzBias=altRefV=0;
+      resetNavigation();
       yawHoldDeg = g_yaw;
       slewThr = 0; armRamp = 0;
       for (int i = 0; i < 4; i++) stallAt[i] = 0;
@@ -1418,7 +1434,7 @@ static void controlStep(float dt) {
   const int rngNow = rangeValue(nowMs);
   const float rCos = cosf(constrain(rollF,-35.f,35.f)/R2D) * cosf(constrain(pitchF,-35.f,35.f)/R2D);
   const float azWorld = (g_az * fmaxf(0.75f, rCos) - 1.0f) * 9810.0f;
-  const float yawRel = g_yaw - yaw0;   // heading relative to takeoff heading
+  const float yawRel = g_yaw;   // heading relative to takeoff heading
   const float yawRad = yawRel * 0.017453292f;
   const float cyaw = cosf(yawRad), syaw = sinf(yawRad);
   // v12.11: horizontal acceleration implied by the thrust tilt (+roll -> +x, +pitch -> +y in body frame), rotated to world
@@ -1513,7 +1529,7 @@ static void controlStep(float dt) {
       altThrSlew = 120.0f;
     }
     g_altActive = true;
-    // 120..2000 mm. Web takeoff cmd=489 targets ~352 mm.
+    // 120..2000 mm. Web takeoff cmd=533 targets ~499 mm.
     const float goalMm = softLandCL ? 0.0f : constrain(120.0f + (requested - 420.0f) * ((2000.0f - 120.0f) / (980.0f - 420.0f)), 120.0f, 2000.0f);   // v12.13: up to 2.0 m
     g_altTargetMm = goalMm;
     // Critically damped 2nd-order S-curve reference trajectory (wn=3.2 rad/s, zero jerk!)
@@ -1580,60 +1596,22 @@ static void controlStep(float dt) {
   stkYawF   = lpfStep(stkYawF,   g_stkYaw   * linkConf, dt, 7.5f);
 
   // Align the filtered gyro to each displacement sample. One state per flow frame.
-  static GyroWindow11 rates;
-  static Flow11 smoothX,smoothY;
-  static float vxIn=0,vyIn=0,vxOut=0,vyOut=0;
-  static uint32_t priorUs=0;
-  static bool usable=false;
   portENTER_CRITICAL(&bbFlowMux);
   const auto sample=bbFlow;
   portEXIT_CRITICAL(&bbFlowMux);
-  const uint32_t seq169=sample.seq;
-  const uint32_t last169=sample.ms;
-  if(!flowPrevMs){
-    rates={};smoothX={};smoothY={};usable=false;priorUs=0;
-    vxIn=vyIn=vxOut=vyOut=0;
-  }
-  rates.push(g_gr,g_gp,dt);
-  const uint32_t age169=uint32_t(millis()-last169);
-  if (seq169 != flowLastSeq) {
-    bool continuous=flowPrevMs && seq169-flowLastSeq==1u;
-    flowLastSeq = seq169;
-    float elapsed=(uint32_t)(sample.us-priorUs)*1.e-6f;
-    priorUs=sample.us;
-    usable=continuous && elapsed>=.008f && elapsed<=.040f && sample.q>=25
-           && rates.span>=.006f && rates.span<=.044f;
-    flowPrevMs=last169;
-    if(!usable){
-      smoothX={};smoothY={};prevFxRaw=prevFyRaw=0;
-      sampleConf169=0;vxIn=vyIn=vxOut=vyOut=0;
-    }else{
-    // v10.6: single-frame spike clamp (+-20 & +-12 slew/20ms) to block obstacle-edge false flow spikes (e.g. dx=+46)
-    const float fxRaw = constrain((float)sample.x, prevFxRaw - 12.0f, prevFxRaw + 12.0f);
-    const float fyRaw = constrain((float)sample.y, prevFyRaw - 12.0f, prevFyRaw + 12.0f);
-    if (!g_armed && g_mode==M_IDLE && g_thr<100 && sample.q>=20) {
-      flowBiasVx += (fxRaw-flowBiasVx)*0.02f;
-      flowBiasVy += (fyRaw-flowBiasVy)*0.02f;
-    }
-    prevFxRaw = constrain(fxRaw-flowBiasVx, -20.0f, 20.0f);
-    prevFyRaw = constrain(fyRaw-flowBiasVy, -20.0f, 20.0f);
-    // v12.17: rigid-body height-aware optical-flow derotation (k_rot + lever_arm / hM):
-    // verified across v12.16 1.0m (-0.19..-0.21), 0.41m (-0.27), 0.24m (-0.34) vs old fixed 0.35 (+65% over-comp).
-    const float hDerot = constrain((altFiltMm - terrOffMm) * 0.001f, 0.12f, 2.2f);
-    const float kDerot = constrain(0.15f + 0.046f / hDerot, 0.16f, 0.38f);
-    const float flowDt=elapsed;
-    const float alignedR=rates.x/rates.span;
-    const float alignedP=rates.y/rates.span;
-    const float fxComp=constrain(prevFxRaw+kDerot*alignedR,-22.0f,22.0f);
-    const float fyComp=constrain(prevFyRaw+kDerot*alignedP,-22.0f,22.0f);
-    vxIn=fxComp*hDerot/(900.f*flowDt);
-    vyIn=fyComp*hDerot/(900.f*flowDt);
-    vxOut=smoothX.step(vxIn,flowDt);
-    vyOut=smoothY.step(vyIn,flowDt);
-    flowVxF = lpfStep(flowVxF, vxIn, flowDt, 4.5f);
-    flowVyF = lpfStep(flowVyF, vyIn, flowDt, 4.5f);
-    // v12.9 continuous position-hold confidence (replaces the 5-way hard gate thr>=420 && alt>=50 &&
-    // fq>=25 && |roll|,|pitch|<15): every factor is a smooth weight in [0,1], product wPos is used everywhere.
+  const uint32_t age169=uint32_t(millis()-sample.ms);
+  const float hM=constrain((altFiltMm-terrOffMm)*.001f,.12f,2.2f);
+  const bool wasValid=motion.valid;
+  auto result=motion.step(sample.seq,sample.us,sample.seen,age169,sample.q,
+                          sample.x,sample.y,g_gr,g_gp,dt,hM);
+  const bool usable=motion.valid;
+  const float vxIn=motion.x.input,vyIn=motion.y.input;
+  const float vxOut=motion.x.output,vyOut=motion.y.output;
+  if(result==FlowFrame12::Rejected)resetFlowHistory();
+  if(result==FlowFrame12::Accepted){
+    const float flowDt=motion.seconds;
+    flowVxF=lpfStep(flowVxF,vxIn,flowDt,4.5f);
+    flowVyF=lpfStep(flowVyF,vyIn,flowDt,4.5f);
     const float wThrP  = smooth01(((float)thr - 0.30f * (float)P.mthr) / (0.20f * (float)P.mthr));   // 0 below 30% thr -> 1 at 50%
     const float wAltP  = altFiltMm / (altFiltMm + 40.0f);                                             // 0 at ground -> 1 high up
     const float fqF    = (float)sample.q * (float)sample.q;
@@ -1644,7 +1622,6 @@ static void controlStep(float dt) {
     sampleConf169 = wThrP * fminf(1.f,fmaxf(0.f,wAltP)) * wFlowP * wTiltP;
     posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
     {
-      const float hM = constrain((altFiltMm - terrOffMm) * 0.001f, 0.12f, 2.2f);   // v12.13: flow height scale up to 2.2 m
       // v12.4 clean world-frame optical-flow velocity (LPF + spike clamp above); flight-verified axes:
       // +roll -> +dx (right = +x), +pitch -> +dy (v12.2 convention, reconfirmed by v12.3 data)
       const float vxB = flowVxF;
@@ -1667,19 +1644,16 @@ static void controlStep(float dt) {
       // flow acceleration (m/s^2): derivative of world flow velocity, LPF 1.5 Hz, clamped
       const float rawAx = constrain((vWx - velWx) / flowDt, -8.0f, 8.0f);
       const float rawAy = constrain((vWy - velWy) / flowDt, -8.0f, 8.0f);
-      flowAx = lpfStep(flowAx, rawAx, flowDt, 1.5f);
-      flowAy = lpfStep(flowAy, rawAy, flowDt, 1.5f);
+      flowAx = wasValid ? lpfStep(flowAx, rawAx, flowDt, 1.5f) : 0;
+      flowAy = wasValid ? lpfStep(flowAy, rawAy, flowDt, 1.5f) : 0;
       velWx = vWx; velWy = vWy;
     }
-    }
-    rates={};
   }
   posConf=g_posHold ? trust169(sampleConf169,age169) : 0.f;
   const float wPosBlend=blend169(posConf);
-  if (hKf.ready) {
-    posEstX = constrain(posEstX + hVelX * dt * posConf, -30.0f, 30.0f);   // v12.19: was +-3 m, saturated and froze the position loop
-    posEstY = constrain(posEstY + hVelY * dt * posConf, -30.0f, 30.0f);
-  }
+  const float navDt=motion.distanceStep(g_posHold,hKf.ready,posConf,age169,dt);
+  posEstX=constrain(posEstX+hVelX*navDt,-30.f,30.f);
+  posEstY=constrain(posEstY+hVelY*navDt,-30.f,30.f);
   {
     g_posActive = posConf > 0.02f; // telemetry and test safety only
     // v12.0 Earth-frame position/velocity hold: stick velocity (body) -> Earth frame, errors in Earth frame,
@@ -1688,7 +1662,6 @@ static void controlStep(float dt) {
     const float vRefBy = g_stkHoriz ? (stkPitchF * 0.72f) : 0.0f;
     const float vRefX = vRefBx * cyaw - vRefBy * syaw;   // v12.1 standard body->Earth rotation
     const float vRefY = vRefBx * syaw + vRefBy * cyaw;
-    prevVRefX = vRefX; prevVRefY = vRefY;
     // The reference follows the vehicle over the stick filter time scale.
     // No step in position error or integral action across the old 0.02 m/s boundary.
     const float speed2=vRefX*vRefX+vRefY*vRefY;
@@ -1712,13 +1685,15 @@ static void controlStep(float dt) {
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
+    float brakeX,brakeY;
+    release.step(vRefX,vRefY,hVelX,hVelY,dt,wPosBlend,posRefX,posRefY,brakeX,brakeY);
     const float exX = posRefX - posEstX, exY = posRefY - posEstY;
     const float evX = vRefX - hVelX,     evY = vRefY - hVelY;
     const float integrate=(1.0f-pilotWeight)*posConf*dt;
     posIntR=constrain(posIntR+g_flowSignR*KI_H*exX*integrate,-8.5f,8.5f);
     posIntP=constrain(posIntP+g_flowSignP*KI_H*exY*integrate,-8.5f,8.5f);
-    const float tWx = constrain(g_flowSignR * (KP_H * exX + KV_H * evX) + posIntR, -11.0f, 11.0f);
-    const float tWy = constrain(g_flowSignP * (KP_H * exY + KV_H * evY) + posIntP, -11.0f, 11.0f);
+    const float tWx = constrain(g_flowSignR * (KP_H * exX + KV_H * evX + brakeX/KU_H) + posIntR, -11.0f, 11.0f);
+    const float tWy = constrain(g_flowSignP * (KP_H * exY + KV_H * evY + brakeY/KU_H) + posIntP, -11.0f, 11.0f);
     const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
     const float trP = -tWx * syaw + tWy * cyaw;
     flowTrimR=trim169(flowTrimR,trR,posConf,dt);
@@ -1774,8 +1749,8 @@ static void controlStep(float dt) {
     tofAt!=0 && uint32_t(ts168-tofAt)<=100u && rng169>=150 && rng169<=1100,dt>0 && dt<=.010f};
   ident168.tick(ts168,g_armed,req169,guard);
   const float identRoll=ident168.r*.01f,identPitch=ident168.p*.01f;
-  const float tRoll  = wPosBlend * flowTrimR + (1.0f - wPosBlend) * (stickR + flowTrimR) + identRoll;
-  const float tPitch = wPosBlend * flowTrimP + (1.0f - wPosBlend) * (stickP + flowTrimP) + identPitch;
+  const float tRoll  = flowTrimR + (1.f-wPosBlend)*stickR + identRoll;
+  const float tPitch = flowTrimP + (1.f-wPosBlend)*stickP + identPitch;
   float spR = P.angP * (tRoll  - rollF);
   float spP = P.angP * (tPitch - pitchF);
   {
@@ -2152,7 +2127,7 @@ const directions=buttons.map(b=>b.dataset.key);
 const motors=['M1 前左 ↻','M2 前右 ↺','M3 后左 ↺','M4 后右 ↻'];
 $('motors').innerHTML=motors.map((m,i)=>`<div class="motor"><div class="row"><span>${m}</span><b id="m${i}">—</b></div><i id="bar${i}"></i></div>`).join('');
 let state=null,at=-1e9,rtt=0,good=0,gen=0,owner=0,seq=0,armedAt=0,throttle=0,ackAt=0;
-let airborne=false,targetCm=35,landing=false;
+let airborne=false,targetCm=50,landing=false;
 const cmToCmd=cm=>Math.round(420+(Math.max(12,Math.min(90,cm))*10-120)*560/1880);
 let arming=false,practice=false,holding=null,busy=false,polling=false,note='',noteUntil=0,confirmStop=false;
 let lastFrame=performance.now(),zeroAt=-1,zeroTime=0,stopBusy=false,readyAt=0;
@@ -2894,8 +2869,8 @@ static void buildParamsJson(char* j, size_t n) {
            "\"pp\":%.2f,\"pi\":%.3f,\"pd\":%.3f,\"yp\":%.2f,\"yi\":%.3f,"
            "\"idle\":%d,\"mthr\":%d,\"mang\":%.0f,\"trMax\":%.0f,"
            "\"trimR\":%.2f,\"trimP\":%.2f,"
-           "\"altOn\":%d,\"posOn\":%d,\"stkOn\":%d,\"altMm\":%.0f,\"altP\":%.2f,\"altD\":%.2f,"
-           "\"flowP\":%.3f,\"flowSR\":%.0f,\"flowSP\":%.0f,"
+           "\"altOn\":%d,\"posOn\":%d,\"stkOn\":%d,\"altMm\":%.0f,"
+           "\"flowSR\":%.0f,\"flowSP\":%.0f,"
            "\"sgR\":%d,\"sgP\":%d,\"sgY\":%d,\"rot\":%.1f,\"autoLand\":%d,\"ident\":%d}",
            (double)P.angP,
            (double)P.rp, (double)P.ri, (double)P.rd,
@@ -2904,8 +2879,7 @@ static void buildParamsJson(char* j, size_t n) {
            P.idle, P.mthr, (double)P.mang, (double)P.trMax,
            (double)P.trimR, (double)P.trimP,
            g_altHold ? 1 : 0, g_posHold ? 1 : 0, g_stkHoriz ? 1 : 0,
-           (double)g_altTargetMm, (double)g_altP, (double)g_altD,
-           (double)g_flowP, (double)g_flowSignR, (double)g_flowSignP,
+           (double)g_altTargetMm, (double)g_flowSignR, (double)g_flowSignP,
            P.sgR, P.sgP, P.sgY, (double)g_rot, g_autoLandEn, g_identEn);
 }
 
@@ -3345,6 +3319,12 @@ static void handleParamsSet() {
   if (!paired() || g_armed || g_mode != M_IDLE || lease || otaOpen) {
     server.send(409, "text/plain", "busy"); return;
   }
+  // Reject obsolete controls before applying any other fields in the request.
+  if(server.hasArg("altMm") || server.hasArg("altP") ||
+     server.hasArg("altD") || server.hasArg("flowP")){
+    server.send(400,"text/plain","altMm is telemetry only; altP, altD and flowP are obsolete");
+    return;
+  }
   float v = 0;
   if (server.hasArg("angP")  && parseDecimal(server.arg("angP"),  2.0f,  8.0f,   v)) P.angP  = v;
   if (server.hasArg("rp")    && parseDecimal(server.arg("rp"),    0.05f, 1.5f,   v)) P.rp    = v;
@@ -3363,10 +3343,6 @@ static void handleParamsSet() {
   if (server.hasArg("altOn") && parseDecimal(server.arg("altOn"), 0.0f,  1.0f,   v)) g_altHold = (v >= 0.5f);
   if (server.hasArg("posOn") && parseDecimal(server.arg("posOn"), 0.0f,  1.0f,   v)) g_posHold = (v >= 0.5f);
   if (server.hasArg("stkOn") && parseDecimal(server.arg("stkOn"), 0.0f,  1.0f,   v)) g_stkHoriz = (v >= 0.5f);
-  if (server.hasArg("altMm") && parseDecimal(server.arg("altMm"), 100.0f,2000.0f, v)) g_altTargetMm = v;
-  if (server.hasArg("altP")  && parseDecimal(server.arg("altP"),  0.0f,  1.5f,   v)) g_altP = v;
-  if (server.hasArg("altD")  && parseDecimal(server.arg("altD"),  0.0f,  1.0f,   v)) g_altD = v;
-  if (server.hasArg("flowP") && parseDecimal(server.arg("flowP"), 0.0f,  0.20f,  v)) g_flowP = v;
   if (server.hasArg("flowSR")&& parseDecimal(server.arg("flowSR"),-1.0f, 1.0f,   v)) g_flowSignR = (v < 0 ? -1.0f : 1.0f);
   if (server.hasArg("flowSP")&& parseDecimal(server.arg("flowSP"),-1.0f, 1.0f,   v)) g_flowSignP = (v < 0 ? -1.0f : 1.0f);
   if (server.hasArg("autoLand")) g_autoLandEn = (server.arg("autoLand") == "0") ? 0 : 1;

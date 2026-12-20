@@ -27,6 +27,10 @@ struct RotorPlant {
     // This regulator is common to both controllers. No disturbance preview.
     double tr=servo[0].demand(X.a,isfinite(rateX)?rateX:X.g,ur,tau,9.95310e-5,driveLead);
     double tp=servo[1].demand(Y.a,isfinite(rateY)?rateY:Y.g,up,tau,1.24281e-4,driveLead);
+    actuate(X,Y,tr,tp,bias,w);
+  }
+  // The controller issues torques before the test bench applies disturbances.
+  void actuate(Axis& X,Axis& Y,double tr,double tp,double bias,Error w){
     double sum=0,mr=0,mp=0;
     for(int j=0;j<4;j++){
       double f=mass*9.80665/4+(sR[j]*tr+sP[j]*tp)/(4*arm3);

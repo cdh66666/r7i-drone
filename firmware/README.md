@@ -1,8 +1,14 @@
 # R7i 主控源码与调试记录
 
+## rc12-nav · 2026-12-20 水平导航候选
+
+[当前固件](r7i_flight_cam/r7i_flight_cam.ino) · [光流和刹停状态](r7i_flight_cam/navigation12.h) · [审核报告与闭环视频](../r6/a4.md)。已编译和主机回归，未刷入或实飞。上次可核实的实飞记录仍为 v12.39-r。A4 预测内环仅供离线研究。
+
+接口变更涉及旧调参客户端。读取时保留 altMm 高度目标，移除无效的 altP、altD、flowP。提交这四个字段中的任意一个都会在修改参数前返回 HTTP 400。网页起飞仍设为 50 cm。光流就绪和导航均要求质量至少 25，最长有效帧龄 40 ms。解锁仍有其他联锁。
+
 ## rc11-filter · 传感器预处理候选
 
-[当前源码](r7i_flight_cam/r7i_flight_cam.ino) · [控制前滤波和新增 10 列说明](../r6/review.md)。编译与主机测试通过，未刷入。闭环仿真仍有漂移。
+[rc11 快照](https://github.com/cdh66666/r7i-drone/tree/5726548/firmware/r7i_flight_cam) · [控制前滤波和新增 10 列说明](../r6/review.md)。编译与主机测试通过，未刷入。闭环仿真仍有漂移。
 
 ## rc10-raw · 黑匣子采集候选
 
