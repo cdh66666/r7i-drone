@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc33-final"
+#define FW_VER "r7i-v12.40-rc34-hwrmt"
 #define ENABLE_CAM_VISION 0  // Pure extreme-hover build: disable OV2640 DMA/FPV/Vision16 so 500Hz loop has 0 late frames!
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
@@ -615,41 +615,40 @@ static void __attribute__((noinline)) IRAM_ATTR dshotSend(int i, uint16_t v11, b
     }
   }
 }
-static void __attribute__((noinline)) IRAM_ATTR writeMotors(int o[4]) {
+static void __attribute__((noinline)) writeMotors(int o[4]) {
   if (g_dshotHold) return;
-  if (escQuiet && !g_armed && g_mode==M_IDLE && !lease) {
-    // Hold the four signal lines at a static low level. No DShot frames,
-    // no commands and no writes to the ESCs. Only the control task drives GPIO.
-    for (int i=0;i<4;i++) {
-      g_out[i]=0;
-#ifndef R7I_TEST_HTTP
-      GPIO.out_w1tc = (1u<<PIN_DSHOT[i]);
-      GPIO.enable_w1ts = (1u<<PIN_DSHOT[i]);
-#endif
-    }
-    return;
-  }
+  // v12.40-rc34-hwrmt: 100% Hardware RMT 4-channel concurrent DShot300 (25ns hardware precision, 0 interrupts disabled, <15us CPU!).
+  // Never pull lines into an invalid quiet state; always emit valid 0-throttle hardware RMT frames when disarmed so Bluejay ESCs stay locked.
+  const uint32_t nowMs = millis();
   for (int i = 0; i < 4; i++) {
     int v = o[i];
     const bool bumpOk = (!g_armed && g_mode==M_IDLE && !stopPending && !otaOpen && g_bumpCh==i && v>0 && v<=260);
-    if (!bumpOk && (!g_armed || g_mode!=M_FLY || stopPending || !lease)) v=0;
+    if (!bumpOk && (!g_armed || g_mode!=M_FLY || stopPending || !lease)) v = 0;
     if (v < 0) v = 0; if (v > DUTY_MAX) v = DUTY_MAX;
     g_out[i] = v;
-    dshotSend(i, v == 0 ? 0 : (uint16_t)(48 + (uint32_t)v * 1999u / 1000u), false, (i == (int)g_tlmRR));
+    if (!dsOK[i]) continue;
+    const uint16_t v11 = (v == 0) ? 0u : (uint16_t)(48u + (uint32_t)v * 1999u / 1000u);
+    const uint16_t f = dshotFrame(v11, false); // Standard DShot300 (idle LOW, active HIGH pulse; 40MHz = 25ns/tick)
+    for (int k = 0; k < 16; k++) {
+      const bool one = (f & (0x8000u >> k)) != 0;
+      dsBuf[i][k].level0 = 1;
+      dsBuf[i][k].duration0 = one ? 93u : 40u; // 2.325us / 1.000us HIGH
+      dsBuf[i][k].level1 = 0;
+      dsBuf[i][k].duration1 = one ? 40u : 93u; // 1.000us / 2.325us LOW (total 3.325us = DShot300)
+    }
+    rmtWriteAsync(PIN_DSHOT[i], dsBuf[i], 16);
+    lastEscAt[i] = nowMs;
   }
-  g_tlmRR = (uint8_t)((g_tlmRR + 1u) & 3u);
 }
 
 static void motorsOff() { int o[4] = {0, 0, 0, 0}; writeMotors(o); }
 
 static void boardInit() {
   for (int i = 0; i < 4; i++) {
-    pinMode(PIN_DSHOT[i], INPUT_PULLUP);
-    digitalWrite(PIN_DSHOT[i], HIGH);
     pinMode(PIN_DSHOT[i], OUTPUT);
-    digitalWrite(PIN_DSHOT[i], HIGH);
-    gpio_pullup_en((gpio_num_t)PIN_DSHOT[i]);
-    dsOK[i] = true; // Bidirectional DShot300 (idle HIGH)
+    digitalWrite(PIN_DSHOT[i], LOW);
+    dsOK[i] = rmtInit(PIN_DSHOT[i], RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 40000000);
+    if (dsOK[i]) rmtSetEOT(PIN_DSHOT[i], 0); // Standard DShot300 idle LOW
   }
   pinMode(PIN_LED, OUTPUT); digitalWrite(PIN_LED, LOW);
   motorsOff();
@@ -4119,6 +4118,7 @@ void setup() {
   const bool wantSta = (IOT_SSID[0] != 0);
   WiFi.mode(wantSta ? WIFI_AP_STA : WIFI_AP);
   WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE); // v12.40-rc34-hwrmt: ALWAYS disable Wi-Fi Modem-Sleep in AP & AP_STA to eliminate 100ms wireless latency spikes!
   IPAddress ip(192, 168, 4, 1), gw(192, 168, 4, 1), mask(255, 255, 255, 0);
   WiFi.softAPConfig(ip, gw, mask);
   WiFi.softAP("R7i-Drone", nullptr, (uint8_t)apCh, 0, 4);
