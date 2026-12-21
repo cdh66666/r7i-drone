@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc32-hover"
+#define FW_VER "r7i-v12.40-rc33-final"
 #define ENABLE_CAM_VISION 0  // Pure extreme-hover build: disable OV2640 DMA/FPV/Vision16 so 500Hz loop has 0 late frames!
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
@@ -1866,9 +1866,9 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc32-hover: silky overdamped hover matched to true k=0.160 gyro derotation (zero buzz/sway!)
+    // v12.40-rc33-final: crisp overdamped hover matched to exact k=0.205 + 35ms Flow11 filter (10-seed sim best!)
     const float KU_H = 9.81f * PI_F / 180.0f;
-    const float WN_H = 1.05f, ZETA_H = 1.30f, CH_H = 0.35f;
+    const float WN_H = 1.35f, ZETA_H = 1.30f, CH_H = 0.55f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral

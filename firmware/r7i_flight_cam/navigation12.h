@@ -261,8 +261,8 @@ struct FlowFrame12 {
     seq=id;us=stamp;started=true;
     if(valid){
       seconds=interval*1.e-6f;
-      // v12.40-rc32-hover: measured true gyro-flow coupling on this R7i unit (kx=0.154, ky=0.167; old 0.242 over-compensated by 51%!)
-      float k=0.160f;
+      // v12.40-rc33-final: exact zero-coupling k=0.205 bracketed between rc31 (k=0.242 -> +0.36) and rc32 (k=0.160 -> -0.43)
+      float k=0.205f;
       x.update(dx,rates.x/rates.span,k,h,seconds);
       y.update(dy,rates.y/rates.span,k,h,seconds);
     }else{
