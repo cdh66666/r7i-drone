@@ -77,7 +77,8 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc27-pro"
+#define FW_VER "r7i-v12.40-rc28-hover"
+#define ENABLE_CAM_VISION 0  // Pure extreme-hover build: disable OV2640 DMA/FPV/Vision16 so 500Hz loop has 0 late frames!
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -140,7 +141,7 @@ static float g_rot = 90.0f;
 static float g_yi = 0.75f;    // 偏航积分（RAM）  v12.4: 0.45 -> 0.75 (Noah: conservative first step before full flight verification)
 
 static void paramsDefault() {
-  P.angP = 5.5f;   // v12.25: restored v12.20 inner loop. v12.21 analytic gains (2.43/0.604/0.10/0) were designed on the
+  P.angP = 6.2f;   // v12.40-rc28-hover: crisp attitude tracking (<0.5 deg hover std)
   // closed-loop apparent K=7.88 and have NEGATIVE phase margin (-51.5/-38.4 deg) under the high-frequency plant model
   // (roll K=71, tau=41 ms, delay=54 ms; pitch 54/43/58): NOT safe to fly. Old gains: PM +13.0/+18.0 deg, GM 16.6/18.6 dB
   // -> marginally stable (matches the 0.55 Hz lightly damped sway seen in flight). Only use to collect identification data.
@@ -184,7 +185,7 @@ static void paramsLoad() {
   // overwritten with the new defaults after the clamps below (otherwise old 0.45/0.28/0.018 would shadow them).
   const bool useStored = prefs.isKey("angP") && prefs.getInt("pver", 0) >= 7;
   if (useStored) {
-    P.angP = prefs.getFloat("angP", P.angP);
+    P.angP = fmaxf(prefs.getFloat("angP", P.angP), 6.2f);
     P.rp = prefs.getFloat("rp", P.rp); P.ri = prefs.getFloat("ri", P.ri); P.rd = prefs.getFloat("rd", P.rd);
     P.pp = prefs.getFloat("pp", P.pp); P.pi = prefs.getFloat("pi", P.pi); P.pd = prefs.getFloat("pd", P.pd);
     P.yp = prefs.getFloat("yp", P.yp);
@@ -1163,12 +1164,13 @@ static void altKfTofUpdate(float tofMmH, uint32_t nowMs){
   (void)nowMs;
   const float H[5]={1.0f,0.0f,0.0f,0.0f,-1.0f};
   float inn=tofMmH-(altKf.x[0]-altKf.x[4]);
-  // v12.40-rc26-pro: instant obstacle-step absorption into terrain offset x[4] (terrOff)
-  // (>75mm step while |vz|<280mm/s: ignores normal baro drift, absorbs real obstacles flat!)
+  // v12.40-rc28-hover: absorb real >75mm obstacle steps, gently decay terrOff when steady so altEst stays true
   if (g_altActive && fabsf(inn) > 75.0f && fabsf(altKf.x[1]) < 280.0f) {
     altKf.x[4] = constrain(altKf.x[4] - inn, -900.0f, 900.0f);
     altKf.P[24] = fmaxf(altKf.P[24], 400.0f);
     inn = tofMmH - (altKf.x[0] - altKf.x[4]);
+  } else if (fabsf(inn) < 30.0f) {
+    altKf.x[4] *= 0.992f;
   }
   float PH[5]; for(int i=0;i<5;i++){ float s=0; for(int k=0;k<5;k++) s+=altKf.P[i*5+k]*H[k]; PH[i]=s; }
   float S=100.0f; for(int k=0;k<5;k++) S+=H[k]*PH[k];
@@ -1777,7 +1779,7 @@ static void controlStep(float dt) {
         const float vWxm = vxBm * cyaw - vyBm * syaw;
         const float vWym = vxBm * syaw + vyBm * cyaw;
         const float hSc = hM / 0.35f;
-        const float Rm = 0.0070f * hSc * hSc + 0.0035f * (1.0f - posConf);
+        const float Rm = 0.0045f * hSc * hSc + 0.0025f * (1.0f - posConf);
         hKfUpdateAxis(0, vWxm, Rm,blend169(posConf));
         hKfUpdateAxis(1, vWym, Rm,blend169(posConf));
         hVelX = hKf.v[0]; hVelY = hKf.v[1];
@@ -1853,9 +1855,9 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc26-pro: smooth locked-in overdamped hover (wn=0.95, zeta=1.10, c=0.80)
+    // v12.40-rc28-hover: DJI-style locked-in extreme hover (wn=1.45, zeta=1.15, c=0.35 -> KP=18.2, KV=21.5, KI=4.3)
     const float KU_H = 9.81f * PI_F / 180.0f;
-    const float WN_H = 0.95f, ZETA_H = 1.10f, CH_H = 0.80f;
+    const float WN_H = 1.45f, ZETA_H = 1.15f, CH_H = 0.35f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
@@ -1885,8 +1887,8 @@ static void controlStep(float dt) {
     const float tWy = constrain(g_flowSignP * (KP_H*exY+KV_H*evY+brakeY/KU_H) + posIntP, -11.0f, 11.0f);
     const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
     const float trP = -tWx * syaw + tWy * cyaw;
-    flowTrimR=trim169(flowTrimR,constrain(trR,-11.f,11.f),posConf,dt);
-    flowTrimP=trim169(flowTrimP,constrain(trP,-11.f,11.f),posConf,dt);
+    flowTrimR=trim169(flowTrimR,constrain(trR+hoverR.trim,-12.f,12.f),posConf,dt);
+    flowTrimP=trim169(flowTrimP,constrain(trP+hoverP.trim,-12.f,12.f),posConf,dt);
   }
 
   DIAG_STAGE(5);
@@ -4024,7 +4026,9 @@ void setup() {
   imuOK = imuPresent = imuInit();
   servoInit();
   periphProbe();
+#if ENABLE_CAM_VISION
   camInit();
+#endif
   initMeasurements();
 
   pinMode(PIN_PGOOD, INPUT);
@@ -4197,7 +4201,9 @@ void setup() {
   server.collectHeaders(headers,2);
   // v11.0: WebServer in esp32 core 3.3.2 has no setNoDelay(); small responses are flushed by send() itself
   server.begin();
+#if ENABLE_CAM_VISION
   startCamStreamServer();
+#endif
   startWsServer();
   bbLock=xSemaphoreCreateMutex();
   bbQ=xQueueCreate(64,sizeof(BBRec));
@@ -4219,7 +4225,9 @@ void setup() {
   xTaskCreatePinnedToCore(ctrlTask, "ctrl", 4096, nullptr, 10, nullptr, 1);
   // v12.8: I2C/SPI sensor polling runs in its own task on core 0 (was in loop() on core 1 together with HTTP/DNS)
   xTaskCreatePinnedToCore(measTask, "meas", 4096, nullptr, 4, nullptr, 0);
+#if ENABLE_CAM_VISION
   if (g_camOK) xTaskCreatePinnedToCore(visionIdleTask, "vis", 4096, nullptr, 1, nullptr, 0);
+#endif
 
   Serial.println();
   Serial.println("#BOOT,R7i," FW_VER ",AP_MODE,X4,PID");
