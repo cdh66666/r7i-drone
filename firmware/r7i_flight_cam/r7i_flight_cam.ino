@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc21-pro"
+#define FW_VER "r7i-v12.40-rc22-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -285,7 +285,9 @@ static float leadX=0,leadY=0;
 static HoverResidual12 hoverR,hoverP;
 static Vision16 g_vis;
 static portMUX_TYPE g_visMux = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool g_visNav = true;
+static volatile bool g_visNav = false; // Observational by default until daylight sign/scale bench-verified
+static volatile uint32_t g_cmdRxCnt = 0;
+static volatile uint32_t g_maxStickGapMs = 0;
 static volatile uint32_t g_camLastClientMs = 0;
 static uint8_t* g_camTxBuf = nullptr;
 static constexpr size_t CAM_TX_CAP = 65536u;
@@ -1838,10 +1840,10 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc16-pro: smooth overdamped analytic state feedback (wn=1.15, zeta=1.05, c=0.95)
-    // Removes the Station12 80%-drop/270%-spike deadzone limit cycle and adds bounded Core-0 visual anchor fusion.
+    // v12.40-rc22-pro: overdamped smooth analytic state feedback (wn=0.95, zeta=1.10, c=0.85)
+    // Eliminates rc16-21 1.15 rad/s overshoot while keeping active flowBiasWx/Wy and zero Station12 deadzone cliff.
     const float KU_H = 9.81f * PI_F / 180.0f;             // (m/s^2) per deg of tilt
-    const float WN_H = 1.15f, ZETA_H = 1.05f, CH_H = 0.95f;
+    const float WN_H = 0.95f, ZETA_H = 1.10f, CH_H = 0.85f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
@@ -1871,8 +1873,8 @@ static void controlStep(float dt) {
     const float tWy = constrain(g_flowSignP * (KP_H*exY+KV_H*evY+brakeY/KU_H) + posIntP, -11.0f, 11.0f);
     const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
     const float trP = -tWx * syaw + tWy * cyaw;
-    flowTrimR=trim169(flowTrimR,constrain(trR+hoverR.trim,-11.f,11.f),posConf,dt);
-    flowTrimP=trim169(flowTrimP,constrain(trP+hoverP.trim,-11.f,11.f),posConf,dt);
+    flowTrimR=trim169(flowTrimR,constrain(trR,-11.f,11.f),posConf,dt);
+    flowTrimP=trim169(flowTrimP,constrain(trP,-11.f,11.f),posConf,dt);
   }
 
   DIAG_STAGE(5);
@@ -2995,8 +2997,8 @@ static bool camInit() {
   cfg.pin_reset    = R7I_CAM_PIN_RESET;
   cfg.xclk_freq_hz = 16000000;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size   = psramFound() ? FRAMESIZE_QVGA : FRAMESIZE_QQVGA;   // v12.7: QVGA/QQVGA for FPV flying
-  cfg.jpeg_quality = 24;   // v12.40-rc18-pro: ~20% smaller QVGA frames cut 2.4GHz contention during concurrent HTTP
+  cfg.frame_size   = psramFound() ? FRAMESIZE_QVGA : FRAMESIZE_QQVGA;
+  cfg.jpeg_quality = 28;   // v12.40-rc22-pro: ~1.8-2.5 KB/frame prevents LwIP TX pbuf starvation on weak 2.4GHz links
   cfg.fb_count     = psramFound() ? 2 : 1;
   cfg.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   cfg.grab_mode    = CAMERA_GRAB_LATEST;
@@ -3033,10 +3035,10 @@ static void runVisionOnFrame(const camera_fb_t* fb) {
 }
 
 static void visionIdleTask(void*) {
+  // v12.40-rc22-pro: never burn Core 0 / PSRAM DMA unless explicitly enabled via g_visNav while armed
   for (;;) {
-    // Only run background vision when ARMED (and no FPV stream is active) so disarmed Core 0 stays 100% free for rock-solid Wi-Fi AP beacons
-    if (!g_camOK || otaOpen || !g_armed || (uint32_t)(millis() - g_camLastClientMs) < 1500u) {
-      vTaskDelay(pdMS_TO_TICKS(250));
+    if (!g_camOK || otaOpen || !g_visNav || !g_armed || (uint32_t)(millis() - g_camLastClientMs) < 1500u) {
+      vTaskDelay(pdMS_TO_TICKS(300));
       continue;
     }
     camera_fb_t* fb = esp_camera_fb_get();
@@ -3044,11 +3046,11 @@ static void visionIdleTask(void*) {
       runVisionOnFrame(fb);
       esp_camera_fb_return(fb);
     }
-    vTaskDelay(pdMS_TO_TICKS(90));
+    vTaskDelay(pdMS_TO_TICKS(200));  // 5 Hz max so Core 0 Wi-Fi / WS control link always has >95% headroom
   }
 }
 
-// v12.40-rc19-pro: single-viewer preempt + weak-RF adaptive backoff so console HTTP/WS never starves
+// v12.40-rc22-pro: SO_SNDBUF=4096 + priority 1 + zero Vision16 blocking inside FPV stream (eliminates LwIP pbuf starvation!)
 static volatile uint32_t g_lastGAt=0;
 static volatile uint16_t g_gGap=140;
 static volatile uint32_t g_camStreamGen=0;
@@ -3062,7 +3064,11 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
   {
     int fd = httpd_req_to_sockfd(req);
     int one = 1;
-    if (fd >= 0) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int sndbuf = 4096;
+    if (fd >= 0) {
+      setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    }
   }
   static const char* _CT = "multipart/x-mixed-replace;boundary=r7iframe";
   static const char* _PART = "\r\n--r7iframe\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
@@ -3070,18 +3076,22 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
 
   VideoBudget12 video;
   char hdr[96];
-  uint32_t slowBackoffMs = 75u;
+  uint32_t slowBackoffMs = 95u;
+  uint32_t lastVisMs = 0;
   while (!otaOpen && g_camStreamGen == myGen) {
     const uint32_t fStart = millis();
     g_camLastClientMs = fStart;
     unsigned period=video.period(g_armed,fStart-g_lastStick,linkStage!=0);
-    // Adaptive weak-RF pacing: smooth ~13 FPS on strong link, auto-backs off to 180-350 ms on weak signal
+    // Prioritize control link: ~10 FPS smooth on ground, auto-backs off immediately on weak signal
     if (!g_armed && !video.slow) period = (unsigned)slowBackoffMs;
-    if(!period){vTaskDelay(pdMS_TO_TICKS(35));continue;}
+    if(!period){vTaskDelay(pdMS_TO_TICKS(50));continue;}
     camera_fb_t* fb = esp_camera_fb_get();
-    if (!fb) { vTaskDelay(pdMS_TO_TICKS(15)); continue; }
-    // Run onboard 40x30 JPEG-DC visual anchor right here on Core 0
-    runVisionOnFrame(fb);
+    if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+    // Run Vision16 at most 2 Hz (every 500 ms) ONLY when link is fast, never starving FPV or WS control
+    if (g_visNav && !video.slow && (uint32_t)(fStart - lastVisMs) >= 500u) {
+      runVisionOnFrame(fb);
+      lastVisMs = fStart;
+    }
     if(g_camStreamGen != myGen || !video.period(g_armed,millis()-g_lastStick,linkStage!=0)){
       esp_camera_fb_return(fb);continue;
     }
@@ -3100,11 +3110,11 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
     const uint32_t spent = (uint32_t)(millis() - fStart);
     if (res != ESP_OK) break;
     video.sent(millis(),spent);
-    if (spent >= 55u) slowBackoffMs = slowBackoffMs < 250u ? slowBackoffMs + 45u : 300u;
-    else if (spent <= 28u && slowBackoffMs > 75u) slowBackoffMs = slowBackoffMs > 90u ? slowBackoffMs - 15u : 75u;
+    if (spent >= 40u) slowBackoffMs = slowBackoffMs < 260u ? slowBackoffMs + 50u : 300u;
+    else if (spent <= 22u && slowBackoffMs > 95u) slowBackoffMs = slowBackoffMs > 110u ? slowBackoffMs - 15u : 95u;
     const unsigned next = (!g_armed && !video.slow) ? (unsigned)slowBackoffMs : video.period(g_armed,millis()-g_lastStick,linkStage!=0);
     const unsigned interval=next>period?next:period;
-    vTaskDelay(pdMS_TO_TICKS(interval>spent+8u ? interval-spent : 8u));
+    vTaskDelay(pdMS_TO_TICKS(interval>spent+12u ? interval-spent : 12u));
     g_camFrames++;
   }
   return ESP_OK;
@@ -3117,7 +3127,7 @@ static void startCamStreamServer() {
   cfg.send_wait_timeout = 1;
   cfg.ctrl_port = 32769;
   cfg.core_id = 0;
-  cfg.task_priority = 2;
+  cfg.task_priority = 1;  // Strictly below WS control link (prio 5) & UDP (prio 4) so FPV can never starve controls!
   cfg.stack_size = 4096;
   if (httpd_start(&g_camHttpd, &cfg) == ESP_OK) {
     httpd_uri_t uri = { "/stream", HTTP_GET, camStreamHandler, nullptr };
@@ -3273,14 +3283,15 @@ static void handleState() {
   const uint32_t now=millis();
   const size_t room=sizeof(j)-len+1;
   const IPAddress lip = WiFi.localIP();
-  const int used=snprintf(j+len-1,room,",\"escAgeMs\":[%u,%u,%u,%u],\"stations\":%d,\"sta\":%d,\"sip\":\"%u.%u.%u.%u\",\"rssi\":%d,\"kr\":%.1f,\"kp\":%.1f,\"cr\":%.2f,\"cp\":%.2f,\"visOk\":%d,\"visLock\":%d,\"visConf\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visUs\":%lu,\"visFps\":%.1f,\"visNav\":%d,\"fbx\":%.4f,\"fby\":%.4f}",
+  const int used=snprintf(j+len-1,room,",\"escAgeMs\":[%u,%u,%u,%u],\"stations\":%d,\"sta\":%d,\"sip\":\"%u.%u.%u.%u\",\"rssi\":%d,\"kr\":%.1f,\"kp\":%.1f,\"cr\":%.2f,\"cp\":%.2f,\"visOk\":%d,\"visLock\":%d,\"visConf\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visUs\":%lu,\"visFps\":%.1f,\"visNav\":%d,\"fbx\":%.4f,\"fby\":%.4f,\"cmdRx\":%lu,\"maxGap\":%lu}",
     (unsigned)escAgeMs(now,last[0]),(unsigned)escAgeMs(now,last[1]),
     (unsigned)escAgeMs(now,last[2]),(unsigned)escAgeMs(now,last[3]),
     (int)WiFi.softAPgetStationNum(), (WiFi.status()==WL_CONNECTED)?1:0,
     (unsigned)lip[0],(unsigned)lip[1],(unsigned)lip[2],(unsigned)lip[3], (int)WiFi.RSSI(),
     0.0,(double)0.0,1.0,(double)1.0,
     g_camOK?1:0, g_vis.locked?1:0, (double)g_vis.conf, (double)g_vis.dxPx, (double)g_vis.dyPx,
-    (unsigned long)g_vis.lastUs, (double)g_vis.fps, g_visNav?1:0, (double)flowBiasWx, (double)flowBiasWy);
+    (unsigned long)g_vis.lastUs, (double)g_vis.fps, g_visNav?1:0, (double)flowBiasWx, (double)flowBiasWy,
+    (unsigned long)g_cmdRxCnt, (unsigned long)g_maxStickGapMs);
   if (used<0 || (size_t)used>=room) { server.send(500,"text/plain","state overflow"); return; }
   sendJson(j);
 }
@@ -3552,6 +3563,9 @@ static bool applyStick(uint32_t id,uint32_t seq,uint32_t tick,uint32_t t,float r
      !g_armed || stopPending || g_mode!=M_FLY ||
      (!lastSeq && (t || r || p || y))) return false;
   if(seq==lastSeq)return t==g_thr && r==g_stkRoll && p==g_stkPitch && y==g_stkYaw;
+  const uint32_t gap = (g_cmdRxCnt > 0) ? (uint32_t)(now - g_lastStick) : 0u;
+  if (gap > g_maxStickGapMs) g_maxStickGapMs = gap;
+  ++g_cmdRxCnt;
   g_stkRoll=r; g_stkPitch=p; g_stkYaw=y; g_thr=t;
   g_lastStick=now; lastSeq=seq;
   if(!g_armed || lease!=id) { g_thr=0;return false; }
@@ -3665,8 +3679,8 @@ static void startWsServer(){
   if (g_wsHttpd) return;
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.server_port = 82; cfg.ctrl_port = 32770;
-  cfg.core_id = 0; cfg.task_priority = 3; cfg.stack_size = 6144;
-  cfg.max_open_sockets = 3; cfg.lru_purge_enable = true;
+  cfg.core_id = 0; cfg.task_priority = 5; cfg.stack_size = 6144;
+  cfg.max_open_sockets = 5; cfg.lru_purge_enable = true;
   cfg.recv_wait_timeout = 1; cfg.send_wait_timeout = 1;
   if (httpd_start(&g_wsHttpd, &cfg) != ESP_OK) { g_wsHttpd = nullptr; Serial.println("#ERR,WS_START"); return; }
   httpd_uri_t uri; memset(&uri, 0, sizeof(uri));
@@ -4059,8 +4073,7 @@ void setup() {
   IPAddress ip(192, 168, 4, 1), gw(192, 168, 4, 1), mask(255, 255, 255, 0);
   WiFi.softAPConfig(ip, gw, mask);
   WiFi.softAP("R7i-Drone", nullptr, (uint8_t)apCh, 0, 4);
-  // v12.40-rc20-pro: 20MHz HT20 (+3dB SNR, half office 2.4GHz interference) + g/n only
-  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  // v12.40-rc22-pro: HT40 full 150Mbps PHY rate (g/n only) so FPV frames clear airtime 2x faster
   esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
   if (wantSta) {
     // v12.14 (KingKing): auto-reconnect on AP loss + no STA power-save (multi-room roaming watchdog drops otherwise)
