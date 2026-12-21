@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc30-hover"
+#define FW_VER "r7i-v12.40-rc31-hover"
 #define ENABLE_CAM_VISION 0  // Pure extreme-hover build: disable OV2640 DMA/FPV/Vision16 so 500Hz loop has 0 late frames!
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
@@ -1488,15 +1488,13 @@ static void controlStep(float dt) {
 
   static uint32_t lowMs = 0, critMs = 0, lastArm = 0; static bool lowBat = false; static int lowCap = 0; static float thrAvg = 0;
   if (g_armMs != lastArm) { ground10=Contact10{}; lastArm = g_armMs; lowMs = critMs = 0; lowBat = false; thrAvg = 0; autoLowMs = 0; autoLowLand = false; spYSlew = 0.0f; }   // 每次解锁清零
-  if (vbatMv > 1000 && vbatMv < 2850) { if (!critMs) critMs = nowMs; if (nowMs - critMs > 500) { disarm(F_BATT); return; } } else critMs = 0;   // v12.15 hard under-voltage floor 2.85 V
-  if (vbatMv > 1000 && vbatMv < 3050) {   // v12.15 loaded low-battery cap 3.05 V
+  if (vbatMv > 1000 && vbatMv < 2650) { if (!critMs) critMs = nowMs; if (nowMs - critMs > 500) { disarm(F_BATT); return; } } else critMs = 0;   // v12.40-rc31-hover: hard under-voltage floor 2.65 V (2.7 V usable)
+  if (vbatMv > 1000 && vbatMv < 2800) {   // v12.40-rc31-hover: loaded low-battery cap 2.80 V
     if (!lowMs) lowMs = nowMs;
     if (!lowBat && nowMs - lowMs > 2000) { lowBat = true; lowCap = (int)(thrAvg * 0.94f); g_fault |= F_BATT; Serial.println("#WARN,LOWBAT"); }
   } else lowMs = 0;
-  // v12.7 low-voltage power management: loaded vb < 3.30 V for 2 s while actually flying (thr>=420, mode FLY,
-  // not already landing) latches autoLowLand -> reuses the exact L-key open-loop landing ramp (landThr -320/s);
-  // attitude loops are untouched. Cleared on next arm or after touchdown disarm(F_BATT).
-  if (g_autoLandEn && g_armed && g_mode == M_FLY && g_thr >= 420 && vbatMv > 1000 && vbatMv < 3000) {   // v12.15 auto low-voltage landing 3.00 V
+  // v12.40-rc31-hover: auto low-voltage landing lowered to 2.75 V for 2 s
+  if (g_autoLandEn && g_armed && g_mode == M_FLY && g_thr >= 420 && vbatMv > 1000 && vbatMv < 2750) {
     if (!autoLowMs) autoLowMs = nowMs;
     if (!autoLowLand && (uint32_t)(nowMs - autoLowMs) >= 2000u) { autoLowLand = true; Serial.println("#WARN,AUTOLAND"); }
   } else if (!autoLowLand) autoLowMs = 0;
@@ -1599,18 +1597,28 @@ static void controlStep(float dt) {
     const float touchConf = (1.0f / (1.0f + zr4)) * (1.0f / (1.0f + vr4));
     touchProb += (touchConf - touchProb) * (dt / (0.026f + dt));   // tau 0.026 s -> ~60 ms from full confidence to 0.90
   }
-  const bool tofNearGround = (rngNow > 0 && rngNow <= 18);
-  const bool kfNearGround = altFiltMm <= 12.0f;
-  const bool touchdownSpeed = fabsf(vzMmS) <= 260.0f;
+  const bool tofNearGround = (rngNow > 0 && rngNow <= 42);
+  const bool kfNearGround = altFiltMm <= 45.0f;
+  const bool touchdownSpeed = fabsf(vzMmS) <= 280.0f;
   const bool touchCandidate = (tofNearGround || kfNearGround) && touchdownSpeed;
   if (touchCandidate) touchNearMs += (uint32_t)constrain(lrintf(dt * 1000.0f), 0L, 20L);
   else touchNearMs = 0;
-  touchOk = touchProb > 0.90f && touchNearMs >= 100u;
+  touchOk = touchProb > 0.75f && touchNearMs >= 100u;
   const bool wantsLanding = autoLowLand || lowBat || (requested>0 && requested<420);
   const bool landed10=ground10.step(g_armed && g_mode==M_FLY && g_altHold,
     wantsLanding,nowMs,tofSeq,rngNow,altFiltMm);
   if(landed10) { disarm(lowBat||autoLowLand ? F_BATT : (pilotLink.landing?F_LINK:0)); return; }
-  const bool touchedDown = touchOk && (rngNow<=0 || rngNow<=35);
+  // v12.40-rc31-hover: instant stop when touching/falling onto the floor (no more spinning on carpet for 6 seconds!)
+  static uint32_t fallGroundMs = 0;
+  if (!g_armed || !ground10.flew || altFiltMm > 90.0f) fallGroundMs = 0;
+  else if ((rngNow > 0 && rngNow <= 45) && fabsf(vzMmS) <= 200.0f) {
+    fallGroundMs += (uint32_t)constrain(lrintf(dt * 1000.0f), 0L, 20L);
+    if (fallGroundMs >= (wantsLanding ? 120u : 380u)) {
+      disarm(lowBat || autoLowLand ? F_BATT : 0);
+      return;
+    }
+  } else fallGroundMs = 0;
+  const bool touchedDown = touchOk && (rngNow<=0 || rngNow<=45);
   if ((requested >= 420 && !autoLowLand) || requested <= 0) softLanding = false;
   if (g_altHold && g_altActive && requested > 0 && requested < 420 && !touchedDown) softLanding = true;
   // v12.7 auto low-voltage landing: force the same soft-landing latch while airborne; on touchdown (or if the ramp
@@ -1716,7 +1724,7 @@ static void controlStep(float dt) {
   if (requested <= 0) thr = 0;                          // v10.9 iron rule: e-stop/stop always cuts thr=0 immediately
   if (thr < 0) thr = 0; if (thr > P.mthr) thr = P.mthr;
   thrAvg += (thr - thrAvg) * (1.0f / CTRL_HZ); if (lowBat && thr > lowCap) thr = lowCap;      // 低压缓降，推杆推不上去
-  if (g_vcomp && vbatMv > 2850 && thr > 0) {   // v12.16: align with crit floor 2.85 V (Noah nit)
+  if (g_vcomp && vbatMv > 2650 && thr > 0) {   // v12.40-rc31-hover: align with 2.65 V crit floor
     // v12.17: Betaflight-style battery sag compensation: scale thrust by 3.85 V / vbat (0.90..1.25 -> headroom down to 3.08 V)
     float vc = 3.85f / ((float)vbatMv * 0.001f);
     if (vc < 0.90f) vc = 0.90f; if (vc > 1.25f) vc = 1.25f;
@@ -3465,7 +3473,7 @@ static bool canArm(String& why) {
   const uint32_t sampled=batteryAt, mv=vbatMv;
   const uint32_t stale=millis()-sampled;
   if (!sampled || stale>500) { why="电压采样未更新，暂缓解锁"; return false; }
-  if (mv<3250) { why="电池电压不足，静置需 ≥3.25 V"; return false; }
+  if (mv<2900) { why="电池电压不足，静置需 ≥2.90 V"; return false; }
   if (mv>4400) { why="电压读数超过 4.40 V，请检查电池和采样"; return false; }
   // Bidir-DShot RPM telemetry is diagnostic-only and must not block flight arming.
   if (g_armed) { why="已解锁"; return false; }

@@ -236,6 +236,7 @@ struct FlowFrame12 {
   static constexpr uint32_t maxAgeMs=65;
   GyroWindow11 rates;
   FlowAxis12 x,y;
+  float biasR=0.0f, biasP=0.0f; // v12.40-rc31-hover: 1s DC-blocking gyro bias tracker (eliminates phantom drift from gp=-0.5 deg/s!)
   uint32_t seq=0,us=0;
   bool started=false,valid=false;
   float seconds=0;
@@ -243,10 +244,15 @@ struct FlowFrame12 {
   Result step(uint32_t id,uint32_t stamp,bool seen,uint32_t age,int quality,
               float dx,float dy,float r,float p,float dt,float h){
     if(!seen || age>maxAgeMs){
+      const float br=biasR, bp=biasP;
       *this=FlowFrame12{};
+      biasR=br; biasP=bp;
       return Rejected;
     }
-    rates.push(r,p,dt);
+    const float ba = dt / (1.0f + dt);
+    biasR += ba * (r - biasR);
+    biasP += ba * (p - biasP);
+    rates.push(r - biasR, p - biasP, dt);
     if(started && seq==id)return Waiting;
     uint32_t interval=stamp-us;
     valid=started && id-seq==1u && interval>=8000 && interval<=65000 &&
