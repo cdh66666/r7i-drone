@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc24-pro"
+#define FW_VER "r7i-v12.40-rc25-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -2681,7 +2681,7 @@ $('land').onclick=doLand;
 function doRth(){fetch('/api/rth',{method:'POST'}).then(r=>r.json()).then(d=>{message(d.rth?'一键自动返航已启动（推杆或按 L 随时取消）':'自动返航已取消')}).catch(()=>{})}
 $('rthBtn').onclick=doRth;
 $('visToggle').onclick=()=>{fetch('/api/cam/visnav',{method:'POST'}).then(r=>r.json()).then(d=>{$('visToggle').textContent='视觉锚定: '+(d.visNav?'开':'关');$('visToggle').style.background=d.visNav?'#0a7c5a':'';$('visToggle').style.color=d.visNav?'#fff':'';}).catch(()=>{})};
-setInterval(()=>{if(document.hidden)return;fetch('/api/cam/status').then(r=>r.json()).then(d=>{const el=$('visHud');if(el)el.textContent='视觉: '+(d.visLock?'锁定 ':'待机 ')+(d.visConf||0).toFixed(0)+'% dx='+(d.visDx||0).toFixed(1)+'px '+(d.rth?'[返航中]':'');}).catch(()=>{})},900);
+setInterval(()=>{if(document.hidden||!$('fpvImg')||!$('fpvImg').src)return;fetch('/api/cam/status').then(r=>r.json()).then(d=>{const el=$('visHud');if(el)el.textContent='视觉: '+(d.visLock?'锁定 ':'待机 ')+(d.visConf||0).toFixed(0)+'% dx='+(d.visDx||0).toFixed(1)+'px '+(d.rth?'[返航中]':'');}).catch(()=>{})},3000);
 let spaceDown=false, enterArmedLock=false;
 addEventListener('keydown',e=>{
   if(e.code==='Escape'){e.preventDefault();e.stopImmediatePropagation();emergencyStop('Esc 紧急停桨','esc');return}
@@ -4091,9 +4091,9 @@ void setup() {
   IPAddress ip(192, 168, 4, 1), gw(192, 168, 4, 1), mask(255, 255, 255, 0);
   WiFi.softAPConfig(ip, gw, mask);
   WiFi.softAP("R7i-Drone", nullptr, (uint8_t)apCh, 0, 4);
-  // v12.40-rc24-pro: re-enable 802.11b (+8-10dB long-range sensitivity -> 10m+ range!) + max 20.5 dBm TX power
+  // v12.40-rc25-pro: 802.11b/g/n long-range + 17 dBm (68) sweet-spot TX power (clean EVM, zero 1S PA ripple)
   esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-  esp_wifi_set_max_tx_power(82);
+  esp_wifi_set_max_tx_power(68);
   if (wantSta) {
     // v12.14 (KingKing): auto-reconnect on AP loss + no STA power-save (multi-room roaming watchdog drops otherwise)
     WiFi.setAutoReconnect(true);
