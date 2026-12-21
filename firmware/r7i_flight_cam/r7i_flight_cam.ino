@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc20-pro"
+#define FW_VER "r7i-v12.40-rc21-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -3153,8 +3153,6 @@ static DNSServer dns;
 static WiFiUDP udp;
 static void sendJson(const char* s) {
   server.client().setNoDelay(true);
-  // Prevent browser Keep-Alive from blocking single-threaded Arduino WebServer(80)
-  server.sendHeader("Connection", "close");
   // iOS Safari 对 GET 缓存很激进，API 一律 no-store
   server.sendHeader("Cache-Control", "no-store");
 
@@ -3956,7 +3954,6 @@ static void servePilot(){
   auto client=server.client();
   client.setNoDelay(true);
   server.sendHeader("Cache-Control","no-store");
-  server.sendHeader("Connection","close");
   server.sendHeader("Vary","Accept-Encoding");
   const bool packed=server.header("Accept-Encoding").indexOf("gzip")>=0 &&
                     pilotPage6Matches(PAGE_HTML,sizeof(PAGE_HTML)-1);
@@ -3971,14 +3968,15 @@ static void servePilot(){
     const size_t n=bytes-offset>1024 ? 1024 : bytes-offset;
     const size_t sent=client.write(data+offset,n);
     if(!sent){
-      if(++zeroRetries>25){client.stop();return;}
+      if(++zeroRetries>40){client.stop();return;}
       delay(10);
       continue;
     }
     zeroRetries=0;
     offset+=sent;
-    if(offset<bytes)delay(4);
+    if(offset<bytes)delay(2);
   }
+  client.flush();
 }
 
 void setup() {
