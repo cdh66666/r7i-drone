@@ -13,9 +13,9 @@ struct PilotLink12 {
   uint8_t reason=0; // 1 timeout without verified home, 2 navigation, 3 battery
   void descend(uint8_t why){holding=false;landing=true;reason=why;}
   float authority(uint32_t age)const{
-    if(holding || landing || age>=300u)return 0.f;
-    if(age<=120u)return 1.f;
-    const float u=(age-120u)/180.f;
+    if(holding || landing || age>=650u)return 0.f;
+    if(age<=300u)return 1.f;
+    const float u=(age-300u)/350.f;
     return 1.f-u*u*(3.f-2.f*u);
   }
   int command(int raw,uint32_t age,bool altitudeMode,bool active,
@@ -24,7 +24,7 @@ struct PilotLink12 {
     if(altitudeMode){
       if(landing)return 380;
       if(raw<420)return raw; // explicit descent always wins
-      if(!holding && active && age>=300u){
+      if(!holding && active && age>=650u){
         holding=true;lastLive=now-age;seen=seq;good=0;degraded=false;
         if(!heightCmd)heightCmd=raw;
       }
@@ -38,12 +38,13 @@ struct PilotLink12 {
       else if(now-lastLive>=waitMs)descend(1);
       if(landing)return 380;
       if(seq!=seen){
-        const bool contiguous=seq-seen==1u && now-lastNeutral<=180u;
+        const bool contiguous=seq-seen==1u && now-lastNeutral<=250u;
         seen=seq;
-        if(!centered || age>120u || !navOk)good=0;
+        // Recover steering immediately on 2 fresh contiguous packets (do not trap pilot if holding a direction key)
+        if(age>150u || !navOk)good=0;
         else{
           good=contiguous?good+1:1;lastNeutral=now;
-          if(good>=3)holding=false;
+          if(good>=2)holding=false;
         }
       }
       return heightCmd;
@@ -231,7 +232,7 @@ struct FlowAxis12 {
 };
 struct FlowFrame12 {
   static constexpr int minQuality=25;
-  static constexpr uint32_t maxAgeMs=40;
+  static constexpr uint32_t maxAgeMs=65;
   GyroWindow11 rates;
   FlowAxis12 x,y;
   uint32_t seq=0,us=0;
@@ -247,9 +248,9 @@ struct FlowFrame12 {
     rates.push(r,p,dt);
     if(started && seq==id)return Waiting;
     uint32_t interval=stamp-us;
-    valid=started && id-seq==1u && interval>=8000 && interval<=40000 &&
-          quality>=minQuality && rates.span>=.006f && rates.span<=.044f &&
-          fabsf(rates.span-interval*1.e-6f)<=.00401f;
+    valid=started && id-seq==1u && interval>=8000 && interval<=65000 &&
+          quality>=minQuality && rates.span>=.006f && rates.span<=.068f &&
+          fabsf(rates.span-interval*1.e-6f)<=.00601f;
     seq=id;us=stamp;started=true;
     if(valid){
       seconds=interval*1.e-6f;

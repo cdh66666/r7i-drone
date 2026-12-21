@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc22-pro"
+#define FW_VER "r7i-v12.40-rc23-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -723,29 +723,27 @@ static void observeFlow(uint32_t sampleMs, uint8_t quality){
   const uint32_t previous=flowSampleMs;
   const uint32_t elapsed=sampleMs-previous;
   const float q=float(quality);
-  // On the floor (8-25mm, below PMW3901 80mm focus), quality often sits at 15-24;
-  // allow preflight readiness down to Q>=15 when disarmed so console doesn't flicker,
-  // while armed flight still requires FlowFrame12::minQuality (25).
-  const uint8_t minQ = g_armed ? (uint8_t)FlowFrame12::minQuality : (uint8_t)15u;
+  // v12.40-rc23-pro: prevent false "optical flow discontinuous" UI flicker from single I2C/Core-0 41ms jitter
+  // or close-to-floor defocus (8-25mm). Preflight allows gap<=150ms & Q>=10; in-flight FlowFrame12 still enforces Q>=25 & <=65ms.
+  const uint8_t minQ = g_armed ? (uint8_t)FlowFrame12::minQuality : (uint8_t)10u;
+  const uint32_t maxGap = g_armed ? FlowFrame12::maxAgeMs : 150u;
   const float credible=quality>=minQ && elapsed>=8u &&
-                       elapsed<=FlowFrame12::maxAgeMs ? q*q/(q*q+64.f) : 0.f;
-  // Exponential history decays over a gap. One frame gets at most 20 ms credit.
-  const float decay=expf(-0.001f*float(elapsed)/0.2f);
-  const float credit=1.0f-expf(-0.001f*fminf(20.0f,float(elapsed))/0.2f);
+                       elapsed<=maxGap ? q*q/(q*q+49.f) : 0.f;
+  const float decay=expf(-0.001f*float(elapsed)/0.35f);
+  const float credit=1.0f-expf(-0.001f*fminf(20.0f,float(elapsed))/0.35f);
   flowEvidence=flowEvidence*decay+credit*credible;
-  // Keep one isolated low-Q return from toggling the entire pilot UI.
-  // Never bridge a stale stream. FlowFrame12 still rejects every weak sample.
-  if(elapsed>FlowFrame12::maxAgeMs)flowEstablished=false;
+  if(elapsed>maxGap)flowEstablished=false;
   if(credible>0.f)flowLastGood=sampleMs;
-  if(flowEvidence<.50f || sampleMs-flowLastGood>45u)flowEstablished=false;
-  else if(credible>0.f && flowEvidence>=.62f)flowEstablished=true;
+  if(flowEvidence<.40f || sampleMs-flowLastGood>150u)flowEstablished=false;
+  else if(credible>0.f && flowEvidence>=.50f)flowEstablished=true;
   flowSampleMs=sampleMs;
 }
 static bool flowVerified(){
   const uint32_t last=flowSampleMs;
   const uint32_t now=millis();
-  return hasFlow && last && flowEstablished && now-last<=FlowFrame12::maxAgeMs &&
-         now-flowLastGood<=45u && flowEvidence>=.50f;
+  const uint32_t lim = g_armed ? FlowFrame12::maxAgeMs : 150u;
+  return hasFlow && last && flowEstablished && now-last<=lim &&
+         now-flowLastGood<=150u && flowEvidence>=.40f;
 }
 static volatile uint32_t flowSeq=0,baroSeq=0,baroAt=0;
 static portMUX_TYPE rangeMux=portMUX_INITIALIZER_UNLOCKED;
@@ -1840,10 +1838,10 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc22-pro: overdamped smooth analytic state feedback (wn=0.95, zeta=1.10, c=0.85)
-    // Eliminates rc16-21 1.15 rad/s overshoot while keeping active flowBiasWx/Wy and zero Station12 deadzone cliff.
+    // v12.40-rc23-pro: ultra-damped zero-oscillation state feedback (wn=0.90, zeta=1.15, c=0.55)
+    // Lower integral pole c=0.55 eliminates the 0.14 Hz slow lateral swing seen in rc22 flight blackbox.
     const float KU_H = 9.81f * PI_F / 180.0f;             // (m/s^2) per deg of tilt
-    const float WN_H = 0.95f, ZETA_H = 1.10f, CH_H = 0.85f;
+    const float WN_H = 0.90f, ZETA_H = 1.15f, CH_H = 0.55f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
@@ -4185,7 +4183,7 @@ void setup() {
   // ---- 控制任务 ----
   g_lastStick = millis();
   xTaskCreatePinnedToCore(batterySampler, "vbat", 3072, nullptr, 2, nullptr, 0);
-  xTaskCreatePinnedToCore(ctrlTask, "ctrl", 4096, nullptr, 5, nullptr, 1);
+  xTaskCreatePinnedToCore(ctrlTask, "ctrl", 4096, nullptr, 10, nullptr, 1);
   // v12.8: I2C/SPI sensor polling runs in its own task on core 0 (was in loop() on core 1 together with HTTP/DNS)
   xTaskCreatePinnedToCore(measTask, "meas", 4096, nullptr, 4, nullptr, 0);
   if (g_camOK) xTaskCreatePinnedToCore(visionIdleTask, "vis", 4096, nullptr, 1, nullptr, 0);
@@ -4201,7 +4199,7 @@ static void measTask(void*){
   for(;;){ pollMeasurements(); vTaskDelay(1); }
 }
 void loop() {
-  dns.processNextRequest();
+  if (!g_armed) dns.processNextRequest();
   server.handleClient();
   pollEscIdle();
 
