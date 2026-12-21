@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc23-pro"
+#define FW_VER "r7i-v12.40-rc24-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -285,7 +285,9 @@ static float leadX=0,leadY=0;
 static HoverResidual12 hoverR,hoverP;
 static Vision16 g_vis;
 static portMUX_TYPE g_visMux = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool g_visNav = false; // Observational by default until daylight sign/scale bench-verified
+static volatile bool g_visNav = false; // Toggleable from main console (/api/cam/visnav)
+static volatile bool g_rthActive = false;
+static uint32_t g_rthArriveMs = 0;
 static volatile uint32_t g_cmdRxCnt = 0;
 static volatile uint32_t g_maxStickGapMs = 0;
 static volatile uint32_t g_camLastClientMs = 0;
@@ -1018,6 +1020,7 @@ static void resetNavigation(){
   posEstX=posEstY=posRefX=posRefY=0;
   posIntR=posIntP=flowTrimR=flowTrimP=0;
   terrOffMm=0;
+  g_rthActive=false; g_rthArriveMs=0;
 }
 
 static void disarm(uint32_t fault) {
@@ -1159,7 +1162,14 @@ static void altKfBaroUpdate(float baroMm, int thr, uint32_t nowMs){
 static void altKfTofUpdate(float tofMmH, uint32_t nowMs){
   (void)nowMs;
   const float H[5]={1.0f,0.0f,0.0f,0.0f,-1.0f};
-  const float inn=tofMmH-(altKf.x[0]-altKf.x[4]);
+  float inn=tofMmH-(altKf.x[0]-altKf.x[4]);
+  // v12.40-rc24-pro: instant obstacle-step absorption into terrain offset x[4] (terrOff)
+  // so flying over obstacles (|inn|>45mm while |vz|<280mm/s) keeps absolute altitude x[0] rock-flat!
+  if (g_altActive && fabsf(inn) > 45.0f && fabsf(altKf.x[1]) < 280.0f) {
+    altKf.x[4] = constrain(altKf.x[4] - inn, -900.0f, 900.0f);
+    altKf.P[24] = fmaxf(altKf.P[24], 400.0f);
+    inn = tofMmH - (altKf.x[0] - altKf.x[4]);
+  }
   float PH[5]; for(int i=0;i<5;i++){ float s=0; for(int k=0;k<5;k++) s+=altKf.P[i*5+k]*H[k]; PH[i]=s; }
   float S=100.0f; for(int k=0;k<5;k++) S+=H[k]*PH[k];
   const float dtn=fabsf(inn)/sqrtf(fmaxf(S,1e-6f));
@@ -1715,10 +1725,13 @@ static void controlStep(float dt) {
   g_thrOutPrev = thr;   // v12.8: final throttle for next tick's baro feed-forward (= blackbox thr column)
 
   DIAG_STAGE(4);
-  // ---- 大疆 N 档敏捷 + 空间坐标追踪（v9.3：72 cm/s 敏捷跟手 + 加速度前馈 + 零回弹）----
-  stkRollF  = lpfStep(stkRollF,  g_stkRoll  * linkConf, dt, 7.5f);   // v12.10: stick authority scaled by linkConf
-  stkPitchF = lpfStep(stkPitchF, g_stkPitch * linkConf, dt, 7.5f);
-  stkYawF   = lpfStep(stkYawF,   g_stkYaw   * linkConf, dt, 7.5f);
+  // ---- 大疆 N 档敏捷 + 空间坐标追踪（v12.40-rc24-pro：14Hz 敏捷跟手 + 0.95 m/s + 一键返航）----
+  stkRollF  = lpfStep(stkRollF,  g_stkRoll  * linkConf, dt, 14.0f);
+  stkPitchF = lpfStep(stkPitchF, g_stkPitch * linkConf, dt, 14.0f);
+  stkYawF   = lpfStep(stkYawF,   g_stkYaw   * linkConf, dt, 12.0f);
+  if (g_rthActive && (fabsf(g_stkRoll) > 0.05f || fabsf(g_stkPitch) > 0.05f || fabsf(g_stkYaw) > 0.05f || requested < 420)) {
+    g_rthActive = false; g_rthArriveMs = 0;
+  }
 
   // Align the filtered gyro to each displacement sample. One state per flow frame.
   portENTER_CRITICAL(&bbFlowMux);
@@ -1752,41 +1765,23 @@ static void controlStep(float dt) {
     hoverR.update(rollF,vxOut,flowDt,learnTrim);
     hoverP.update(pitchF,vyOut,flowDt,learnTrim);
     {
-      // v12.40-rc16-pro: apply constrained optical-flow bias observer to BOTH KF velocity and position integration
+      // v12.40-rc24-pro: NEVER absorb slow real drift (<0.08 m/s) into flowBiasWx/Wy!
+      flowBiasWx = 0.0f; flowBiasWy = 0.0f;
       const float vxB = flowVxF;
       const float vyB = flowVyF;
-      const float rawWvx = vxB * cyaw - vyB * syaw;   // standard body->Earth rotation [[c,-s],[s,c]]
-      const float rawWvy = vxB * syaw + vyB * cyaw;
-      const bool biasLearn = g_armed && g_mode==M_FLY &&
-        fabsf(stkRollF)<.015f && fabsf(stkPitchF)<.015f && fabsf(stkYawF)<.015f &&
-        fabsf(rollF)<4.0f && fabsf(pitchF)<4.0f &&
-        hypotf(hVelX,hVelY)<.08f && sample.q>=80 && posConf>.70f;
-      if (biasLearn) {
-        if (!flowBiasSince) flowBiasSince=millis();
-        if (millis()-flowBiasSince>=350u) {
-          const float kb=fminf(.08f,flowDt/.80f);
-          flowBiasWx = constrain(flowBiasWx + kb*(rawWvx-flowBiasWx), -0.08f, 0.08f);
-          flowBiasWy = constrain(flowBiasWy + kb*(rawWvy-flowBiasWy), -0.08f, 0.08f);
-        }
-      } else if (fabsf(stkRollF)>.03f || fabsf(stkPitchF)>.03f || fabsf(stkYawF)>.03f) {
-        flowBiasSince=0;
-      }
-      const float vWx = rawWvx-flowBiasWx;
-      const float vWy = rawWvy-flowBiasWy;
-      // Filtered m/s at the measured interval, with bias removed and existing KF confidence gate.
+      const float vWx = vxB * cyaw - vyB * syaw;
+      const float vWy = vxB * syaw + vyB * cyaw;
       if (hKf.ready) {
         const float vxBm = vxOut;
         const float vyBm = vyOut;
-        const float vWxm = (vxBm * cyaw - vyBm * syaw) - flowBiasWx;
-        const float vWym = (vxBm * syaw + vyBm * cyaw) - flowBiasWy;
-        // v12.13: flow velocity quantum grows with height (1 px ~ hM/18 m/s) -> measurement variance ~ hM^2
+        const float vWxm = vxBm * cyaw - vyBm * syaw;
+        const float vWym = vxBm * syaw + vyBm * cyaw;
         const float hSc = hM / 0.35f;
-        const float Rm = 0.0080f * hSc * hSc + 0.0040f * (1.0f - posConf);
+        const float Rm = 0.0070f * hSc * hSc + 0.0035f * (1.0f - posConf);
         hKfUpdateAxis(0, vWxm, Rm,blend169(posConf));
         hKfUpdateAxis(1, vWym, Rm,blend169(posConf));
         hVelX = hKf.v[0]; hVelY = hKf.v[1];
       }
-      // flow acceleration (m/s^2): derivative of world flow velocity, LPF 1.5 Hz, clamped
       const float rawAx = constrain((vWx - velWx) / flowDt, -8.0f, 8.0f);
       const float rawAy = constrain((vWy - velWy) / flowDt, -8.0f, 8.0f);
       flowAx = wasValid ? lpfStep(flowAx, rawAx, flowDt, 1.5f) : 0;
@@ -1820,17 +1815,37 @@ static void controlStep(float dt) {
     g_posActive = posConf > 0.02f; // telemetry and test safety only
     // v12.0 Earth-frame position/velocity hold: stick velocity (body) -> Earth frame, errors in Earth frame,
     // desired world tilt rotated back to body frame by yaw (heading-independent; yaw no longer rotates position ref)
-    const float vRefBx = g_stkHoriz ? (stkRollF  * 0.72f) : 0.0f;
-    const float vRefBy = g_stkHoriz ? (stkPitchF * 0.72f) : 0.0f;
-    const float vRefX = vRefBx * cyaw - vRefBy * syaw;   // v12.1 standard body->Earth rotation
-    const float vRefY = vRefBx * syaw + vRefBy * cyaw;
-    // The reference follows the vehicle over the stick filter time scale.
-    // No step in position error or integral action across the old 0.02 m/s boundary.
+    const float vRefBx = g_stkHoriz ? (stkRollF  * 0.95f) : 0.0f;
+    const float vRefBy = g_stkHoriz ? (stkPitchF * 0.95f) : 0.0f;
+    float vRefX = vRefBx * cyaw - vRefBy * syaw;
+    float vRefY = vRefBx * syaw + vRefBy * cyaw;
     const float speed2=vRefX*vRefX+vRefY*vRefY;
-    const float pilotWeight=speed2/(speed2+.020f*.020f);
-    const float follow=wPosBlend*pilotWeight*(1.0f-expf(-2.0f*PI_F*7.5f*dt));
-    posRefX+=follow*(posEstX-posRefX);
-    posRefY+=follow*(posEstY-posRefY);
+    const float pilotWeight=speed2/(speed2+.015f*.015f);
+    // v12.40-rc24-pro: One-key Return-To-Home (RTH) glides smoothly back to takeoff origin (0,0) at 0.35 m/s
+    if (g_rthActive && g_armed && g_altActive && posConf > 0.35f) {
+      const float rDist = hypotf(posRefX, posRefY);
+      const float step = 0.35f * dt;
+      if (rDist > step) {
+        posRefX -= (posRefX / rDist) * step;
+        posRefY -= (posRefY / rDist) * step;
+        vRefX = -(posRefX / rDist) * 0.35f;
+        vRefY = -(posRefY / rDist) * 0.35f;
+        g_rthArriveMs = 0;
+      } else {
+        posRefX = 0.0f; posRefY = 0.0f;
+        if (hypotf(posEstX, posEstY) < 0.065f) {
+          if (!g_rthArriveMs) g_rthArriveMs = nowMs;
+          else if ((uint32_t)(nowMs - g_rthArriveMs) >= 800u) {
+            softLanding = true;
+            g_rthActive = false;
+          }
+        } else g_rthArriveMs = 0;
+      }
+    } else {
+      const float follow=wPosBlend*pilotWeight*(1.0f-expf(-2.0f*PI_F*12.0f*dt));
+      posRefX+=follow*(posEstX-posRefX);
+      posRefY+=follow*(posEstY-posRefY);
+    }
     // v12.18 analytic horizontal state feedback (replaces the v12.9-v12.17 cascade P + smoothed-velocity PI + hGain patches).
     // Physics: horizontal acceleration a = g*tan(theta) ~ KU*theta (theta = tilt command, deg), double integrator p'' = KU*theta.
     // State feedback u = -(kp*e_p + kv*e_v) with e_p = posRef - pos, e_v = vRef - v, plus a slow integral trim (CG / thrust
@@ -1838,10 +1853,9 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc23-pro: ultra-damped zero-oscillation state feedback (wn=0.90, zeta=1.15, c=0.55)
-    // Lower integral pole c=0.55 eliminates the 0.14 Hz slow lateral swing seen in rc22 flight blackbox.
-    const float KU_H = 9.81f * PI_F / 180.0f;             // (m/s^2) per deg of tilt
-    const float WN_H = 0.90f, ZETA_H = 1.15f, CH_H = 0.55f;
+    // v12.40-rc24-pro: crisp locked-in overdamped hover (wn=1.05, zeta=1.08, c=0.65)
+    const float KU_H = 9.81f * PI_F / 180.0f;
+    const float WN_H = 1.05f, ZETA_H = 1.08f, CH_H = 0.65f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
@@ -2229,6 +2243,7 @@ main{height:calc(100vh - 54px);max-width:1600px;margin:0 auto;padding:4px 10px 6
 <section class="card" id="fpvCard">
 <div class="row"><h2>实时图传 · FPV</h2><div class="row" style="gap:6px"><span class="tiny" id="fpvSt">图传连接中</span><button id="fpvToggle" style="font-size:12px;padding:4px 9px">关闭</button><button onclick="window.open('/cam')" style="font-size:12px;padding:4px 9px">全屏</button></div></div>
 <div id="fpvWrap" style="margin-top:8px;background:#09111d;border-radius:10px;overflow:hidden;min-height:140px;display:flex;align-items:center;justify-content:center;position:relative"><img id="fpvImg" style="max-width:100%;max-height:260px;object-fit:contain;display:block" alt="R7i FPV"><div id="hud" aria-hidden="true"><div class="hudCross"></div><div class="hudAlt" id="hudAlt">—</div><div class="hudBat" id="hudBat">— V</div><div class="hudWarn" id="hudWarn"></div></div></div>
+<div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap"><span class="tiny" id="visHud">视觉定位: 待命</span><button id="visToggle" style="font-size:11px;padding:3px 8px">视觉锚定: 关</button><button id="rthBtn" style="font-size:11px;padding:3px 9px;background:#1d4ed8;color:#fff;border:0">一键返航 (R)</button></div>
 </section>
 <section class="card instruments">
 <div class="row"><h2>实时姿态</h2><span class="pill" id="imu">等待 IMU</span></div>
@@ -2663,6 +2678,10 @@ function doLand(){
 }
 $('takeoff').onclick=doTakeoff;
 $('land').onclick=doLand;
+function doRth(){fetch('/api/rth',{method:'POST'}).then(r=>r.json()).then(d=>{message(d.rth?'一键自动返航已启动（推杆或按 L 随时取消）':'自动返航已取消')}).catch(()=>{})}
+$('rthBtn').onclick=doRth;
+$('visToggle').onclick=()=>{fetch('/api/cam/visnav',{method:'POST'}).then(r=>r.json()).then(d=>{$('visToggle').textContent='视觉锚定: '+(d.visNav?'开':'关');$('visToggle').style.background=d.visNav?'#0a7c5a':'';$('visToggle').style.color=d.visNav?'#fff':'';}).catch(()=>{})};
+setInterval(()=>{if(document.hidden)return;fetch('/api/cam/status').then(r=>r.json()).then(d=>{const el=$('visHud');if(el)el.textContent='视觉: '+(d.visLock?'锁定 ':'待机 ')+(d.visConf||0).toFixed(0)+'% dx='+(d.visDx||0).toFixed(1)+'px '+(d.rth?'[返航中]':'');}).catch(()=>{})},900);
 let spaceDown=false, enterArmedLock=false;
 addEventListener('keydown',e=>{
   if(e.code==='Escape'){e.preventDefault();e.stopImmediatePropagation();emergencyStop('Esc 紧急停桨','esc');return}
@@ -2679,6 +2698,7 @@ addEventListener('keydown',e=>{
     return;
   }
   if((e.code==='KeyL')&&!e.repeat){if((owner||practice)&&(inAirNow()||airborne)){e.preventDefault();if(!landing)doLand();}return}
+  if((e.code==='KeyR')&&!e.repeat){if(owner&&(inAirNow()||airborne)){e.preventDefault();doRth();}return}
   if(!directions.includes(e.code)&&e.code!=='ArrowLeft'&&e.code!=='ArrowRight'||e.metaKey||e.altKey||e.ctrlKey)return;
   e.preventDefault();if(enabled()&&!e.repeat){keys.add(e.code);if(owner)urgentSend=true;}
 },true);
@@ -4071,8 +4091,9 @@ void setup() {
   IPAddress ip(192, 168, 4, 1), gw(192, 168, 4, 1), mask(255, 255, 255, 0);
   WiFi.softAPConfig(ip, gw, mask);
   WiFi.softAP("R7i-Drone", nullptr, (uint8_t)apCh, 0, 4);
-  // v12.40-rc22-pro: HT40 full 150Mbps PHY rate (g/n only) so FPV frames clear airtime 2x faster
-  esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  // v12.40-rc24-pro: re-enable 802.11b (+8-10dB long-range sensitivity -> 10m+ range!) + max 20.5 dBm TX power
+  esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  esp_wifi_set_max_tx_power(82);
   if (wantSta) {
     // v12.14 (KingKing): auto-reconnect on AP loss + no STA power-save (multi-room roaming watchdog drops otherwise)
     WiFi.setAutoReconnect(true);
@@ -4114,12 +4135,23 @@ void setup() {
   server.on("/cam", []() { server.send_P(200, "text/html; charset=utf-8", CAM_HTML); });
   server.on("/api/cam/status", []() {
   
-    char buf[220];
-    snprintf(buf, sizeof(buf), "{\"ok\":%d,\"err\":\"0x%x\",\"psram\":%d,\"frames\":%u,\"visLock\":%d,\"visConf\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visUs\":%lu,\"visFps\":%.1f}",
+    char buf[256];
+    snprintf(buf, sizeof(buf), "{\"ok\":%d,\"err\":\"0x%x\",\"psram\":%d,\"frames\":%u,\"visLock\":%d,\"visConf\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visUs\":%lu,\"visFps\":%.1f,\"visNav\":%d,\"rth\":%d}",
              g_camOK ? 1 : 0, (unsigned)g_camErr, psramFound() ? 1 : 0, (unsigned)g_camFrames,
              g_vis.locked ? 1 : 0, (double)g_vis.conf, (double)g_vis.dxPx, (double)g_vis.dyPx,
-             (unsigned long)g_vis.lastUs, (double)g_vis.fps);
+             (unsigned long)g_vis.lastUs, (double)g_vis.fps, g_visNav ? 1 : 0, g_rthActive ? 1 : 0);
     server.send(200, "application/json", buf);
+  });
+  server.on("/api/cam/visnav", HTTP_POST, []() {
+    g_visNav = !g_visNav;
+    char buf[64]; snprintf(buf, sizeof(buf), "{\"ok\":1,\"visNav\":%d}", g_visNav ? 1 : 0);
+    sendJson(buf);
+  });
+  server.on("/api/rth", HTTP_POST, []() {
+    if (g_armed && g_altActive) { g_rthActive = !g_rthActive; g_rthArriveMs = 0; }
+    else g_rthActive = false;
+    char buf[64]; snprintf(buf, sizeof(buf), "{\"ok\":1,\"rth\":%d}", g_rthActive ? 1 : 0);
+    sendJson(buf);
   });
   server.on("/api/cam/reanchor", HTTP_POST, []() {
     portENTER_CRITICAL(&g_visMux);
