@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc29-hover"
+#define FW_VER "r7i-v12.40-rc30-hover"
 #define ENABLE_CAM_VISION 0  // Pure extreme-hover build: disable OV2640 DMA/FPV/Vision16 so 500Hz loop has 0 late frames!
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
@@ -260,6 +260,7 @@ static bool g_altHold=true, g_posHold=true, g_stkHoriz=true;
 static float g_altTargetMm=500.0f;
 static float g_flowSignR=1.0f, g_flowSignP=1.0f;
 static float posIntR=0.0f, posIntP=0.0f;
+static float savedTrimR=0.0f, savedTrimP=0.0f; // v12.40-rc30-hover: session-persistent hover CG trim
 static bool touchOk=false;   // v12.9: touchdown confidence latch (reset on arm/disarm)
 static float sampleConf169=0.0f, posConf=0.0f;   // v12.9: continuous position-hold confidence weight [0,1]
 static float touchProb=0.0f;   // v12.9: continuous touchdown confidence (replaces the discrete 60 ms timer)
@@ -1019,7 +1020,9 @@ static void resetNavigation(){
   resetFlowHistory();
   hKfReset();
   posEstX=posEstY=posRefX=posRefY=0;
-  posIntR=posIntP=flowTrimR=flowTrimP=0;
+  // v12.40-rc30-hover: seed posInt with learned session hover CG trim so takeoff doesn't lurch 13cm in first 3s
+  posIntR=savedTrimR; posIntP=savedTrimP;
+  flowTrimR=flowTrimP=0;
   terrOffMm=0;
   g_rthActive=false; g_rthArriveMs=0;
 }
@@ -1855,9 +1858,9 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc29-hover: ultra-locked overdamped hover (wn=1.55, zeta=1.18, c=0.55 -> KP=25.7, KV=24.6, KI=7.7)
+    // v12.40-rc30-hover: single-integrator overdamped hover matched to calibrated 1.61x optical-flow scale (no HoverResidual12 double-integrator fight!)
     const float KU_H = 9.81f * PI_F / 180.0f;
-    const float WN_H = 1.55f, ZETA_H = 1.18f, CH_H = 0.55f;
+    const float WN_H = 1.35f, ZETA_H = 1.25f, CH_H = 0.45f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
@@ -1887,8 +1890,15 @@ static void controlStep(float dt) {
     const float tWy = constrain(g_flowSignP * (KP_H*exY+KV_H*evY+brakeY/KU_H) + posIntP, -11.0f, 11.0f);
     const float trR = tWx * cyaw + tWy * syaw;   // v12.1 Earth->body transpose rotation
     const float trP = -tWx * syaw + tWy * cyaw;
-    flowTrimR=trim169(flowTrimR,constrain(trR+hoverR.trim,-12.f,12.f),posConf,dt);
-    flowTrimP=trim169(flowTrimP,constrain(trP+hoverP.trim,-12.f,12.f),posConf,dt);
+    // v12.40-rc30-hover: disable parallel HoverResidual12 addition (eliminates 10s double-integrator sway)
+    // and slowly persist learned steady CG trim across flights within the same boot session
+    if (g_armed && g_altActive && posConf > 0.65f && pilotWeight < 0.05f && fabsf(stkYawF) < 0.02f) {
+      const float a = dt / (2.5f + dt);
+      savedTrimR = constrain(savedTrimR + a * (posIntR - savedTrimR), -3.5f, 3.5f);
+      savedTrimP = constrain(savedTrimP + a * (posIntP - savedTrimP), -3.5f, 3.5f);
+    }
+    flowTrimR=trim169(flowTrimR,constrain(trR,-12.f,12.f),posConf,dt);
+    flowTrimP=trim169(flowTrimP,constrain(trP,-12.f,12.f),posConf,dt);
   }
 
   DIAG_STAGE(5);
@@ -3373,11 +3383,17 @@ static void handleBB() {
     from = server.hasArg("from") ? atoi(server.arg("from").c_str()) : 0;
     count = server.hasArg("count") ? atoi(server.arg("count").c_str()) : n;
   }
+  const int stride = server.hasArg("stride") ? constrain(atoi(server.arg("stride").c_str()), 1, 500) : 1;
+  int onlyFlight = 0;
+  if (server.hasArg("flight")) {
+    String fs = server.arg("flight");
+    onlyFlight = (fs == "last") ? (int)bbCurFlight : atoi(fs.c_str());
+  }
   if (from < 0) from = 0; if (from > n) from = n;
   if (count < 0) count = 0; if (count > n - from) count = n - from;
-  if (from == 0) server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,stY,oY,az,yaw,spY,itY,vb,cmd,age,seq,rpm1,rpm2,rpm3,rpm4,rangeMm,rangeSeq,dx,dy,flowSeq,dtUs,flags,escAge1,escAge2,escAge3,escAge4,baroMm,altEst,px,py,terrOff,fq,flight,chirpR,chirpP,identInfo,logTick,imuUs,flowUs,rawAx,rawAy,rawAz,rawGx,rawGy,rawGz,rawStatus,axMg,ayMg,azMg,gxDps10,gyDps10,gzDps10,vxInMmS,vyInMmS,vxOutMmS,vyOutMmS\n");
+  if (from == 0 || stride > 1 || onlyFlight > 0) server.sendContent("ms,thr,roll,pitch,gr,gp,gy,spR,spP,oR,oP,o1,o2,o3,o4,itR,itP,stR,stP,stY,oY,az,yaw,spY,itY,vb,cmd,age,seq,rpm1,rpm2,rpm3,rpm4,rangeMm,rangeSeq,dx,dy,flowSeq,dtUs,flags,escAge1,escAge2,escAge3,escAge4,baroMm,altEst,px,py,terrOff,fq,flight,chirpR,chirpP,identInfo,logTick,imuUs,flowUs,rawAx,rawAy,rawAz,rawGx,rawGy,rawGz,rawStatus,axMg,ayMg,azMg,gxDps10,gyDps10,gzDps10,vxInMmS,vyInMmS,vxOutMmS,vyOutMmS\n");
   String chunk;
-  int skip=from,pos=0,left=0;
+  int skip=from,pos=0,left=0,emitted=0;
   Codec164 reader;
   for(int i=0;i<count;){
     while(!left){
@@ -3393,6 +3409,8 @@ static void handleBB() {
     BBRec r;
     if(!reader.read(view164,pos,r)){server.client().stop();return;}
     --left;if(skip){--skip;continue;}++i;
+    if(onlyFlight > 0 && (int)r.flight != onlyFlight) continue;
+    if((emitted++ % stride) != 0) continue;
     char l[640];
     snprintf(l, sizeof(l), "%lu,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%d,%.3f,%.1f,%.1f,%.1f,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%d,%d,%d,%u,%.2f,%.2f,%u,%lu\n",
              (unsigned long)r.ms, r.thr, r.roll / 10.0, r.pitch / 10.0, r.gr / 10.0, r.gp / 10.0, r.gy / 10.0,
@@ -3781,6 +3799,7 @@ static void handleStop(){
   sendJson("{\"ok\":1,\"pending\":1}");
 }
 static void handleZero(){
+  savedTrimR = 0.0f; savedTrimP = 0.0f;
   if(!paired() || !stoppedForUpgrade() || !imuPresent || calibrating || zeroReq) {
     server.send(409,"text/plain","busy");return;
   }

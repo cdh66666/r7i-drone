@@ -221,7 +221,8 @@ struct FlowAxis12 {
   float update(float count,float gyro,float scale,float height,float dt){
     // Counts per deg/s calibrated at 20 ms. Integrate over the actual exposure.
     const float compensated=count+scale*gyro*(dt/.020f);
-    const float speed=compensated*height/(900.f*dt);
+    // v12.40-rc30-hover: calibrated from real-flight video vs blackbox cross-analysis (13.7cm real vs 8.4cm flow = 1.63x)
+    const float speed=compensated*height/(560.f*dt);
     // At 0.5 m, 0.72 m/s already needs 26 counts per 20 ms. Restrict
     // translation after derotation, so rotation cannot consume velocity range.
     const float change=fminf(.333333f,fmaxf(-.333333f,speed-input));
