@@ -89,9 +89,9 @@ struct HoverResidual12 {
     estimate+=dt/(.16f+dt)*(residual-estimate);
     // Require a persistent error before changing a learned equilibrium.
     // A short noise burst must not translate directly to a roll command.
-    const float target=fminf(2.f,fmaxf(-2.f,estimate));
-    if(fabsf(target-trim)>.28f)
-      trim+=fminf(2.f*dt,fmaxf(-2.f*dt,(target-trim)*dt/(.16f+dt)));
+    const float target=fminf(3.5f,fmaxf(-3.5f,estimate));
+    if(fabsf(target-trim)>.12f)
+      trim+=fminf(3.0f*dt,fmaxf(-3.0f*dt,(target-trim)*dt/(.14f+dt)));
   }
 };
 

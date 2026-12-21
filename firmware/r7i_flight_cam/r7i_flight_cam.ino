@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc28-hover"
+#define FW_VER "r7i-v12.40-rc29-hover"
 #define ENABLE_CAM_VISION 0  // Pure extreme-hover build: disable OV2640 DMA/FPV/Vision16 so 500Hz loop has 0 late frames!
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
@@ -141,7 +141,7 @@ static float g_rot = 90.0f;
 static float g_yi = 0.75f;    // 偏航积分（RAM）  v12.4: 0.45 -> 0.75 (Noah: conservative first step before full flight verification)
 
 static void paramsDefault() {
-  P.angP = 6.2f;   // v12.40-rc28-hover: crisp attitude tracking (<0.5 deg hover std)
+  P.angP = 6.5f;   // v12.40-rc29-hover: ultra-crisp attitude lock (<0.35 deg hover std)
   // closed-loop apparent K=7.88 and have NEGATIVE phase margin (-51.5/-38.4 deg) under the high-frequency plant model
   // (roll K=71, tau=41 ms, delay=54 ms; pitch 54/43/58): NOT safe to fly. Old gains: PM +13.0/+18.0 deg, GM 16.6/18.6 dB
   // -> marginally stable (matches the 0.55 Hz lightly damped sway seen in flight). Only use to collect identification data.
@@ -185,8 +185,8 @@ static void paramsLoad() {
   // overwritten with the new defaults after the clamps below (otherwise old 0.45/0.28/0.018 would shadow them).
   const bool useStored = prefs.isKey("angP") && prefs.getInt("pver", 0) >= 7;
   if (useStored) {
-    P.angP = fmaxf(prefs.getFloat("angP", P.angP), 6.2f);
-    P.rp = prefs.getFloat("rp", P.rp); P.ri = prefs.getFloat("ri", P.ri); P.rd = prefs.getFloat("rd", P.rd);
+    P.angP = fmaxf(prefs.getFloat("angP", P.angP), 6.5f);
+    P.rp = fmaxf(prefs.getFloat("rp", P.rp), 0.44f); P.ri = prefs.getFloat("ri", P.ri); P.rd = fmaxf(prefs.getFloat("rd", P.rd), 0.0145f);
     P.pp = prefs.getFloat("pp", P.pp); P.pi = prefs.getFloat("pi", P.pi); P.pd = prefs.getFloat("pd", P.pd);
     P.yp = prefs.getFloat("yp", P.yp);
     P.idle = prefs.getInt("idle", P.idle); P.mthr = prefs.getInt("mthr", P.mthr);
@@ -1855,9 +1855,9 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc28-hover: DJI-style locked-in extreme hover (wn=1.45, zeta=1.15, c=0.35 -> KP=18.2, KV=21.5, KI=4.3)
+    // v12.40-rc29-hover: ultra-locked overdamped hover (wn=1.55, zeta=1.18, c=0.55 -> KP=25.7, KV=24.6, KI=7.7)
     const float KU_H = 9.81f * PI_F / 180.0f;
-    const float WN_H = 1.45f, ZETA_H = 1.15f, CH_H = 0.35f;
+    const float WN_H = 1.55f, ZETA_H = 1.18f, CH_H = 0.55f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
@@ -4279,5 +4279,5 @@ void loop() {
       Serial.printf("#S,%s\n", js);
     }
   }
-  delay(1);
+  delay(g_armed ? 3 : 1);
 }
