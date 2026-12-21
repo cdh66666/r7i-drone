@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc18-pro"
+#define FW_VER "r7i-v12.40-rc19-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -721,7 +721,11 @@ static void observeFlow(uint32_t sampleMs, uint8_t quality){
   const uint32_t previous=flowSampleMs;
   const uint32_t elapsed=sampleMs-previous;
   const float q=float(quality);
-  const float credible=quality>=FlowFrame12::minQuality && elapsed>=8u &&
+  // On the floor (8-25mm, below PMW3901 80mm focus), quality often sits at 15-24;
+  // allow preflight readiness down to Q>=15 when disarmed so console doesn't flicker,
+  // while armed flight still requires FlowFrame12::minQuality (25).
+  const uint8_t minQ = g_armed ? (uint8_t)FlowFrame12::minQuality : (uint8_t)15u;
+  const float credible=quality>=minQ && elapsed>=8u &&
                        elapsed<=FlowFrame12::maxAgeMs ? q*q/(q*q+64.f) : 0.f;
   // Exponential history decays over a gap. One frame gets at most 20 ms credit.
   const float decay=expf(-0.001f*float(elapsed)/0.2f);
@@ -3043,15 +3047,17 @@ static void visionIdleTask(void*) {
   }
 }
 
-// v12.40-rc16-pro: single-write PSRAM MJPEG + TCP_NODELAY + Core-0 onboard visual anchor
+// v12.40-rc19-pro: single-viewer preempt + weak-RF adaptive backoff so console HTTP/WS never starves
 static volatile uint32_t g_lastGAt=0;
 static volatile uint16_t g_gGap=140;
+static volatile uint32_t g_camStreamGen=0;
 static esp_err_t camStreamHandler(httpd_req_t* req) {
   if(otaOpen) return ESP_FAIL;
   if (!g_camOK) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera not initialized");
     return ESP_FAIL;
   }
+  const uint32_t myGen = ++g_camStreamGen;
   {
     int fd = httpd_req_to_sockfd(req);
     int one = 1;
@@ -3063,18 +3069,19 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
 
   VideoBudget12 video;
   char hdr[96];
-  while (!otaOpen) {
+  uint32_t slowBackoffMs = 75u;
+  while (!otaOpen && g_camStreamGen == myGen) {
     const uint32_t fStart = millis();
     g_camLastClientMs = fStart;
     unsigned period=video.period(g_armed,fStart-g_lastStick,linkStage!=0);
-    // Smooth ~13.3 FPS on ground when link is healthy; leaves generous 2.4GHz airtime for low-P95 HTTP/WS
-    if (!g_armed && !video.slow) period = 75u;
+    // Adaptive weak-RF pacing: smooth ~13 FPS on strong link, auto-backs off to 180-350 ms on weak signal
+    if (!g_armed && !video.slow) period = (unsigned)slowBackoffMs;
     if(!period){vTaskDelay(pdMS_TO_TICKS(35));continue;}
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(15)); continue; }
-    // Run onboard 40x30 JPEG-DC visual anchor right here on Core 0 (< 1.5 ms)
+    // Run onboard 40x30 JPEG-DC visual anchor right here on Core 0
     runVisionOnFrame(fb);
-    if(!video.period(g_armed,millis()-g_lastStick,linkStage!=0)){
+    if(g_camStreamGen != myGen || !video.period(g_armed,millis()-g_lastStick,linkStage!=0)){
       esp_camera_fb_return(fb);continue;
     }
     int hlen = snprintf(hdr, sizeof(hdr), _PART, (unsigned)fb->len);
@@ -3092,9 +3099,11 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
     const uint32_t spent = (uint32_t)(millis() - fStart);
     if (res != ESP_OK) break;
     video.sent(millis(),spent);
-    const unsigned next = (!g_armed && !video.slow) ? 75u : video.period(g_armed,millis()-g_lastStick,linkStage!=0);
+    if (spent >= 55u) slowBackoffMs = slowBackoffMs < 250u ? slowBackoffMs + 45u : 300u;
+    else if (spent <= 28u && slowBackoffMs > 75u) slowBackoffMs = slowBackoffMs > 90u ? slowBackoffMs - 15u : 75u;
+    const unsigned next = (!g_armed && !video.slow) ? (unsigned)slowBackoffMs : video.period(g_armed,millis()-g_lastStick,linkStage!=0);
     const unsigned interval=next>period?next:period;
-    vTaskDelay(pdMS_TO_TICKS(interval>spent+5u ? interval-spent : 5u));
+    vTaskDelay(pdMS_TO_TICKS(interval>spent+8u ? interval-spent : 8u));
     g_camFrames++;
   }
   return ESP_OK;
@@ -3124,7 +3133,7 @@ static const char CAM_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta c
 <script>
 const host=location.hostname;document.getElementById('v').src='http://'+host+':81/stream';
 const ctx=document.getElementById('c').getContext('2d');
-setInterval(()=>fetch('/api/state').then(r=>r.json()).then(d=>{
+setInterval(()=>{if(document.hidden)return;fetch('/api/state').then(r=>r.json()).then(d=>{
   document.getElementById('vh').textContent='LOCK='+(d.visLock?1:0)+' CONF='+(d.visConf||0).toFixed(0)+'% DX='+(d.visDx||0).toFixed(1)+'px DY='+(d.visDy||0).toFixed(1)+'px '+((d.visUs||0)/1000).toFixed(2)+'ms '+(d.visFps||0).toFixed(1)+'Hz';
   ctx.clearRect(0,0,320,240);
   ctx.strokeStyle='rgba(255,255,255,0.45)';ctx.lineWidth=1;
@@ -3133,7 +3142,7 @@ setInterval(()=>fetch('/api/state').then(r=>r.json()).then(d=>{
   ctx.strokeStyle=(d.visConf||0)>=65?'#3fb950':'#f0883e';ctx.lineWidth=2;
   ctx.beginPath();ctx.moveTo(160,120);ctx.lineTo(x,y);ctx.stroke();
   ctx.beginPath();ctx.arc(x,y,8,0,Math.PI*2);ctx.stroke();
-}).catch(()=>{}),250);
+}).catch(()=>{});},600);
 </script></body></html>)HTML";
 
 
@@ -3143,6 +3152,8 @@ static DNSServer dns;
 static WiFiUDP udp;
 static void sendJson(const char* s) {
   server.client().setNoDelay(true);
+  // Prevent browser Keep-Alive from blocking single-threaded Arduino WebServer(80)
+  server.sendHeader("Connection", "close");
   // iOS Safari 对 GET 缓存很激进，API 一律 no-store
   server.sendHeader("Cache-Control", "no-store");
 
