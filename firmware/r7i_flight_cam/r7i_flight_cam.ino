@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc19-pro"
+#define FW_VER "r7i-v12.40-rc20-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -3956,6 +3956,7 @@ static void servePilot(){
   auto client=server.client();
   client.setNoDelay(true);
   server.sendHeader("Cache-Control","no-store");
+  server.sendHeader("Connection","close");
   server.sendHeader("Vary","Accept-Encoding");
   const bool packed=server.header("Accept-Encoding").indexOf("gzip")>=0 &&
                     pilotPage6Matches(PAGE_HTML,sizeof(PAGE_HTML)-1);
@@ -3964,13 +3965,19 @@ static void servePilot(){
   const size_t bytes=packed?sizeof(pilotGz6):sizeof(PAGE_HTML)-1;
   server.setContentLength(bytes);
   server.send(200,"text/html; charset=utf-8","");
+  int zeroRetries=0;
   for(size_t offset=0;offset<bytes;){
     if(!client.connected() || g_armed || armReq || otaOpen){client.stop();return;}
-    const size_t n=bytes-offset>1460 ? 1460 : bytes-offset;
+    const size_t n=bytes-offset>1024 ? 1024 : bytes-offset;
     const size_t sent=client.write(data+offset,n);
-    if(!sent){client.stop();return;}
+    if(!sent){
+      if(++zeroRetries>25){client.stop();return;}
+      delay(10);
+      continue;
+    }
+    zeroRetries=0;
     offset+=sent;
-    if(offset<bytes)delay(1);
+    if(offset<bytes)delay(4);
   }
 }
 
@@ -4054,7 +4061,8 @@ void setup() {
   IPAddress ip(192, 168, 4, 1), gw(192, 168, 4, 1), mask(255, 255, 255, 0);
   WiFi.softAPConfig(ip, gw, mask);
   WiFi.softAP("R7i-Drone", nullptr, (uint8_t)apCh, 0, 4);
-  // v12.11: keep 802.11b (1/2/5.5/11 Mbps) off the AP so no slow legacy frames stretch airtime; g/n only.
+  // v12.40-rc20-pro: 20MHz HT20 (+3dB SNR, half office 2.4GHz interference) + g/n only
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
   esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
   if (wantSta) {
     // v12.14 (KingKing): auto-reconnect on AP loss + no STA power-save (multi-room roaming watchdog drops otherwise)
