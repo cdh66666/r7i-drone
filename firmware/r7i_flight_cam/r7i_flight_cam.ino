@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc16-pro"
+#define FW_VER "r7i-v12.40-rc17-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -3142,6 +3142,7 @@ static DNSServer dns;
 
 static WiFiUDP udp;
 static void sendJson(const char* s) {
+  server.client().setNoDelay(true);
   // iOS Safari 对 GET 缓存很激进，API 一律 no-store
   server.sendHeader("Cache-Control", "no-store");
 
@@ -3953,11 +3954,11 @@ static void servePilot(){
   server.send(200,"text/html; charset=utf-8","");
   for(size_t offset=0;offset<bytes;){
     if(!client.connected() || g_armed || armReq || otaOpen){client.stop();return;}
-    const size_t n=bytes-offset>320 ? 320 : bytes-offset;
+    const size_t n=bytes-offset>1460 ? 1460 : bytes-offset;
     const size_t sent=client.write(data+offset,n);
     if(!sent){client.stop();return;}
     offset+=sent;
-    if(offset<bytes)delay(12);
+    if(offset<bytes)delay(1);
   }
 }
 
