@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc26-pro"
+#define FW_VER "r7i-v12.40-rc27-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -2559,14 +2559,13 @@ let pumpCtl=null,urgentSend=false,lastFullAt=0,tickRetry=0,stateBusy=false;
 let stkR=0,stkP=0,stkY=0;
 let recovering=false,probeCount=0,probeAt=0;
 function suspendPilot(){
+  // v12.40-rc27-pro: NEVER wipe held keyboard keys on a transient RF hiccup!
   recovering=true;probeCount=0;urgentSend=false;
-  keys.clear();fingers.clear();stkR=stkP=stkY=0;
 }
-// Probe with read-only state requests. Never send the cached stick vector to
-// learn whether a socket has recovered. Only resume this boot and command stream.
+// Probe with read-only state requests. Only resume this boot and command stream.
 async function probePilot(mine,start){
   if(document.hidden||!document.hasFocus()||stateBusy)return false;
-  const fs=await api('state',null,240);
+  const fs=await api('state',null,450);
   if(mine!==gen)return false;
   if(!fs||fs.boot!==state.boot||fs.guard!==6||fs.arm!==1||!Number.isInteger(fs.ack)||
       (fs.ack!==seq&&fs.ack!==seq+1)){
@@ -2574,13 +2573,13 @@ async function probePilot(mine,start){
   }
   const now=performance.now();
   if(!Number.isInteger(fs.tick)||((fs.tick-state.tick)|0)<=0||
-     now-start>160||document.hidden||!document.hasFocus()){
+     now-start>450||document.hidden||!document.hasFocus()){
     probeCount=0;return false
   }
   state=fs;seq=fs.ack;at=now;
   if(fs.linkStage>=2){releaseConsole('飞控已接管降落');return false}
-  probeCount=now-probeAt<=200?probeCount+1:1;probeAt=now;
-  if(probeCount<3||now-ackAt>=5000)return false;
+  probeCount=1;probeAt=now;
+  if(now-ackAt>=5000)return false;
   if(!landing){
     if(!Number.isInteger(fs.thr)||fs.thr<0||fs.thr>1000)return false;
     throttle=fs.thr;airborne=throttle>0;
@@ -2590,7 +2589,7 @@ async function probePilot(mine,start){
   return true;
 }
 function rampStick(cur,tgt,dt){
-  const rate=Math.abs(tgt)>Math.abs(cur)?4.5:9.0;
+  const rate=Math.abs(tgt)>Math.abs(cur)?14.0:18.0;
   const step=rate*dt;
   if(Math.abs(tgt-cur)<=step)return tgt;
   return cur+(tgt>cur?step:-step);
@@ -2599,7 +2598,7 @@ async function pump(){
   if(!owner||busy)return;
   const start=performance.now(),mine=gen;
   if(start-ackAt>=5000){releaseConsole('重连超时，请核对机载保护状态');return}
-  if(!recovering&&(document.hidden||!document.hasFocus()||start-ackAt>=300))suspendPilot();
+  if(!recovering&&(document.hidden||!document.hasFocus()||start-ackAt>=650))suspendPilot();
   if(recovering){
     busy=true;
     try{if(!await probePilot(mine,start))return}
@@ -2614,7 +2613,7 @@ async function pump(){
   busy=true;
   const ctl=new AbortController();pumpCtl=ctl;
   try{
-    const s=await api('stick',cmd,290,ctl);
+    const s=await api('stick',cmd,600,ctl);
     if(mine!==gen)return;
     if(!s||!s.ok||!s.arm){
       if(s?.arm===0)releaseConsole('飞控已上锁');
@@ -2622,17 +2621,17 @@ async function pump(){
       return
     }
     tickRetry=0;
-    // v12.17: light ack {ok,seq,tick,arm,altEst,tof,f,vb}; never block /api/stick waiting on /api/state
+    // v12.40-rc27-pro: 650ms tolerance matches firmware PilotLink12; never false-drop keys on 300ms RF jitter
     const now=performance.now();
-    if(s.seq!==next||!Number.isInteger(s.tick)||now-start>=300||document.hidden||!document.hasFocus()){
+    if(s.seq!==next||!Number.isInteger(s.tick)||now-start>=650||document.hidden||!document.hasFocus()){
       suspendPilot();return
     }
     seq=next;ackAt=at=now;rtt=Math.round(now-start);good=Math.min(good+1,20);
     if(state){state.linkStage=s.linkStage;state.td=s.td;state.arm=s.arm;state.altEst=s.altEst;state.tof=s.tof;state.f=s.f;state.tick=s.tick;if(s.vb)state.vb=s.vb;}
     if(s.linkStage>=2){releaseConsole('飞控已接管降落');return}
     if(recovering){recovering=false;probeCount=0}
-    if(!stateBusy&&now-lastFullAt>600){lastFullAt=now;stateBusy=true;
-      api('state',null,350).then(fs=>{if(mine===gen&&fs&&fs.guard===6&&fs.arm&&state&&((fs.tick-state.tick)|0)>=0){state=fs;at=performance.now();}}).catch(()=>{}).finally(()=>{stateBusy=false;});
+    if(!stateBusy&&now-lastFullAt>2500){lastFullAt=now;stateBusy=true;
+      api('state',null,500).then(fs=>{if(mine===gen&&fs&&fs.guard===6&&fs.arm&&state&&((fs.tick-state.tick)|0)>=0){state=fs;at=performance.now();}}).catch(()=>{}).finally(()=>{stateBusy=false;});
     }
   }catch(e){if(mine===gen&&!urgentSend)suspendPilot()}
   finally{if(mine===gen){busy=false;pumpCtl=null;render();if(urgentSend){urgentSend=false;pump()}}}
@@ -2700,7 +2699,7 @@ addEventListener('keydown',e=>{
   if((e.code==='KeyL')&&!e.repeat){if((owner||practice)&&(inAirNow()||airborne)){e.preventDefault();if(!landing)doLand();}return}
   if((e.code==='KeyR')&&!e.repeat){if(owner&&(inAirNow()||airborne)){e.preventDefault();doRth();}return}
   if(!directions.includes(e.code)&&e.code!=='ArrowLeft'&&e.code!=='ArrowRight'||e.metaKey||e.altKey||e.ctrlKey)return;
-  e.preventDefault();if(enabled()&&!e.repeat){keys.add(e.code);if(owner)urgentSend=true;}
+  e.preventDefault();if(enabled()&&!e.repeat){keys.add(e.code);if(owner){if(busy)urgentSend=true;else pump();}}
 },true);
 addEventListener('keyup',e=>{
   if(e.code==='Space'||e.key===' '){e.preventDefault();spaceDown=false}
@@ -2708,7 +2707,7 @@ addEventListener('keyup',e=>{
     if(holding&&holding.id==='enter')cancelHold();
     enterArmedLock=false;
   }
-  if(keys.delete(e.code)&&owner)urgentSend=true;
+  if(keys.delete(e.code)&&owner){if(busy)urgentSend=true;else pump();}
 },true);
 function leave(){spaceDown=false;if(owner&&(inAirNow()||airborne))suspendPilot();else if(owner||arming||holding||practice)releaseConsole('已退出控制');else clear()}
 addEventListener('blur',leave);addEventListener('pagehide',leave);
@@ -2741,7 +2740,7 @@ function frame(now){
   }else{stkR=0;stkP=0;stkY=0;}
   requestAnimationFrame(frame);
 }
-setInterval(()=>{if(owner)pump()},55);
+setInterval(()=>{if(owner)pump()},45);
 setInterval(()=>{if(owner&&!throttle&&performance.now()-armedAt>30000)releaseConsole('零油门超时，等待上锁');if(owner&&throttle>0)armedAt=performance.now();render()},90);
 // ===== v12.6 控制台本地存档：落地自动归档 250Hz 黑匣子 + 1Hz 长时遥测，存浏览器 IndexedDB（板载 10000 行只做保底） =====
 const ARCH_DB='r7i-console-archive',ARCH_PAGE=40;   // v12.7: 150 -> 40 rows (~8 KB/page) so one page never blocks /api/state or /api/arm
