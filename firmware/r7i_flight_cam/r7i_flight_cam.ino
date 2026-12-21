@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc25-pro"
+#define FW_VER "r7i-v12.40-rc26-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -1163,9 +1163,9 @@ static void altKfTofUpdate(float tofMmH, uint32_t nowMs){
   (void)nowMs;
   const float H[5]={1.0f,0.0f,0.0f,0.0f,-1.0f};
   float inn=tofMmH-(altKf.x[0]-altKf.x[4]);
-  // v12.40-rc24-pro: instant obstacle-step absorption into terrain offset x[4] (terrOff)
-  // so flying over obstacles (|inn|>45mm while |vz|<280mm/s) keeps absolute altitude x[0] rock-flat!
-  if (g_altActive && fabsf(inn) > 45.0f && fabsf(altKf.x[1]) < 280.0f) {
+  // v12.40-rc26-pro: instant obstacle-step absorption into terrain offset x[4] (terrOff)
+  // (>75mm step while |vz|<280mm/s: ignores normal baro drift, absorbs real obstacles flat!)
+  if (g_altActive && fabsf(inn) > 75.0f && fabsf(altKf.x[1]) < 280.0f) {
     altKf.x[4] = constrain(altKf.x[4] - inn, -900.0f, 900.0f);
     altKf.P[24] = fmaxf(altKf.P[24], 400.0f);
     inn = tofMmH - (altKf.x[0] - altKf.x[4]);
@@ -1725,10 +1725,10 @@ static void controlStep(float dt) {
   g_thrOutPrev = thr;   // v12.8: final throttle for next tick's baro feed-forward (= blackbox thr column)
 
   DIAG_STAGE(4);
-  // ---- 大疆 N 档敏捷 + 空间坐标追踪（v12.40-rc24-pro：14Hz 敏捷跟手 + 0.95 m/s + 一键返航）----
-  stkRollF  = lpfStep(stkRollF,  g_stkRoll  * linkConf, dt, 14.0f);
-  stkPitchF = lpfStep(stkPitchF, g_stkPitch * linkConf, dt, 14.0f);
-  stkYawF   = lpfStep(stkYawF,   g_stkYaw   * linkConf, dt, 12.0f);
+  // ---- 大疆 N 档敏捷 + 空间坐标追踪（v12.40-rc26-pro：10.5Hz 线性跟手 + 0.85 m/s 不削顶 + 一键返航）----
+  stkRollF  = lpfStep(stkRollF,  g_stkRoll  * linkConf, dt, 10.5f);
+  stkPitchF = lpfStep(stkPitchF, g_stkPitch * linkConf, dt, 10.5f);
+  stkYawF   = lpfStep(stkYawF,   g_stkYaw   * linkConf, dt, 10.0f);
   if (g_rthActive && (fabsf(g_stkRoll) > 0.05f || fabsf(g_stkPitch) > 0.05f || fabsf(g_stkYaw) > 0.05f || requested < 420)) {
     g_rthActive = false; g_rthArriveMs = 0;
   }
@@ -1815,8 +1815,8 @@ static void controlStep(float dt) {
     g_posActive = posConf > 0.02f; // telemetry and test safety only
     // v12.0 Earth-frame position/velocity hold: stick velocity (body) -> Earth frame, errors in Earth frame,
     // desired world tilt rotated back to body frame by yaw (heading-independent; yaw no longer rotates position ref)
-    const float vRefBx = g_stkHoriz ? (stkRollF  * 0.95f) : 0.0f;
-    const float vRefBy = g_stkHoriz ? (stkPitchF * 0.95f) : 0.0f;
+    const float vRefBx = g_stkHoriz ? (stkRollF  * 0.85f) : 0.0f;
+    const float vRefBy = g_stkHoriz ? (stkPitchF * 0.85f) : 0.0f;
     float vRefX = vRefBx * cyaw - vRefBy * syaw;
     float vRefY = vRefBx * syaw + vRefBy * cyaw;
     const float speed2=vRefX*vRefX+vRefY*vRefY;
@@ -1853,9 +1853,9 @@ static void controlStep(float dt) {
     // -> gains derived analytically from wn, zeta, c (no tuning table, no low-pass in the velocity path).
     // wn=0.7 rad/s (far below the ~2.9 Hz inner mode and the ~4.5 Hz flow filter); v12.19: c = wn -> triple pole at -wn
     // (fastest integral trim that stays critically damped: 1/c = 1.4 s to trim a steady drift, was 5.7 s).
-    // v12.40-rc24-pro: crisp locked-in overdamped hover (wn=1.05, zeta=1.08, c=0.65)
+    // v12.40-rc26-pro: smooth locked-in overdamped hover (wn=0.95, zeta=1.10, c=0.80)
     const float KU_H = 9.81f * PI_F / 180.0f;
-    const float WN_H = 1.05f, ZETA_H = 1.08f, CH_H = 0.65f;
+    const float WN_H = 0.95f, ZETA_H = 1.10f, CH_H = 0.80f;
     const float KV_H = (2.0f * ZETA_H * WN_H + CH_H) / KU_H;   // (deg) per (m/s) velocity error
     const float KP_H = (WN_H * WN_H + 2.0f * ZETA_H * WN_H * CH_H) / KU_H;   // (deg) per m position error
     const float KI_H = (CH_H * WN_H * WN_H) / KU_H;      // (deg) per (m*s) position error integral
@@ -4074,7 +4074,8 @@ void setup() {
       for (int i = 0; i < nn; i++) {
         const int ch = WiFi.channel(i);
         const int rssi = WiFi.RSSI(i);
-        const int k = (ch >= 2 && ch <= 5) ? 0 : ((ch >= 6 && ch <= 8) ? 1 : ((ch >= 9 && ch <= 11) ? 2 : -1));
+        // v12.40-rc26-pro: fix channel-1 blind spot (ch>=1..3 -> busy[0]) so AP never lands on crowded Ch1!
+        const int k = (ch >= 1 && ch <= 3) ? 0 : ((ch >= 4 && ch <= 8) ? 1 : ((ch >= 9 && ch <= 13) ? 2 : -1));
         if (k >= 0) busy[k] += (rssi > -80 ? 2 : 1);   // stronger neighbours weigh double
       }
       if (busy[0] + busy[1] + busy[2] > 0) {   // all empty -> keep channel 6
@@ -4091,7 +4092,9 @@ void setup() {
   IPAddress ip(192, 168, 4, 1), gw(192, 168, 4, 1), mask(255, 255, 255, 0);
   WiFi.softAPConfig(ip, gw, mask);
   WiFi.softAP("R7i-Drone", nullptr, (uint8_t)apCh, 0, 4);
-  // v12.40-rc25-pro: 802.11b/g/n long-range + 17 dBm (68) sweet-spot TX power (clean EVM, zero 1S PA ripple)
+  // v12.40-rc26-pro: HT20 narrowband (+3dB SNR) + 802.11b/g/n long-range + 17 dBm (68) sweet-spot TX power
+  // (removed duplicate WiFi.setTxPower(19.5dBm) below that was overwriting 17 dBm!)
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
   esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
   esp_wifi_set_max_tx_power(68);
   if (wantSta) {
@@ -4101,7 +4104,6 @@ void setup() {
     esp_wifi_set_ps(WIFI_PS_NONE);
     Serial.printf("#NET,sta_try=%s\n", IOT_SSID);   // background, non-blocking; AP stays
   }
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);   // v11.0: explicit max TX power
   delay(150);
   dns.setErrorReplyCode(DNSReplyCode::NoError);
   dns.start(53, "*", WiFi.softAPIP());
