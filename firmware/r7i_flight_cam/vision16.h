@@ -71,7 +71,20 @@ struct Vision16 {
       while (bitCnt < need && !eof) {
         if (pos >= len) { eof = true; break; }
         uint8_t b = data[pos++];
-        if (b == 0xFF) {
+        if (__builtin_expect(b == 0xFF, 0)) {
+          if (pos >= len) { eof = true; break; }
+          uint8_t nxt = data[pos++];
+          if (nxt != 0x00) { eof = true; break; }
+        }
+        bitBuf = (bitBuf << 8) | b;
+        bitCnt += 8;
+      }
+    }
+    inline void fill24() {
+      while (bitCnt <= 24 && !eof) {
+        if (pos >= len) { eof = true; break; }
+        uint8_t b = data[pos++];
+        if (__builtin_expect(b == 0xFF, 0)) {
           if (pos >= len) { eof = true; break; }
           uint8_t nxt = data[pos++];
           if (nxt != 0x00) { eof = true; break; }
@@ -82,17 +95,17 @@ struct Vision16 {
     }
     inline int readBits(int n) {
       if (n <= 0) return 0;
-      fill(n);
+      if (bitCnt < n) fill24();
       if (bitCnt < n) { eof = true; return 0; }
       bitCnt -= n;
       return (int)((bitBuf >> bitCnt) & ((1u << n) - 1u));
     }
     inline int decodeHuff(const HuffTab& ht) {
-      fill(8);
+      if (bitCnt < 8) fill24();
       if (bitCnt >= 8) {
         uint8_t peek = (uint8_t)((bitBuf >> (bitCnt - 8)) & 0xFFu);
         uint8_t fl = ht.fastLen[peek];
-        if (fl) {
+        if (__builtin_expect(fl != 0, 1)) {
           bitCnt -= fl;
           return (int)ht.fastSym[peek];
         }
@@ -394,24 +407,33 @@ struct Vision16 {
     // Stage 1: Coarse search (step=2, stride=2 -> 25x faster than full exhaustive!)
     int cBestX = 0, cBestY = 0;
     int32_t cBest = 0x7FFFFFFF;
-    int32_t cSecond = 0x7FFFFFFF;
+    int32_t cGrid[6 * 5];
+    int ci = 0;
     for (int dy = -SEARCH_Y; dy <= SEARCH_Y; dy += 2) {
       for (int dx = -SEARCH_X; dx <= SEARCH_X; dx += 2) {
         int32_t s = evalSad(dx, dy, 2);
+        cGrid[ci++] = s;
         if (s < cBest) {
-          cSecond = cBest;
           cBest = s;
           cBestX = dx;
           cBestY = dy;
-        } else if (s < cSecond) {
-          cSecond = s;
         }
+      }
+    }
+    // Second-best non-shoulder peak (|dx - cBestX| > 2 || |dy - cBestY| > 2) for accurate distinctiveness
+    int32_t cSecond = 0x7FFFFFFF;
+    ci = 0;
+    for (int dy = -SEARCH_Y; dy <= SEARCH_Y; dy += 2) {
+      for (int dx = -SEARCH_X; dx <= SEARCH_X; dx += 2) {
+        int32_t s = cGrid[ci++];
+        if (abs(dx - cBestX) <= 2 && abs(dy - cBestY) <= 2) continue;
+        if (s < cSecond) cSecond = s;
       }
     }
 
     // Stage 2: Fine 3x3 search around coarse best at full resolution (stride=1)
     int32_t fine[9];
-    int bestX = cBestX, bestY = cBestY;
+    int bestOx = 0, bestOy = 0;
     int32_t bestC = 0x7FFFFFFF;
     for (int oy = -1; oy <= 1; ++oy) {
       for (int ox = -1; ox <= 1; ++ox) {
@@ -422,26 +444,32 @@ struct Vision16 {
         fine[(oy + 1) * 3 + (ox + 1)] = s;
         if (s < bestC) {
           bestC = s;
-          bestX = dx;
-          bestY = dy;
+          bestOx = ox;
+          bestOy = oy;
         }
       }
     }
+    int bestX = cBestX + bestOx;
+    int bestY = cBestY + bestOy;
 
-    // Parabolic sub-pixel refinement using full-res neighbors around bestX, bestY
+    // Parabolic sub-pixel refinement reusing fine[9] whenever available (zero extra evalSad for center!)
+    auto fineOrEval = [&](int ox, int oy) -> float {
+      if (ox >= -1 && ox <= 1 && oy >= -1 && oy <= 1) return (float)fine[(oy + 1) * 3 + (ox + 1)];
+      return (float)evalSad(cBestX + ox, cBestY + oy, 1);
+    };
     float subX = (float)bestX;
     float subY = (float)bestY;
     if (bestX > -SEARCH_X && bestX < SEARCH_X) {
-      float cl = (float)evalSad(bestX - 1, bestY, 1);
+      float cl = fineOrEval(bestOx - 1, bestOy);
       float cc = (float)bestC;
-      float cr = (float)evalSad(bestX + 1, bestY, 1);
+      float cr = fineOrEval(bestOx + 1, bestOy);
       float denom = 2.0f * (cl - 2.0f * cc + cr);
       if (denom > 1e-3f) subX += fmaxf(-0.5f, fminf(0.5f, (cl - cr) / denom));
     }
     if (bestY > -SEARCH_Y && bestY < SEARCH_Y) {
-      float cu = (float)evalSad(bestX, bestY - 1, 1);
+      float cu = fineOrEval(bestOx, bestOy - 1);
       float cc = (float)bestC;
-      float cd = (float)evalSad(bestX, bestY + 1, 1);
+      float cd = fineOrEval(bestOx, bestOy + 1);
       float denom = 2.0f * (cu - 2.0f * cc + cd);
       if (denom > 1e-3f) subY += fmaxf(-0.5f, fminf(0.5f, (cu - cd) / denom));
     }

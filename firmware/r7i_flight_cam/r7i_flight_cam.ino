@@ -77,7 +77,7 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc17-pro"
+#define FW_VER "r7i-v12.40-rc18-pro"
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";
@@ -2992,7 +2992,7 @@ static bool camInit() {
   cfg.xclk_freq_hz = 16000000;
   cfg.pixel_format = PIXFORMAT_JPEG;
   cfg.frame_size   = psramFound() ? FRAMESIZE_QVGA : FRAMESIZE_QQVGA;   // v12.7: QVGA/QQVGA for FPV flying
-  cfg.jpeg_quality = 22;   // v12.7: 15 -> 22 (~4-8 KB/frame keeps Wi-Fi airtime low for 15 FPS)
+  cfg.jpeg_quality = 24;   // v12.40-rc18-pro: ~20% smaller QVGA frames cut 2.4GHz contention during concurrent HTTP
   cfg.fb_count     = psramFound() ? 2 : 1;
   cfg.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   cfg.grab_mode    = CAMERA_GRAB_LATEST;
@@ -3067,8 +3067,8 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
     const uint32_t fStart = millis();
     g_camLastClientMs = fStart;
     unsigned period=video.period(g_armed,fStart-g_lastStick,linkStage!=0);
-    // Smooth 16 FPS on ground when link is healthy; never false-throttle on normal /api/state poll cadence
-    if (!g_armed && !video.slow) period = 62u;
+    // Smooth ~13.3 FPS on ground when link is healthy; leaves generous 2.4GHz airtime for low-P95 HTTP/WS
+    if (!g_armed && !video.slow) period = 75u;
     if(!period){vTaskDelay(pdMS_TO_TICKS(35));continue;}
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(15)); continue; }
@@ -3092,7 +3092,7 @@ static esp_err_t camStreamHandler(httpd_req_t* req) {
     const uint32_t spent = (uint32_t)(millis() - fStart);
     if (res != ESP_OK) break;
     video.sent(millis(),spent);
-    const unsigned next = (!g_armed && !video.slow) ? 62u : video.period(g_armed,millis()-g_lastStick,linkStage!=0);
+    const unsigned next = (!g_armed && !video.slow) ? 75u : video.period(g_armed,millis()-g_lastStick,linkStage!=0);
     const unsigned interval=next>period?next:period;
     vTaskDelay(pdMS_TO_TICKS(interval>spent+5u ? interval-spent : 5u));
     g_camFrames++;
