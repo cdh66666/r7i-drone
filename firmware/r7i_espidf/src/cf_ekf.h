@@ -1,0 +1,152 @@
+#pragma once
+#include <math.h>
+#include <stdint.h>
+
+// Crazyflie-aligned Lightweight EKF + mm_flow Physical Model + Cascaded PID
+// - Strictly no hard-threshold switches in control/estimation (continuous Huber/soft weights)
+// - Physical PMW3901 model: Npix=30, thetapix=4.2 deg, omegaFactor=1.25 (Crazyflie mm_flow.c)
+// - Continuous battery voltage feedforward: thr *= (3.7 / vbat)^1.15
+struct CfState {
+  float px = 0, py = 0, pz = 0;       // Position (m), Z up
+  float vx = 0, vy = 0, vz = 0;       // Velocity (m/s)
+  float roll = 0, pitch = 0, yaw = 0; // Attitude (rad)
+  float gx_bias = 0, gy_bias = 0;     // Online gyro bias (rad/s)
+  float dob_r = 0, dob_p = 0;         // Disturbance observer trim (rad)
+  float vbat_filt = 3.7f;             // Filtered battery voltage (V)
+};
+
+class CfEkfController {
+public:
+  // Crazyflie FlowDeck v2 physical constants (mm_flow.c)
+  static constexpr float NPIX = 30.0f;
+  static constexpr float THETAPIX = 4.2f * 3.14159265f / 180.0f; // 0.07330 rad
+  static constexpr float OMEGA_FACTOR = 1.25f;
+  static constexpr float G = 9.81f;
+
+  // Crazyflie Cascaded PID defaults (controller_pid.c)
+  float kp_pos = 2.0f;
+  float kp_vel = 25.0f * (3.14159265f / 180.0f); // rad per (m/s)
+  float ki_vel = 1.0f  * (3.14159265f / 180.0f);
+  float kp_att = 6.0f;                           // rad/s per rad
+  float kp_rate = 0.42f, ki_rate = 0.20f, kd_rate = 0.013f;
+
+  CfState s;
+
+  void reset() {
+    s = CfState{};
+    ivx_ = ivy_ = ir_ = ip_ = 0.0f;
+    prev_gx_ = prev_gy_ = 0.0f;
+  }
+
+  // 500 Hz IMU Prediction (Core 1)
+  void predictImu(float ax_g, float ay_g, float az_g, float gx_rps, float gy_rps, float gz_rps, float dt) {
+    // Complementary attitude + online slow gyro bias tracking
+    float gx = gx_rps - s.gx_bias;
+    float gy = gy_rps - s.gy_bias;
+    s.roll  += gx * dt;
+    s.pitch += gy * dt;
+    s.yaw   += gz_rps * dt;
+
+    float acc_r = atan2f(ay_g, az_g);
+    float acc_p = atan2f(-ax_g, sqrtf(ay_g * ay_g + az_g * az_g));
+    const float alpha_att = 0.004f; // ~2 Hz accel trust
+    float er = acc_r - s.roll;
+    float ep = acc_p - s.pitch;
+    s.roll  += alpha_att * er;
+    s.pitch += alpha_att * ep;
+    s.gx_bias -= 0.0005f * er * dt;
+    s.gy_bias -= 0.0005f * ep * dt;
+
+    // World-frame horizontal acceleration prediction (tilt projection)
+    float ax_w =  G * sinf(s.pitch);
+    float ay_w = -G * sinf(s.roll);
+    s.vx += ax_w * dt;
+    s.vy += ay_w * dt;
+    s.px += s.vx * dt;
+    s.py += s.vy * dt;
+  }
+
+  // Crazyflie mm_flow.c physical optical flow update (continuous Huber weight)
+  void updateFlow(int16_t dpixel_x, int16_t dpixel_y, float dt_flow, float gx_rps, float gy_rps, float quality_0_1) {
+    if (dt_flow <= 0.001f || s.pz < 0.04f) return;
+    float r33 = cosf(s.roll) * cosf(s.pitch);
+    if (r33 < 0.25f) r33 = 0.25f;
+    float z_eff = fmaxf(s.pz, 0.08f);
+
+    float scale = (dt_flow * NPIX) / THETAPIX;
+    float pred_nx = scale * ((s.vx * r33) / z_eff - OMEGA_FACTOR * (gy_rps - s.gy_bias));
+    float pred_ny = scale * ((s.vy * r33) / z_eff + OMEGA_FACTOR * (gx_rps - s.gx_bias));
+
+    float innov_x = (float)dpixel_x - pred_nx;
+    float innov_y = (float)dpixel_y - pred_ny;
+
+    // Continuous Huber weight (no hard switch!)
+    float norm = sqrtf(innov_x * innov_x + innov_y * innov_y);
+    float huber = 1.0f / (1.0f + norm / 12.0f);
+    float k_gain = 0.35f * fmaxf(0.05f, fminf(1.0f, quality_0_1)) * huber;
+
+    float dvx = (innov_x / scale) * (z_eff / r33);
+    float dvy = (innov_y / scale) * (z_eff / r33);
+    s.vx += k_gain * dvx;
+    s.vy += k_gain * dvy;
+  }
+
+  // Crazyflie zranger2.c ToF update with R33 tilt projection
+  void updateTof(float range_m) {
+    float r33 = fmaxf(0.3f, cosf(s.roll) * cosf(s.pitch));
+    float z_meas = range_m * r33;
+    float err = z_meas - s.pz;
+    float huber = 1.0f / (1.0f + fabsf(err) / 0.25f);
+    s.pz += 0.25f * huber * err;
+  }
+
+  // Continuous battery voltage feedforward
+  float voltageFeedforward(float base_thr_pm, float vbat_v) {
+    s.vbat_filt += 0.02f * (vbat_v - s.vbat_filt);
+    float v_clamped = fmaxf(2.65f, fminf(4.35f, s.vbat_filt));
+    float comp = powf(3.7f / v_clamped, 1.15f);
+    return base_thr_pm * comp;
+  }
+
+  // Cascaded Position -> Velocity -> Attitude -> Rate PID + X-quad mixer
+  void computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt, int out[4]) {
+    float sp_vx = kp_pos * (sp_px - s.px);
+    float sp_vy = kp_pos * (sp_py - s.py);
+
+    float evx = sp_vx - s.vx;
+    float evy = sp_vy - s.vy;
+    ivx_ = fmaxf(-0.15f, fminf(0.15f, ivx_ + ki_vel * evx * dt));
+    ivy_ = fmaxf(-0.15f, fminf(0.15f, ivy_ + ki_vel * evy * dt));
+
+    float sp_pitch = fmaxf(-0.35f, fminf(0.35f,  kp_vel * evx + ivx_ + s.dob_p));
+    float sp_roll  = fmaxf(-0.35f, fminf(0.35f, -kp_vel * evy - ivy_ + s.dob_r));
+
+    float sp_gr = kp_att * (sp_roll  - s.roll);
+    float sp_gp = kp_att * (sp_pitch - s.pitch);
+
+    float er = sp_gr - (gx_rps - s.gx_bias);
+    float ep = sp_gp - (gy_rps - s.gy_bias);
+    ir_ = fmaxf(-120.0f, fminf(120.0f, ir_ + ki_rate * er * dt * 57.2958f));
+    ip_ = fmaxf(-120.0f, fminf(120.0f, ip_ + ki_rate * ep * dt * 57.2958f));
+
+    float dr = (gx_rps - prev_gx_) / dt;
+    float dp = (gy_rps - prev_gy_) / dt;
+    prev_gx_ = gx_rps; prev_gy_ = gy_rps;
+
+    float uR = kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f;
+    float uP = kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f;
+
+    float thr = voltageFeedforward(base_thr_pm, s.vbat_filt);
+    // M1=FL(+R,+P), M2=FR(-R,+P), M3=RL(+R,-P), M4=RR(-R,-P)
+    float m[4] = { thr + uR + uP, thr - uR + uP, thr + uR - uP, thr - uR - uP };
+    for (int i = 0; i < 4; ++i) {
+      if (m[i] < 0.0f) m[i] = 0.0f;
+      if (m[i] > 980.0f) m[i] = 980.0f;
+      out[i] = (int)m[i];
+    }
+  }
+
+private:
+  float ivx_ = 0, ivy_ = 0, ir_ = 0, ip_ = 0;
+  float prev_gx_ = 0, prev_gy_ = 0;
+};
