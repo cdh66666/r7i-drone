@@ -3034,8 +3034,9 @@ static void runVisionOnFrame(const camera_fb_t* fb) {
 
 static void visionIdleTask(void*) {
   for (;;) {
-    if (!g_camOK || otaOpen || (uint32_t)(millis() - g_camLastClientMs) < 1500u) {
-      vTaskDelay(pdMS_TO_TICKS(150));
+    // Only run background vision when ARMED (and no FPV stream is active) so disarmed Core 0 stays 100% free for rock-solid Wi-Fi AP beacons
+    if (!g_camOK || otaOpen || !g_armed || (uint32_t)(millis() - g_camLastClientMs) < 1500u) {
+      vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
     camera_fb_t* fb = esp_camera_fb_get();
@@ -3043,7 +3044,7 @@ static void visionIdleTask(void*) {
       runVisionOnFrame(fb);
       esp_camera_fb_return(fb);
     }
-    vTaskDelay(pdMS_TO_TICKS(g_armed ? 80 : 100));  // ~10-12 Hz onboard visual anchor when FPV stream is closed
+    vTaskDelay(pdMS_TO_TICKS(90));
   }
 }
 
