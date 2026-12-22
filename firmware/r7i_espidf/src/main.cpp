@@ -103,13 +103,18 @@ static void ctrl_task(void* arg) {
       g_thrCmd = 0;
     }
 
+    // Always run full Crazyflie EKF + Cascaded PID + Voltage Feedforward math every 1000Hz tick (real-flight load!),
+    // but clamp motor output to [0,0,0,0] whenever disarmed for 100% zero-prop-spin safety!
+    int calc_motors[4] = {0, 0, 0, 0};
+    float alt_err = 0.45f - g_ekf.s.pz;
+    float base_thr = (float)(g_armed ? g_thrCmd : 480u) + 180.0f * alt_err;
+    if (base_thr < 120.0f) base_thr = 120.0f;
+    if (base_thr > 720.0f) base_thr = 720.0f;
+    g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], r7i::CTRL_DT, calc_motors);
+
     int motors[4] = {0, 0, 0, 0};
     if (g_armed && g_thrCmd > 0) {
-      float alt_err = 0.45f - g_ekf.s.pz;
-      float base_thr = (float)g_thrCmd + 180.0f * alt_err;
-      if (base_thr < 120.0f) base_thr = 120.0f;
-      if (base_thr > 720.0f) base_thr = 720.0f;
-      g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], r7i::CTRL_DT, motors);
+      for (int i = 0; i < 4; ++i) motors[i] = calc_motors[i];
     }
     g_dshot.send(motors);
 
@@ -266,7 +271,7 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[384];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-rc7-1khz\",\"hz\":1000,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-rc8-fullmax\",\"hz\":1000,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"late\":%lu,\"camOk\":%d,\"camFrames\":%lu,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"rpm\":[0,0,0,0]}",
@@ -420,8 +425,9 @@ extern "C" void app_main(void) {
   start_http_server();
 
   g_dshot.init();
+  g_hw.initImuOnly();  // Init QMI8658A on I2C1 (pins 1/42) FIRST before esp_camera_init!
   init_camera_core0(); // Init OV2640 GDMA + I2C0 (pins 40/41)
-  g_hw.initAll();      // Init QMI8658A on I2C1 (pins 1/42), PMW3901 on SPI3, VL53L1X sharing I2C0
+  g_hw.initRest();     // Init PMW3901 SPI3 + VL53L1X sharing I2C0 + ADC VBAT
   g_ekf.reset();
 
   // Core 1: Hard real-time 500 Hz flight control driven by Core 1 hardware GPTimer ISR
