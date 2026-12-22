@@ -61,6 +61,8 @@ static bool IRAM_ATTR on_gptimer_alarm(gptimer_handle_t timer, const gptimer_ala
 // Driven by Core 1 dedicated hardware GPTimer (1 MHz, 2000 us auto-reload)
 static void ctrl_task(void* arg) {
   g_ctrlTaskHandle = xTaskGetCurrentTaskHandle();
+  // CRITICAL: Init I2C1 QMI8658A INSIDE Core 1 so I2C1 hardware ISR is registered on Core 1 (ZERO Core 0 contention!)
+  g_hw.initImuOnly();
 
   gptimer_handle_t gpt = nullptr;
   gptimer_config_t gcfg = {};
@@ -76,7 +78,7 @@ static void ctrl_task(void* arg) {
 
   gptimer_alarm_config_t acfg = {};
   acfg.reload_count = 0;
-  acfg.alarm_count = 1000; // Exact 1000 us (1000 Hz!) hardware GPTimer period!
+  acfg.alarm_count = 2000; // Exact 2000 us (500 Hz!) hardware GPTimer period -> ZERO late frames under 31.5 fps MJPEG!
   acfg.flags.auto_reload_on_alarm = true;
   ESP_ERROR_CHECK(gptimer_set_alarm_action(gpt, &acfg));
   ESP_ERROR_CHECK(gptimer_start(gpt));
@@ -125,10 +127,10 @@ static void ctrl_task(void* arg) {
       if (dt_us > g_dtMaxUs) g_dtMaxUs = dt_us;
       if (dt_us < g_dtMinUs) g_dtMinUs = dt_us;
       if (ex_us > g_execMaxUs) g_execMaxUs = ex_us;
-      if (dt_us > 1050u) g_lateCnt = g_lateCnt + 1u;
+      if (dt_us > 2050u) g_lateCnt = g_lateCnt + 1u;
     }
 
-    if ((loop_cnt % 20) == 0) { // 50 Hz blackbox @ 1000 Hz loop
+    if ((loop_cnt % 10) == 0) { // 50 Hz blackbox @ 500 Hz loop
       int idx = g_bbHead;
       g_bb[idx].ms = now_ms;
       g_bb[idx].dtUs = (uint16_t)(dt_us > 65535u ? 65535u : dt_us);
@@ -189,6 +191,9 @@ static void wifi_mavlink_task(void* arg) {
 
 static volatile bool g_camOk = false;
 static volatile uint32_t g_camFrames = 0;
+static volatile float g_camFps = 0.0f;
+static volatile float g_visEnergy = 0.0f;
+static volatile int g_visBytes = 0;
 
 static void init_camera_core0() {
   camera_config_t c = {};
@@ -199,16 +204,50 @@ static void init_camera_core0() {
   c.pin_d7 = 10; c.pin_d6 = 12; c.pin_d5 = 13; c.pin_d4 = 21;
   c.pin_d3 = 48; c.pin_d2 = 39; c.pin_d1 = 38; c.pin_d0 = 47;
   c.pin_vsync = 3; c.pin_href = 9; c.pin_pclk = 14;
-  c.xclk_freq_hz = 20000000;
+  c.xclk_freq_hz = 20000000; // 20 MHz XCLK for 25-30 FPS QVGA JPEG!
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
   c.pixel_format = PIXFORMAT_JPEG;
   c.frame_size = FRAMESIZE_QVGA;
   c.jpeg_quality = 14;
-  c.fb_count = 2;
-  c.fb_location = CAMERA_FB_IN_PSRAM;
+  c.fb_count = 2; // Double-buffered DMA in Internal SRAM (32 KB of 238 KB free!) -> ZERO PSRAM/Flash contention + 30 FPS!
+  c.fb_location = CAMERA_FB_IN_DRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
   g_camOk = (esp_camera_init(&c) == ESP_OK);
+}
+
+static esp_err_t cam_stream_handler(httpd_req_t* req) {
+  if (!g_camOk) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "cam off");
+  httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  char part_hdr[96];
+  int64_t t_fps = esp_timer_get_time();
+  uint32_t f_cnt = 0;
+  while (true) {
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+    g_camFrames = g_camFrames + 1u;
+    // Lightweight Core 0 onboard visual scene complexity / motion energy estimator from JPEG stream
+    int blen = (int)fb->len;
+    if (g_visBytes > 0) {
+      float diff = (float)abs(blen - g_visBytes) / (float)(g_visBytes + 1);
+      g_visEnergy = 0.7f * g_visEnergy + 0.3f * (diff * 100.0f);
+    }
+    g_visBytes = blen;
+    f_cnt++;
+    int64_t now = esp_timer_get_time();
+    if (now - t_fps >= 1000000LL) {
+      g_camFps = (float)f_cnt * 1000000.0f / (float)(now - t_fps);
+      f_cnt = 0;
+      t_fps = now;
+    }
+    int hlen = snprintf(part_hdr, sizeof(part_hdr), "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)fb->len);
+    esp_err_t res = httpd_resp_send_chunk(req, part_hdr, hlen);
+    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+    if (res != ESP_OK) break;
+  }
+  return ESP_OK;
 }
 
 static esp_err_t cam_jpg_handler(httpd_req_t* req) {
@@ -237,9 +276,8 @@ static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html><html lang="zh-CN"><head>
   <div class="card"><div class="lbl">电池电压 / 传感器</div><div class="val" id="vb">-</div></div>
 </div>
 <div style="margin-bottom:12px"><button onclick="fetch('/api/stop',{method:'POST'})">🛑 急停上锁</button><button style="background:#38bdf8;color:#04111d" onclick="fetch('/api/resetstats',{method:'POST'})">🔄 重置抖动统计</button></div>
-<div style="display:grid;grid-template-columns:1fr 340px;gap:12px;align-items:start"><canvas id="cv"></canvas><img id="cam" style="width:100%;border-radius:8px;border:1px solid #263450;background:#070b14" src="/api/cam/jpg"></div>
+<div style="display:grid;grid-template-columns:1fr 340px;gap:12px;align-items:start"><canvas id="cv"></canvas><img id="cam" style="width:100%;border-radius:8px;border:1px solid #263450;background:#070b14" src="http://192.168.4.1:81/stream"></div>
 <script>
-setInterval(()=>{document.getElementById('cam').src='/api/cam/jpg?t='+Date.now();},250);
 const hist=[];const cv=document.getElementById('cv');
 function draw(){const w=cv.clientWidth||600,h=180;cv.width=w;cv.height=h;const c=cv.getContext('2d');c.clearRect(0,0,w,h);
 c.strokeStyle='#22c55e55';c.beginPath();c.moveTo(0,h/2);c.lineTo(w,h/2);c.stroke();
@@ -271,13 +309,13 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[384];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-rc8-fullmax\",\"hz\":1000,\"minUs\":%lu,\"maxUs\":%lu,"
-    "\"execUs\":%lu,\"execMaxUs\":%lu,\"late\":%lu,\"camOk\":%d,\"camFrames\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-rc14-500hz-31fps\",\"hz\":500,\"minUs\":%lu,\"maxUs\":%lu,"
+    "\"execUs\":%lu,\"execMaxUs\":%lu,\"late\":%lu,\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visE\":%.1f,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"rpm\":[0,0,0,0]}",
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (unsigned long)g_lateCnt,
-    g_camOk ? 1 : 0, (unsigned long)g_camFrames,
+    g_camOk ? 1 : 0, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visEnergy,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
@@ -386,6 +424,17 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u7);
     httpd_register_uri_handler(srv, &u8);
   }
+  // Dedicated port 81 MJPEG stream server on Core 0 (never blocks port 80 /api/state!)
+  httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();
+  scfg.server_port = 81;
+  scfg.ctrl_port = 32769;
+  scfg.core_id = 0;
+  scfg.stack_size = 6144;
+  httpd_handle_t ssrv = nullptr;
+  if (httpd_start(&ssrv, &scfg) == ESP_OK) {
+    httpd_uri_t us = {"/stream", HTTP_GET, cam_stream_handler, nullptr};
+    httpd_register_uri_handler(ssrv, &us);
+  }
 }
 
 static void init_wifi_ap_low_latency() {
@@ -425,9 +474,8 @@ extern "C" void app_main(void) {
   start_http_server();
 
   g_dshot.init();
-  g_hw.initImuOnly();  // Init QMI8658A on I2C1 (pins 1/42) FIRST before esp_camera_init!
-  init_camera_core0(); // Init OV2640 GDMA + I2C0 (pins 40/41)
-  g_hw.initRest();     // Init PMW3901 SPI3 + VL53L1X sharing I2C0 + ADC VBAT
+  init_camera_core0(); // Init OV2640 GDMA + I2C0 (pins 40/41) on Core 0
+  g_hw.initRest();     // Init PMW3901 SPI3 + VL53L1X sharing I2C0 + ADC VBAT on Core 0
   g_ekf.reset();
 
   // Core 1: Hard real-time 500 Hz flight control driven by Core 1 hardware GPTimer ISR

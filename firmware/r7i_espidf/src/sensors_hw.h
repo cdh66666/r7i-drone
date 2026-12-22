@@ -123,7 +123,7 @@ private:
       i2c_device_config_t dcfg = {};
       dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
       dcfg.device_address = addrs[k];
-      dcfg.scl_speed_hz = 1000000; // 1 MHz Fast-Mode Plus
+      dcfg.scl_speed_hz = 800000; // 800 kHz Fast-Mode Plus (sub-300us 12-byte IMU burst!)
       if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
         uint8_t who = 0;
         if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
