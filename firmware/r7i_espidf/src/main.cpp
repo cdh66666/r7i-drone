@@ -12,6 +12,7 @@
 #include "esp_ota_ops.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
+#include "driver/gptimer.h"
 
 #include "r7i_pins.h"
 #include "dshot_rmt.h"
@@ -28,50 +29,65 @@ static volatile bool g_armed = false;
 static volatile uint32_t g_thrCmd = 0;
 static volatile uint32_t g_lastCmdMs = 0;
 static volatile uint32_t g_dtMaxUs = 0;
+static volatile uint32_t g_dtMinUs = 999999;
+static volatile uint32_t g_execUs = 0;
+static volatile uint32_t g_execMaxUs = 0;
 static volatile uint32_t g_lateCnt = 0;
 static volatile float g_lastGx = 0, g_lastGy = 0;
 
 struct BbSample {
   uint32_t ms;
-  uint16_t dtUs;
+  uint16_t dtUs, execUs;
   int16_t pxMm, pyMm, altMm;
   int16_t roll10, pitch10;
   uint16_t vbMv, thr;
 };
-static constexpr int BB_CAP = 1500; // 30s @ 50Hz
+static constexpr int BB_CAP = 1500;
 static BbSample g_bb[BB_CAP];
 static volatile int g_bbHead = 0;
 static volatile int g_bbCount = 0;
 
 static TaskHandle_t g_ctrlTaskHandle = nullptr;
-static void ctrl_timer_cb(void* arg) {
-  xTaskNotifyGive(g_ctrlTaskHandle);
+
+// Hardware GPTimer ISR registered DIRECTLY on Core 1 (0 Core 0 interference!)
+static bool IRAM_ATTR on_gptimer_alarm(gptimer_handle_t timer, const gptimer_alarm_event_data_t* edata, void* user_ctx) {
+  BaseType_t hp = pdFALSE;
+  vTaskNotifyGiveFromISR(g_ctrlTaskHandle, &hp);
+  return hp == pdTRUE;
 }
 
-// Core 1 (APP_CPU): 500 Hz Hard Real-Time Flight Control Loop (driven by 2000us hardware esp_timer!)
-// Target: 2000 +/- 25 us, 0 interrupts disabled, 100% hardware I2C1 1MHz IMU + RMT DShot300
+// Core 1 (APP_CPU): 500 Hz Hard Real-Time Flight Control Loop
+// Driven by Core 1 dedicated hardware GPTimer (1 MHz, 2000 us auto-reload)
 static void ctrl_task(void* arg) {
   g_ctrlTaskHandle = xTaskGetCurrentTaskHandle();
-  esp_timer_create_args_t targs = {};
-  targs.callback = ctrl_timer_cb;
-  targs.dispatch_method = ESP_TIMER_TASK;
-  targs.name = "ctrl500";
-  esp_timer_handle_t htimer = nullptr;
-  esp_timer_create(&targs, &htimer);
-  esp_timer_start_periodic(htimer, 2000); // Exact 2000 us hardware timer!
+
+  gptimer_handle_t gpt = nullptr;
+  gptimer_config_t gcfg = {};
+  gcfg.clk_src = GPTIMER_CLK_SRC_DEFAULT;
+  gcfg.direction = GPTIMER_COUNT_UP;
+  gcfg.resolution_hz = 1000000; // 1 MHz = 1 us per tick
+  ESP_ERROR_CHECK(gptimer_new_timer(&gcfg, &gpt));
+
+  gptimer_event_callbacks_t cbs = {};
+  cbs.on_alarm = on_gptimer_alarm;
+  ESP_ERROR_CHECK(gptimer_register_event_callbacks(gpt, &cbs, nullptr));
+  ESP_ERROR_CHECK(gptimer_enable(gpt));
+
+  gptimer_alarm_config_t acfg = {};
+  acfg.reload_count = 0;
+  acfg.alarm_count = 2000; // Exact 2000 us hardware period!
+  acfg.flags.auto_reload_on_alarm = true;
+  ESP_ERROR_CHECK(gptimer_set_alarm_action(gpt, &acfg));
+  ESP_ERROR_CHECK(gptimer_start(gpt));
 
   int64_t last_us = esp_timer_get_time();
   uint32_t loop_cnt = 0;
 
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    int64_t now_us = esp_timer_get_time();
-    uint32_t dt_us = (uint32_t)(now_us - last_us);
-    last_us = now_us;
-    if (loop_cnt > 50) { // Skip initial boot settle
-      if (dt_us > g_dtMaxUs) g_dtMaxUs = dt_us;
-      if (dt_us > 2150u) g_lateCnt = g_lateCnt + 1u;
-    }
+    int64_t t0_us = esp_timer_get_time();
+    uint32_t dt_us = (uint32_t)(t0_us - last_us);
+    last_us = t0_us;
 
     float a_g[3] = {0, 0, 1}, g_rps[3] = {0, 0, 0};
     if (g_hw.readImu(a_g, g_rps)) {
@@ -80,15 +96,14 @@ static void ctrl_task(void* arg) {
       g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g_rps[0], g_rps[1], g_rps[2], r7i::CTRL_DT);
     }
 
-    uint32_t now_ms = (uint32_t)(now_us / 1000ULL);
+    uint32_t now_ms = (uint32_t)(t0_us / 1000ULL);
     if (g_armed && (now_ms - g_lastCmdMs > 1500u)) {
-      g_armed = false; // Link-loss failsafe
+      g_armed = false;
       g_thrCmd = 0;
     }
 
     int motors[4] = {0, 0, 0, 0};
     if (g_armed && g_thrCmd > 0) {
-      // Altitude hold PI around 0.45m when thrCmd == 500
       float alt_err = 0.45f - g_ekf.s.pz;
       float base_thr = (float)g_thrCmd + 180.0f * alt_err;
       if (base_thr < 120.0f) base_thr = 120.0f;
@@ -97,10 +112,21 @@ static void ctrl_task(void* arg) {
     }
     g_dshot.send(motors);
 
-    if ((loop_cnt % 10) == 0) { // 50 Hz blackbox
+    uint32_t ex_us = (uint32_t)(esp_timer_get_time() - t0_us);
+    g_execUs = ex_us;
+
+    if (loop_cnt > 50) {
+      if (dt_us > g_dtMaxUs) g_dtMaxUs = dt_us;
+      if (dt_us < g_dtMinUs) g_dtMinUs = dt_us;
+      if (ex_us > g_execMaxUs) g_execMaxUs = ex_us;
+      if (dt_us > 2050u) g_lateCnt = g_lateCnt + 1u;
+    }
+
+    if ((loop_cnt % 10) == 0) {
       int idx = g_bbHead;
       g_bb[idx].ms = now_ms;
       g_bb[idx].dtUs = (uint16_t)(dt_us > 65535u ? 65535u : dt_us);
+      g_bb[idx].execUs = (uint16_t)(ex_us > 65535u ? 65535u : ex_us);
       g_bb[idx].pxMm = (int16_t)(g_ekf.s.px * 1000.0f);
       g_bb[idx].pyMm = (int16_t)(g_ekf.s.py * 1000.0f);
       g_bb[idx].altMm = (int16_t)(g_ekf.s.pz * 1000.0f);
@@ -140,28 +166,74 @@ static void sensor_task(void* arg) {
   }
 }
 
-// Core 0 (PRO_CPU): Low-Latency Wi-Fi AP (WIFI_PS_NONE) + MAVLink v2 UDP (QGC)
+// Core 0 (PRO_CPU): Low-Latency Wi-Fi AP (WIFI_PS_NONE) + MAVLink v2 UDP
 static void wifi_mavlink_task(void* arg) {
   g_mav.init(14550);
   uint32_t tick = 0;
   while (true) {
     g_mav.pollRx();
     uint32_t ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
-    if ((tick % 50) == 0) g_mav.sendHeartbeat(g_armed);       // 1 Hz
-    if ((tick % 2) == 0)  g_mav.sendAttitude(ms, g_ekf.s);    // 25 Hz
-    if ((tick % 5) == 0)  g_mav.sendLocalPosNed(ms, g_ekf.s); // 10 Hz
+    if ((tick % 50) == 0) g_mav.sendHeartbeat(g_armed);
+    if ((tick % 2) == 0)  g_mav.sendAttitude(ms, g_ekf.s);
+    if ((tick % 5) == 0)  g_mav.sendLocalPosNed(ms, g_ekf.s);
     tick++;
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 
+// Built-in Web Debug Console at http://192.168.4.1/ (zero external deps, Core 0)
+static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>R7i 原生 ESP-IDF 6.0.1 实时调试台</title>
+<style>body{margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;padding:16px}h1{font-size:18px;margin:0 0 12px;color:#38bdf8}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}.card{background:#131c31;border:1px solid #263450;border-radius:10px;padding:12px}.lbl{font-size:12px;color:#94a3b8}.val{font-size:20px;font-weight:700;margin-top:4px}canvas{width:100%;height:180px;background:#070b14;border:1px solid #263450;border-radius:8px;display:block}button{background:#ef4444;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;margin-right:8px}</style></head>
+<body><h1>R7i 原生 ESP-IDF 6.0.1 实时调试控制台</h1>
+<div class="grid">
+  <div class="card"><div class="lbl">固件版本</div><div class="val" id="ver" style="font-size:14px">-</div></div>
+  <div class="card"><div class="lbl">500Hz 周期 (min/max µs)</div><div class="val" id="dt" style="color:#22c55e">-</div></div>
+  <div class="card"><div class="lbl">单步耗时 (cur/max µs)</div><div class="val" id="ex" style="color:#38bdf8">-</div></div>
+  <div class="card"><div class="lbl">超时帧 (&gt;2050µs)</div><div class="val" id="late" style="color:#f59e0b">-</div></div>
+  <div class="card"><div class="lbl">姿态 Roll / Pitch</div><div class="val" id="att">-</div></div>
+  <div class="card"><div class="lbl">位置 px / py / 高度</div><div class="val" id="pos">-</div></div>
+  <div class="card"><div class="lbl">电池电压 / 传感器</div><div class="val" id="vb">-</div></div>
+</div>
+<div style="margin-bottom:12px"><button onclick="fetch('/api/stop',{method:'POST'})">🛑 急停上锁</button><button style="background:#38bdf8;color:#04111d" onclick="fetch('/api/resetstats',{method:'POST'})">🔄 重置抖动统计</button></div>
+<canvas id="cv"></canvas>
+<script>
+const hist=[];const cv=document.getElementById('cv');
+function draw(){const w=cv.clientWidth||600,h=180;cv.width=w;cv.height=h;const c=cv.getContext('2d');c.clearRect(0,0,w,h);
+c.strokeStyle='#22c55e55';c.beginPath();c.moveTo(0,h/2);c.lineTo(w,h/2);c.stroke();
+c.strokeStyle='#38bdf8';c.lineWidth=2;c.beginPath();
+hist.forEach((v,i)=>{const x=i*(w/120),y=h-Math.min(h-4,Math.max(4,(v/500)*h));if(!i)c.moveTo(x,y);else c.lineTo(x,y);});c.stroke();
+c.fillStyle='#94a3b8';c.font='12px monospace';c.fillText('Core 1 单步执行耗时 execUs (0..500 µs)',10,16);}
+async function poll(){try{const r=await fetch('/api/state');const d=await r.json();
+document.getElementById('ver').textContent=d.ver;
+document.getElementById('dt').textContent=d.minUs+' / '+d.maxUs;
+document.getElementById('ex').textContent=d.execUs+' / '+d.execMaxUs;
+document.getElementById('late').textContent=d.late;
+document.getElementById('att').textContent=d.roll+'° / '+d.pitch+'°';
+document.getElementById('pos').textContent=d.px+' / '+d.py+' / '+d.altEst+'mm';
+document.getElementById('vb').textContent=(d.vb/1000).toFixed(2)+'V (I:'+d.imu+' F:'+d.flowOk+' T:'+d.tofOk+')';
+hist.push(d.execUs);if(hist.length>120)hist.shift();draw();}catch(e){}}
+setInterval(poll,200);poll();
+</script></body></html>)HTML";
+
+static esp_err_t index_get_handler(httpd_req_t* req) {
+  httpd_resp_set_type(req, "text/html; charset=utf-8");
+  return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
+}
+
+static esp_err_t resetstats_post_handler(httpd_req_t* req) {
+  g_dtMaxUs = 0; g_dtMinUs = 999999; g_execMaxUs = 0; g_lateCnt = 0;
+  return httpd_resp_sendstr(req, "{\"ok\":1}");
+}
+
 static esp_err_t state_get_handler(httpd_req_t* req) {
-  char buf[320];
+  char buf[384];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-rc4\",\"hz\":500,\"maxUs\":%lu,\"late\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-rc5-gptimer\",\"hz\":500,\"minUs\":%lu,\"maxUs\":%lu,"
+    "\"execUs\":%lu,\"execMaxUs\":%lu,\"late\":%lu,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"rpm\":[0,0,0,0]}",
-    (unsigned long)g_dtMaxUs, (unsigned long)g_lateCnt,
+    (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
+    (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (unsigned long)g_lateCnt,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
@@ -172,15 +244,15 @@ static esp_err_t state_get_handler(httpd_req_t* req) {
 
 static esp_err_t bb_get_handler(httpd_req_t* req) {
   httpd_resp_set_type(req, "text/csv");
-  const char* hdr = "ms,dtUs,px,py,altEst,roll,pitch,vb,thr\n";
+  const char* hdr = "ms,dtUs,execUs,px,py,altEst,roll,pitch,vb,thr\n";
   httpd_resp_send_chunk(req, hdr, strlen(hdr));
   int cnt = g_bbCount;
   int start = (g_bbHead - cnt + BB_CAP) % BB_CAP;
-  char line[96];
+  char line[112];
   for (int i = 0; i < cnt; ++i) {
     const BbSample& s = g_bb[(start + i) % BB_CAP];
-    int n = snprintf(line, sizeof(line), "%lu,%u,%d,%d,%d,%.1f,%.1f,%u,%u\n",
-      (unsigned long)s.ms, (unsigned)s.dtUs, (int)s.pxMm, (int)s.pyMm, (int)s.altMm,
+    int n = snprintf(line, sizeof(line), "%lu,%u,%u,%d,%d,%d,%.1f,%.1f,%u,%u\n",
+      (unsigned long)s.ms, (unsigned)s.dtUs, (unsigned)s.execUs, (int)s.pxMm, (int)s.pyMm, (int)s.altMm,
       (double)s.roll10 * 0.1, (double)s.pitch10 * 0.1, (unsigned)s.vbMv, (unsigned)s.thr);
     httpd_resp_send_chunk(req, line, n);
   }
@@ -192,7 +264,7 @@ static esp_err_t arm_post_handler(httpd_req_t* req) {
   httpd_req_get_url_query_str(req, q, sizeof(q));
   if (strstr(q, "on=1")) {
     g_ekf.s.px = 0; g_ekf.s.py = 0;
-    g_dtMaxUs = 0; g_lateCnt = 0;
+    g_dtMaxUs = 0; g_dtMinUs = 999999; g_execMaxUs = 0; g_lateCnt = 0;
     g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
     g_armed = true;
   } else {
@@ -219,7 +291,6 @@ static esp_err_t stop_post_handler(httpd_req_t* req) {
   return httpd_resp_sendstr(req, "{\"ok\":1}");
 }
 
-// Raw binary OTA upload endpoint: POST /api/ota (disarmed only!)
 static esp_err_t ota_post_handler(httpd_req_t* req) {
   if (g_armed) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "disarm first");
   const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
@@ -247,23 +318,27 @@ static esp_err_t ota_post_handler(httpd_req_t* req) {
 
 static void start_http_server() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-  cfg.core_id = 0; // Strictly pinned to Core 0!
-  cfg.stack_size = 8192; // Ample stack for OTA writes
-  cfg.max_uri_handlers = 10;
+  cfg.core_id = 0;
+  cfg.stack_size = 8192;
+  cfg.max_uri_handlers = 12;
   httpd_handle_t srv = nullptr;
   if (httpd_start(&srv, &cfg) == ESP_OK) {
+    httpd_uri_t u0 = {"/", HTTP_GET, index_get_handler, nullptr};
     httpd_uri_t u1 = {"/api/state", HTTP_GET, state_get_handler, nullptr};
     httpd_uri_t u2 = {"/api/bb", HTTP_GET, bb_get_handler, nullptr};
     httpd_uri_t u3 = {"/api/arm", HTTP_POST, arm_post_handler, nullptr};
     httpd_uri_t u4 = {"/api/stick", HTTP_POST, stick_post_handler, nullptr};
     httpd_uri_t u5 = {"/api/stop", HTTP_POST, stop_post_handler, nullptr};
     httpd_uri_t u6 = {"/api/ota", HTTP_POST, ota_post_handler, nullptr};
+    httpd_uri_t u7 = {"/api/resetstats", HTTP_POST, resetstats_post_handler, nullptr};
+    httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
     httpd_register_uri_handler(srv, &u3);
     httpd_register_uri_handler(srv, &u4);
     httpd_register_uri_handler(srv, &u5);
     httpd_register_uri_handler(srv, &u6);
+    httpd_register_uri_handler(srv, &u7);
   }
 }
 
@@ -285,7 +360,7 @@ static void init_wifi_ap_low_latency() {
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
   ESP_ERROR_CHECK(esp_wifi_start());
-  ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE)); // Zero Modem-Sleep latency!
+  ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 }
 
 extern "C" void app_main(void) {
@@ -306,9 +381,9 @@ extern "C" void app_main(void) {
   init_wifi_ap_low_latency();
   start_http_server();
 
-  // Core 1: Hard real-time 500 Hz flight control (highest app priority)
+  // Core 1: Hard real-time 500 Hz flight control driven by Core 1 hardware GPTimer ISR
   xTaskCreatePinnedToCore(ctrl_task, "ctrl500", 4096, nullptr, 22, nullptr, 1);
-  // Core 0: Async sensors + MAVLink v2 UDP for QGroundControl
+  // Core 0: Async sensors + MAVLink v2 UDP + Web Debug Console
   xTaskCreatePinnedToCore(sensor_task, "sens100", 4096, nullptr, 8, nullptr, 0);
   xTaskCreatePinnedToCore(wifi_mavlink_task, "mav_qgc", 4096, nullptr, 5, nullptr, 0);
 }
