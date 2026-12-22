@@ -86,58 +86,64 @@ public:
   }
 
 private:
-  spi_device_handle_t imu_dev_ = nullptr;
+  i2c_master_bus_handle_t imu_i2c_bus_ = nullptr;
+  i2c_master_dev_handle_t imu_i2c_dev_ = nullptr;
   spi_device_handle_t flow_dev_ = nullptr;
   i2c_master_bus_handle_t i2c_bus_ = nullptr;
   i2c_master_dev_handle_t tof_dev_ = nullptr;
   adc_oneshot_unit_handle_t adc_ = nullptr;
 
   bool imuWriteReg(uint8_t reg, uint8_t val) {
-    uint8_t tx[2] = {(uint8_t)(reg & 0x7F), val};
-    spi_transaction_t t = {};
-    t.length = 16;
-    t.tx_buffer = tx;
-    return spi_device_polling_transmit(imu_dev_, &t) == ESP_OK;
+    uint8_t tx[2] = {reg, val};
+    return i2c_master_transmit(imu_i2c_dev_, tx, 2, 5) == ESP_OK;
   }
 
   bool imuReadRegs(uint8_t reg, uint8_t* out, size_t len) {
-    spi_transaction_t t = {};
-    t.cmd = (uint8_t)(reg | 0x80);
-    t.rxlength = len * 8;
-    t.rx_buffer = out;
-    return spi_device_polling_transmit(imu_dev_, &t) == ESP_OK;
+    return i2c_master_transmit_receive(imu_i2c_dev_, &reg, 1, out, len, 5) == ESP_OK;
   }
 
   void initImu() {
+    // Power-cycle QMI8658 with CS=HIGH FIRST so it cleanly boots into I2C mode (matching R7i board!)
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_MODE_OUTPUT);
+    gpio_set_drive_capability((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_DRIVE_CAP_3);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
+    vTaskDelay(pdMS_TO_TICKS(60));
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 1);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    vTaskDelay(pdMS_TO_TICKS(80));
 
-    spi_bus_config_t bus = {};
-    bus.mosi_io_num = r7i::PIN_IMU_SDIO;
-    bus.miso_io_num = -1;
-    bus.sclk_io_num = r7i::PIN_IMU_SCK;
-    bus.quadwp_io_num = -1;
-    bus.quadhd_io_num = -1;
-    if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return;
+    i2c_master_bus_config_t bcfg = {};
+    bcfg.i2c_port = I2C_NUM_1;
+    bcfg.sda_io_num = (gpio_num_t)r7i::PIN_IMU_SDIO;
+    bcfg.scl_io_num = (gpio_num_t)r7i::PIN_IMU_SCK;
+    bcfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    bcfg.glitch_ignore_cnt = 7;
+    bcfg.flags.enable_internal_pullup = true;
+    if (i2c_new_master_bus(&bcfg, &imu_i2c_bus_) != ESP_OK) return;
 
-    spi_device_interface_config_t dev = {};
-    dev.command_bits = 8;
-    dev.mode = 3;
-    dev.clock_speed_hz = 8000000;
-    dev.spics_io_num = r7i::PIN_IMU_CS;
-    dev.queue_size = 2;
-    dev.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
-    if (spi_bus_add_device(SPI2_HOST, &dev, &imu_dev_) != ESP_OK) return;
-
-    uint8_t who = 0;
-    imuWriteReg(0x02, 0xC0); // 3-wire SPI + auto-inc
-    if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
-      imuWriteReg(0x03, 0x23); // Acc 8g, 1kHz
-      imuWriteReg(0x04, 0x53); // Gyro 512dps, 1kHz
-      imuWriteReg(0x06, 0x77); // LPF
-      imuWriteReg(0x08, 0x03); // Enable Acc + Gyro
-      imu_ok = true;
+    const uint8_t addrs[2] = {0x6B, 0x6A};
+    for (int k = 0; k < 2; ++k) {
+      uint8_t addr = addrs[k];
+      i2c_device_config_t dcfg = {};
+      dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+      dcfg.device_address = addr;
+      dcfg.scl_speed_hz = 1000000; // 1 MHz Fast-Mode Plus: cuts 12B IMU read from ~400us to ~130us!
+      if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
+        uint8_t who = 0;
+        if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
+          imuWriteReg(0x02, 0x40); // Auto-inc
+          imuWriteReg(0x03, 0x23); // Acc 8g, 1kHz
+          imuWriteReg(0x04, 0x53); // Gyro 512dps, 1kHz
+          imuWriteReg(0x06, 0x77); // LPF
+          imuWriteReg(0x08, 0x03); // Enable Acc + Gyro
+          imu_ok = true;
+          return;
+        }
+        i2c_master_bus_rm_device(imu_i2c_dev_);
+        imu_i2c_dev_ = nullptr;
+      }
     }
   }
 

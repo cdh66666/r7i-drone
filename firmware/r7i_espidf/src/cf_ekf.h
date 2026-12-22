@@ -58,12 +58,15 @@ public:
     s.gy_bias -= 0.0005f * ep * dt;
 
     // World-frame horizontal acceleration prediction (tilt projection)
-    float ax_w =  G * sinf(s.pitch);
-    float ay_w = -G * sinf(s.roll);
-    s.vx += ax_w * dt;
-    s.vy += ay_w * dt;
-    s.px += s.vx * dt;
-    s.py += s.vy * dt;
+    // Continuous altitude weight w_air in [0, 1] (no hard switch!): smoothly damps ground drift when pz ~ 0
+    float w_air = fmaxf(0.0f, fminf(1.0f, (s.pz - 0.03f) / 0.08f));
+    float ax_w =  G * sinf(s.pitch) * w_air;
+    float ay_w = -G * sinf(s.roll)  * w_air;
+    float damp = 1.0f - (1.0f - w_air) * 4.0f * dt;
+    s.vx = (s.vx + ax_w * dt) * damp;
+    s.vy = (s.vy + ay_w * dt) * damp;
+    s.px = (s.px + s.vx * dt) * damp;
+    s.py = (s.py + s.vy * dt) * damp;
   }
 
   // Crazyflie mm_flow.c physical optical flow update (continuous Huber weight)
