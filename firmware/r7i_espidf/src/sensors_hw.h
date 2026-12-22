@@ -1,0 +1,196 @@
+#pragma once
+#include <stdint.h>
+#include <string.h>
+#include "driver/spi_master.h"
+#include "driver/i2c_master.h"
+#include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "r7i_pins.h"
+
+// Native ESP-IDF 6.x Hardware Peripheral Drivers for R7i v26b:
+// - QMI8658A IMU: Hardware SPI2 (3-wire half-duplex, 8 MHz)
+// - PMW3901 Flow: Hardware SPI3 (4-wire full-duplex, 2 MHz)
+// - VL53L1X ToF:  Hardware I2C0 (400 kHz)
+// - VBAT:         Hardware ADC1_CH1 (GPIO2)
+class SensorsHw {
+public:
+  bool imu_ok = false;
+  bool flow_ok = false;
+  bool tof_ok = false;
+
+  bool initAll() {
+    initImu();
+    initFlow();
+    initTof();
+    initVbat();
+    return imu_ok;
+  }
+
+  bool readImu(float a_g[3], float g_rps[3]) {
+    if (!imu_ok) return false;
+    uint8_t b[12] = {};
+    if (!imuReadRegs(0x35, b, 12)) return false;
+    int16_t ax = (int16_t)((uint16_t)b[1] << 8 | b[0]);
+    int16_t ay = (int16_t)((uint16_t)b[3] << 8 | b[2]);
+    int16_t az = (int16_t)((uint16_t)b[5] << 8 | b[4]);
+    int16_t gx = (int16_t)((uint16_t)b[7] << 8 | b[6]);
+    int16_t gy = (int16_t)((uint16_t)b[9] << 8 | b[8]);
+    int16_t gz = (int16_t)((uint16_t)b[11] << 8 | b[10]);
+
+    // R7i bottom-mount sign convention
+    a_g[0] = -(float)ax / 4096.0f;
+    a_g[1] =  (float)ay / 4096.0f;
+    a_g[2] = -(float)az / 4096.0f;
+    constexpr float DPS_TO_RPS = 3.14159265f / 180.0f;
+    g_rps[0] = (-(float)gx / 64.0f) * DPS_TO_RPS;
+    g_rps[1] = ( (float)gy / 64.0f) * DPS_TO_RPS;
+    g_rps[2] = (-(float)gz / 64.0f) * DPS_TO_RPS;
+    return true;
+  }
+
+  bool readFlow(int16_t& dx, int16_t& dy, uint8_t& squal) {
+    if (!flow_ok) return false;
+    uint8_t tx[13] = {0x16}; // Motion_Burst
+    uint8_t rx[13] = {};
+    spi_transaction_t t = {};
+    t.length = 13 * 8;
+    t.tx_buffer = tx;
+    t.rx_buffer = rx;
+    if (spi_device_polling_transmit(flow_dev_, &t) != ESP_OK) return false;
+    if ((rx[1] & 0x80) == 0) return false;
+    dx = (int16_t)((uint16_t)rx[4] << 8 | rx[3]);
+    dy = (int16_t)((uint16_t)rx[6] << 8 | rx[5]);
+    squal = rx[7];
+    return true;
+  }
+
+  bool readTof(float& range_m) {
+    if (!tof_ok) return false;
+    uint8_t reg[2] = {0x00, 0x96}; // RESULT__FINAL_CROSSTALK_CORRECTED_RANGE_MM_SD0
+    uint8_t buf[2] = {};
+    if (i2c_master_transmit_receive(tof_dev_, reg, 2, buf, 2, 10) != ESP_OK) return false;
+    uint16_t mm = (uint16_t)((uint16_t)buf[0] << 8 | buf[1]);
+    if (mm < 10 || mm > 4000) return false;
+    range_m = mm * 0.001f;
+    return true;
+  }
+
+  float readVbat() {
+    if (!adc_) return 3.7f;
+    int raw = 0;
+    if (adc_oneshot_read(adc_, ADC_CHANNEL_1, &raw) != ESP_OK) return 3.7f;
+    // Approximate 12-bit 3.1V full-scale * 2.015 divider
+    return ((float)raw / 4095.0f) * 3.10f * 2.015f;
+  }
+
+private:
+  spi_device_handle_t imu_dev_ = nullptr;
+  spi_device_handle_t flow_dev_ = nullptr;
+  i2c_master_bus_handle_t i2c_bus_ = nullptr;
+  i2c_master_dev_handle_t tof_dev_ = nullptr;
+  adc_oneshot_unit_handle_t adc_ = nullptr;
+
+  bool imuWriteReg(uint8_t reg, uint8_t val) {
+    uint8_t tx[2] = {(uint8_t)(reg & 0x7F), val};
+    spi_transaction_t t = {};
+    t.length = 16;
+    t.tx_buffer = tx;
+    return spi_device_polling_transmit(imu_dev_, &t) == ESP_OK;
+  }
+
+  bool imuReadRegs(uint8_t reg, uint8_t* out, size_t len) {
+    spi_transaction_t t = {};
+    t.cmd = (uint8_t)(reg | 0x80);
+    t.rxlength = len * 8;
+    t.rx_buffer = out;
+    return spi_device_polling_transmit(imu_dev_, &t) == ESP_OK;
+  }
+
+  void initImu() {
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 1);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    spi_bus_config_t bus = {};
+    bus.mosi_io_num = r7i::PIN_IMU_SDIO;
+    bus.miso_io_num = -1;
+    bus.sclk_io_num = r7i::PIN_IMU_SCK;
+    bus.quadwp_io_num = -1;
+    bus.quadhd_io_num = -1;
+    if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return;
+
+    spi_device_interface_config_t dev = {};
+    dev.command_bits = 8;
+    dev.mode = 3;
+    dev.clock_speed_hz = 8000000;
+    dev.spics_io_num = r7i::PIN_IMU_CS;
+    dev.queue_size = 2;
+    dev.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
+    if (spi_bus_add_device(SPI2_HOST, &dev, &imu_dev_) != ESP_OK) return;
+
+    uint8_t who = 0;
+    imuWriteReg(0x02, 0xC0); // 3-wire SPI + auto-inc
+    if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
+      imuWriteReg(0x03, 0x23); // Acc 8g, 1kHz
+      imuWriteReg(0x04, 0x53); // Gyro 512dps, 1kHz
+      imuWriteReg(0x06, 0x77); // LPF
+      imuWriteReg(0x08, 0x03); // Enable Acc + Gyro
+      imu_ok = true;
+    }
+  }
+
+  void initFlow() {
+    spi_bus_config_t bus = {};
+    bus.mosi_io_num = r7i::PIN_FLOW_MOSI;
+    bus.miso_io_num = r7i::PIN_FLOW_MISO;
+    bus.sclk_io_num = r7i::PIN_FLOW_SCK;
+    bus.quadwp_io_num = -1;
+    bus.quadhd_io_num = -1;
+    if (spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return;
+
+    spi_device_interface_config_t dev = {};
+    dev.mode = 3;
+    dev.clock_speed_hz = 2000000;
+    dev.spics_io_num = r7i::PIN_FLOW_CS;
+    dev.queue_size = 2;
+    if (spi_bus_add_device(SPI3_HOST, &dev, &flow_dev_) != ESP_OK) return;
+
+    uint8_t tx[2] = {0x00, 0x00}, rx[2] = {};
+    spi_transaction_t t = {};
+    t.length = 16; t.tx_buffer = tx; t.rx_buffer = rx;
+    if (spi_device_polling_transmit(flow_dev_, &t) == ESP_OK && rx[1] == 0x49) {
+      flow_ok = true;
+    }
+  }
+
+  void initTof() {
+    i2c_master_bus_config_t bcfg = {};
+    bcfg.i2c_port = I2C_NUM_0;
+    bcfg.sda_io_num = (gpio_num_t)r7i::PIN_I2C_SDA;
+    bcfg.scl_io_num = (gpio_num_t)r7i::PIN_I2C_SCL;
+    bcfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    bcfg.glitch_ignore_cnt = 7;
+    bcfg.flags.enable_internal_pullup = true;
+    if (i2c_new_master_bus(&bcfg, &i2c_bus_) != ESP_OK) return;
+
+    i2c_device_config_t dcfg = {};
+    dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dcfg.device_address = 0x29;
+    dcfg.scl_speed_hz = 400000;
+    if (i2c_master_bus_add_device(i2c_bus_, &dcfg, &tof_dev_) == ESP_OK) {
+      tof_ok = true;
+    }
+  }
+
+  void initVbat() {
+    adc_oneshot_unit_init_cfg_t ucfg = {};
+    ucfg.unit_id = ADC_UNIT_1;
+    if (adc_oneshot_new_unit(&ucfg, &adc_) != ESP_OK) return;
+    adc_oneshot_chan_cfg_t ccfg = {};
+    ccfg.atten = ADC_ATTEN_DB_12;
+    ccfg.bitwidth = ADC_BITWIDTH_12;
+    adc_oneshot_config_channel(adc_, ADC_CHANNEL_1, &ccfg);
+  }
+};
