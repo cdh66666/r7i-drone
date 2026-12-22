@@ -143,9 +143,10 @@ static void ctrl_task(void* arg) {
   }
 }
 
-// Core 0 (PRO_CPU): 100 Hz Hardware SPI3 Flow + I2C0 ToF + ADC VBAT
+// Core 0 (PRO_CPU): Exact 100.0 Hz Hardware SPI3 Flow + 50.0 Hz I2C0 ToF + 10.0 Hz ADC VBAT (xTaskDelayUntil locked!)
 static void sensor_task(void* arg) {
   int64_t last_flow_us = esp_timer_get_time();
+  TickType_t last_wake = xTaskGetTickCount();
   uint32_t tick = 0;
   while (true) {
     int16_t dx = 0, dy = 0;
@@ -165,13 +166,14 @@ static void sensor_task(void* arg) {
       g_ekf.voltageFeedforward(0.0f, g_hw.readVbat());
     }
     tick++;
-    vTaskDelay(pdMS_TO_TICKS(10));
+    xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10)); // Exact 100.0 Hz Flow / 50.0 Hz ToF!
   }
 }
 
-// Core 0 (PRO_CPU): Low-Latency Wi-Fi AP (WIFI_PS_NONE) + MAVLink v2 UDP
+// Core 0 (PRO_CPU): Low-Latency Wi-Fi AP (WIFI_PS_NONE) + Exact 50 Hz MAVLink v2 UDP
 static void wifi_mavlink_task(void* arg) {
   g_mav.init(14550);
+  TickType_t mav_wake = xTaskGetTickCount();
   uint32_t tick = 0;
   int64_t t_rate = esp_timer_get_time();
   uint32_t c_imu = 0, c_flw = 0, c_tof = 0, c_mav = 0;
@@ -192,7 +194,7 @@ static void wifi_mavlink_task(void* arg) {
       t_rate = now_r;
     }
     tick++;
-    vTaskDelay(pdMS_TO_TICKS(20));
+    xTaskDelayUntil(&mav_wake, pdMS_TO_TICKS(20)); // Exact 50.0 Hz loop!
   }
 }
 
@@ -235,8 +237,8 @@ static esp_err_t cam_stream_handler(httpd_req_t* req) {
   int64_t t_fps = esp_timer_get_time();
   uint32_t f_cnt = 0;
   float prev_cx = 0.5f, prev_cy = 0.5f;
+  TickType_t cam_wake = xTaskGetTickCount();
   while (true) {
-    int64_t t_frame = esp_timer_get_time();
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
     g_camFrames = g_camFrames + 1u;
@@ -278,9 +280,8 @@ static esp_err_t cam_stream_handler(httpd_req_t* req) {
     if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
     esp_camera_fb_return(fb);
     if (res != ESP_OK) break;
-    // Pace MJPEG to 20 fps (50 ms) so LwIP TX ring NEVER starves HTTP /api/state or MAVLink UDP!
-    int64_t used_ms = (esp_timer_get_time() - t_frame) / 1000LL;
-    if (used_ms < 48) vTaskDelay(pdMS_TO_TICKS((uint32_t)(48 - used_ms)));
+    // Lock Camera + Onboard Vision + MJPEG to exact 20.0 fps (50 ms) via xTaskDelayUntil!
+    xTaskDelayUntil(&cam_wake, pdMS_TO_TICKS(50));
   }
   return ESP_OK;
 }
@@ -350,7 +351,7 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[512];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-i2c-final\",\"hz\":448,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-i2c-locked\",\"hz\":448,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
     "\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visE\":%.1f,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
