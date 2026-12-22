@@ -17,6 +17,8 @@
 class SensorsHw {
 public:
   bool imu_ok = false;
+  bool imu_is_spi = false;
+  uint8_t spi_who_dbg = 0;
   bool flow_ok = false;
   bool tof_ok = false;
 
@@ -55,7 +57,7 @@ public:
     t.tx_buffer = tx;
     t.rx_buffer = rx;
     if (spi_device_polling_transmit(flow_dev_, &t) != ESP_OK) return false;
-    if ((rx[1] & 0x80) == 0) return false;
+    if ((rx[1] & 0x80) == 0) { dx = 0; dy = 0; squal = rx[7]; return true; }
     dx = (int16_t)((uint16_t)rx[4] << 8 | rx[3]);
     dy = (int16_t)((uint16_t)rx[6] << 8 | rx[5]);
     squal = rx[7];
@@ -67,8 +69,11 @@ public:
     uint8_t reg[2] = {0x00, 0x96};
     uint8_t buf[2] = {};
     if (i2c_master_transmit_receive(tof_dev_, reg, 2, buf, 2, 10) != ESP_OK) return false;
+    // Clear VL53L1X interrupt (0x0086 = 0x01) so next ranging cycle proceeds smoothly
+    uint8_t clr[3] = {0x00, 0x86, 0x01};
+    i2c_master_transmit(tof_dev_, clr, 3, 5);
     uint16_t mm = (uint16_t)((uint16_t)buf[0] << 8 | buf[1]);
-    if (mm < 10 || mm > 4000) return false;
+    if (mm > 4000) return false;
     range_m = mm * 0.001f;
     return true;
   }
@@ -82,6 +87,7 @@ public:
   }
 
 private:
+  spi_device_handle_t imu_spi_dev_ = nullptr;
   i2c_master_bus_handle_t imu_i2c_bus_ = nullptr;
   i2c_master_dev_handle_t imu_i2c_dev_ = nullptr;
   i2c_master_bus_handle_t tof_i2c_bus_ = nullptr;
@@ -90,15 +96,31 @@ private:
   adc_oneshot_unit_handle_t adc_ = nullptr;
 
   bool imuWriteReg(uint8_t reg, uint8_t val) {
+    if (imu_spi_dev_) {
+      spi_transaction_t t = {};
+      t.cmd = (uint8_t)(reg & 0x7F);
+      t.length = 8;
+      t.flags = SPI_TRANS_USE_TXDATA;
+      t.tx_data[0] = val;
+      return spi_device_polling_transmit(imu_spi_dev_, &t) == ESP_OK;
+    }
     uint8_t tx[2] = {reg, val};
     return i2c_master_transmit(imu_i2c_dev_, tx, 2, 5) == ESP_OK;
   }
 
   bool imuReadRegs(uint8_t reg, uint8_t* out, size_t len) {
+    if (imu_spi_dev_) {
+      spi_transaction_t t = {};
+      t.cmd = (uint8_t)(reg | 0x80);
+      t.rxlength = len * 8;
+      t.rx_buffer = out;
+      return spi_device_polling_transmit(imu_spi_dev_, &t) == ESP_OK;
+    }
     return i2c_master_transmit_receive(imu_i2c_dev_, &reg, 1, out, len, 5) == ESP_OK;
   }
 
   void initImu() {
+    // Clean I2C1 + GPIO46 DRDY init (1127 R7i board verified)
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_MODE_OUTPUT);
     gpio_set_drive_capability((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_DRIVE_CAP_3);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
@@ -123,15 +145,15 @@ private:
       i2c_device_config_t dcfg = {};
       dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
       dcfg.device_address = addrs[k];
-      dcfg.scl_speed_hz = 1000000; // 1 MHz Fast-Mode Plus
+      dcfg.scl_speed_hz = 800000;
       if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
         uint8_t who = 0;
         if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
-          imuWriteReg(0x02, 0x40);
-          imuWriteReg(0x03, 0x23);
-          imuWriteReg(0x04, 0x53);
-          imuWriteReg(0x06, 0x11);
-          imuWriteReg(0x08, 0x03);
+          imuWriteReg(0x02, 0x50); // ADDR_AI=1 (bit6) + INT2_EN=1 (bit4 -> GPIO46 hardware DRDY!)
+          imuWriteReg(0x03, 0x24); // Accel 500 Hz ODR, ±8g
+          imuWriteReg(0x04, 0x54); // Gyro 500 Hz ODR, ±512 dps
+          imuWriteReg(0x06, 0x11); // LPF
+          imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
           imu_ok = true;
           return;
         }
@@ -182,7 +204,19 @@ private:
     dcfg.device_address = 0x29;
     dcfg.scl_speed_hz = 400000;
     if (i2c_master_bus_add_device(tof_i2c_bus_, &dcfg, &tof_dev_) == ESP_OK) {
-      tof_ok = true;
+      // Standard ST VL53L1X ULD 91-byte default config (0x002D..0x0087) -> 50 Hz continuous ranging!
+      static const uint8_t vl53_cfg[93] = {
+        0x00, 0x2D,
+        0x00,0x00,0x00,0x01,0x02,0x00,0x02,0x08,0x00,0x08,0x10,0x01,0x01,0x00,0x00,0x00,
+        0x00,0xff,0x00,0x0F,0x00,0x00,0x00,0x00,0x00,0x20,0x0b,0x00,0x00,0x02,0x0a,0x21,
+        0x00,0x00,0x05,0x00,0x00,0x00,0x00,0xc8,0x00,0x00,0x38,0xff,0x01,0x00,0x08,0x00,
+        0x00,0x01,0xcc,0x0f,0x01,0xf1,0x0d,0x01,0x68,0x00,0x80,0x08,0xb8,0x00,0x00,0x00,
+        0x00,0x0f,0x89,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x0f,0x0d,0x0e,0x0e,0x00,
+        0x00,0x02,0xc7,0xff,0x9B,0x00,0x00,0x00,0x01,0x00,0x40
+      };
+      if (i2c_master_transmit(tof_dev_, vl53_cfg, sizeof(vl53_cfg), 20) == ESP_OK) {
+        tof_ok = true;
+      }
     }
   }
 
