@@ -76,7 +76,7 @@ static void ctrl_task(void* arg) {
 
   gptimer_alarm_config_t acfg = {};
   acfg.reload_count = 0;
-  acfg.alarm_count = 2000; // Exact 2000 us hardware period!
+  acfg.alarm_count = 1000; // Exact 1000 us (1000 Hz!) hardware GPTimer period!
   acfg.flags.auto_reload_on_alarm = true;
   ESP_ERROR_CHECK(gptimer_set_alarm_action(gpt, &acfg));
   ESP_ERROR_CHECK(gptimer_start(gpt));
@@ -120,10 +120,10 @@ static void ctrl_task(void* arg) {
       if (dt_us > g_dtMaxUs) g_dtMaxUs = dt_us;
       if (dt_us < g_dtMinUs) g_dtMinUs = dt_us;
       if (ex_us > g_execMaxUs) g_execMaxUs = ex_us;
-      if (dt_us > 2050u) g_lateCnt = g_lateCnt + 1u;
+      if (dt_us > 1050u) g_lateCnt = g_lateCnt + 1u;
     }
 
-    if ((loop_cnt % 10) == 0) {
+    if ((loop_cnt % 20) == 0) { // 50 Hz blackbox @ 1000 Hz loop
       int idx = g_bbHead;
       g_bb[idx].ms = now_ms;
       g_bb[idx].dtUs = (uint16_t)(dt_us > 65535u ? 65535u : dt_us);
@@ -266,7 +266,7 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[384];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-rc6-cam\",\"hz\":500,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-rc7-1khz\",\"hz\":1000,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"late\":%lu,\"camOk\":%d,\"camFrames\":%lu,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"rpm\":[0,0,0,0]}",

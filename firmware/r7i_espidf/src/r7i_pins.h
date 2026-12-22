@@ -28,7 +28,7 @@ namespace r7i {
   static constexpr int PIN_PGOOD = 43;
   static constexpr int PIN_LED   = 45;
 
-  // Control loop
-  static constexpr uint32_t CTRL_HZ = 500;
-  static constexpr float    CTRL_DT = 1.0f / 500.0f;
+  // Control loop: 1000 Hz (1000 us hard real-time Core 1 GPTimer)
+  static constexpr uint32_t CTRL_HZ = 1000;
+  static constexpr float    CTRL_DT = 1.0f / 1000.0f;
 }
