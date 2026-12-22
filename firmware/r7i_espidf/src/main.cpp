@@ -13,6 +13,7 @@
 #include "nvs_flash.h"
 #include "driver/gpio.h"
 #include "driver/gptimer.h"
+#include "esp_camera.h"
 
 #include "r7i_pins.h"
 #include "dshot_rmt.h"
@@ -181,6 +182,42 @@ static void wifi_mavlink_task(void* arg) {
   }
 }
 
+static volatile bool g_camOk = false;
+static volatile uint32_t g_camFrames = 0;
+
+static void init_camera_core0() {
+  camera_config_t c = {};
+  c.pin_pwdn = -1; c.pin_reset = -1;
+  c.pin_xclk = 11;
+  c.pin_sccb_sda = 40; c.pin_sccb_scl = 41;
+  c.sccb_i2c_port = 0; // Use I2C0 (pins 40/41) so I2C1 stays 100% dedicated to QMI8658A IMU!
+  c.pin_d7 = 10; c.pin_d6 = 12; c.pin_d5 = 13; c.pin_d4 = 21;
+  c.pin_d3 = 48; c.pin_d2 = 39; c.pin_d1 = 38; c.pin_d0 = 47;
+  c.pin_vsync = 3; c.pin_href = 9; c.pin_pclk = 14;
+  c.xclk_freq_hz = 20000000;
+  c.ledc_timer = LEDC_TIMER_0;
+  c.ledc_channel = LEDC_CHANNEL_0;
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size = FRAMESIZE_QVGA;
+  c.jpeg_quality = 14;
+  c.fb_count = 2;
+  c.fb_location = CAMERA_FB_IN_PSRAM;
+  c.grab_mode = CAMERA_GRAB_LATEST;
+  g_camOk = (esp_camera_init(&c) == ESP_OK);
+}
+
+static esp_err_t cam_jpg_handler(httpd_req_t* req) {
+  if (!g_camOk) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "cam off");
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "fb fail");
+  g_camFrames = g_camFrames + 1u;
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  esp_err_t res = httpd_resp_send(req, (const char*)fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+  return res;
+}
+
 // Built-in Web Debug Console at http://192.168.4.1/ (zero external deps, Core 0)
 static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>R7i 原生 ESP-IDF 6.0.1 实时调试台</title>
 <style>body{margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;padding:16px}h1{font-size:18px;margin:0 0 12px;color:#38bdf8}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}.card{background:#131c31;border:1px solid #263450;border-radius:10px;padding:12px}.lbl{font-size:12px;color:#94a3b8}.val{font-size:20px;font-weight:700;margin-top:4px}canvas{width:100%;height:180px;background:#070b14;border:1px solid #263450;border-radius:8px;display:block}button{background:#ef4444;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;margin-right:8px}</style></head>
@@ -195,8 +232,9 @@ static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html><html lang="zh-CN"><head>
   <div class="card"><div class="lbl">电池电压 / 传感器</div><div class="val" id="vb">-</div></div>
 </div>
 <div style="margin-bottom:12px"><button onclick="fetch('/api/stop',{method:'POST'})">🛑 急停上锁</button><button style="background:#38bdf8;color:#04111d" onclick="fetch('/api/resetstats',{method:'POST'})">🔄 重置抖动统计</button></div>
-<canvas id="cv"></canvas>
+<div style="display:grid;grid-template-columns:1fr 340px;gap:12px;align-items:start"><canvas id="cv"></canvas><img id="cam" style="width:100%;border-radius:8px;border:1px solid #263450;background:#070b14" src="/api/cam/jpg"></div>
 <script>
+setInterval(()=>{document.getElementById('cam').src='/api/cam/jpg?t='+Date.now();},250);
 const hist=[];const cv=document.getElementById('cv');
 function draw(){const w=cv.clientWidth||600,h=180;cv.width=w;cv.height=h;const c=cv.getContext('2d');c.clearRect(0,0,w,h);
 c.strokeStyle='#22c55e55';c.beginPath();c.moveTo(0,h/2);c.lineTo(w,h/2);c.stroke();
@@ -228,12 +266,13 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[384];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-rc5-gptimer\",\"hz\":500,\"minUs\":%lu,\"maxUs\":%lu,"
-    "\"execUs\":%lu,\"execMaxUs\":%lu,\"late\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-rc6-cam\",\"hz\":500,\"minUs\":%lu,\"maxUs\":%lu,"
+    "\"execUs\":%lu,\"execMaxUs\":%lu,\"late\":%lu,\"camOk\":%d,\"camFrames\":%lu,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"rpm\":[0,0,0,0]}",
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (unsigned long)g_lateCnt,
+    g_camOk ? 1 : 0, (unsigned long)g_camFrames,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
@@ -331,6 +370,7 @@ static void start_http_server() {
     httpd_uri_t u5 = {"/api/stop", HTTP_POST, stop_post_handler, nullptr};
     httpd_uri_t u6 = {"/api/ota", HTTP_POST, ota_post_handler, nullptr};
     httpd_uri_t u7 = {"/api/resetstats", HTTP_POST, resetstats_post_handler, nullptr};
+    httpd_uri_t u8 = {"/api/cam/jpg", HTTP_GET, cam_jpg_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -339,6 +379,7 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u5);
     httpd_register_uri_handler(srv, &u6);
     httpd_register_uri_handler(srv, &u7);
+    httpd_register_uri_handler(srv, &u8);
   }
 }
 
@@ -375,11 +416,13 @@ extern "C" void app_main(void) {
   gpio_set_direction((gpio_num_t)r7i::PIN_LED, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t)r7i::PIN_LED, 1);
 
-  g_dshot.init();
-  g_hw.initAll();
-  g_ekf.reset();
   init_wifi_ap_low_latency();
   start_http_server();
+
+  g_dshot.init();
+  init_camera_core0(); // Init OV2640 GDMA + I2C0 (pins 40/41)
+  g_hw.initAll();      // Init QMI8658A on I2C1 (pins 1/42), PMW3901 on SPI3, VL53L1X sharing I2C0
+  g_ekf.reset();
 
   // Core 1: Hard real-time 500 Hz flight control driven by Core 1 hardware GPTimer ISR
   xTaskCreatePinnedToCore(ctrl_task, "ctrl500", 4096, nullptr, 22, nullptr, 1);
