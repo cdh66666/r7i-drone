@@ -77,8 +77,8 @@ struct PilotPacket;
 #include "navigation12.h"
 #include "contact10.h"
 #include "vision16.h"
-#define FW_VER "r7i-v12.40-rc34-hwrmt"
-#define ENABLE_CAM_VISION 0  // Pure extreme-hover build: disable OV2640 DMA/FPV/Vision16 so 500Hz loop has 0 late frames!
+#define FW_VER "r7i-v12.40-rc34-hwrmt-cam"
+#define ENABLE_CAM_VISION 1  // Hardware RMT freed 535us/frame on Core 1 -> re-enable Core 0 OV2640 camera + Vision16!
 
 // ---------------------------------------------------------------- 硬件（R7 室内版主控板）
 static const char* AP_SSID = "R7i-G6-6988";

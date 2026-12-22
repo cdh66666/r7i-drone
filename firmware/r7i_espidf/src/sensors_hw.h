@@ -17,6 +17,8 @@
 class SensorsHw {
 public:
   bool imu_ok = false;
+  bool imu_is_spi = false;
+  uint8_t spi_who_dbg = 0;
   bool flow_ok = false;
   bool tof_ok = false;
 
@@ -82,6 +84,7 @@ public:
   }
 
 private:
+  spi_device_handle_t imu_spi_dev_ = nullptr;
   i2c_master_bus_handle_t imu_i2c_bus_ = nullptr;
   i2c_master_dev_handle_t imu_i2c_dev_ = nullptr;
   i2c_master_bus_handle_t tof_i2c_bus_ = nullptr;
@@ -90,19 +93,91 @@ private:
   adc_oneshot_unit_handle_t adc_ = nullptr;
 
   bool imuWriteReg(uint8_t reg, uint8_t val) {
+    if (imu_spi_dev_) {
+      spi_transaction_t t = {};
+      t.cmd = (uint8_t)(reg & 0x7F);
+      t.length = 8;
+      t.flags = SPI_TRANS_USE_TXDATA;
+      t.tx_data[0] = val;
+      return spi_device_polling_transmit(imu_spi_dev_, &t) == ESP_OK;
+    }
     uint8_t tx[2] = {reg, val};
     return i2c_master_transmit(imu_i2c_dev_, tx, 2, 5) == ESP_OK;
   }
 
   bool imuReadRegs(uint8_t reg, uint8_t* out, size_t len) {
+    if (imu_spi_dev_) {
+      spi_transaction_t t = {};
+      t.cmd = (uint8_t)(reg | 0x80);
+      t.rxlength = len * 8;
+      t.rx_buffer = out;
+      return spi_device_polling_transmit(imu_spi_dev_, &t) == ESP_OK;
+    }
     return i2c_master_transmit_receive(imu_i2c_dev_, &reg, 1, out, len, 5) == ESP_OK;
   }
 
   void initImu() {
+    // Exact R7i cold-reset sequence (zero back-feeding through CS/SCK/SDIO!)
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_MODE_OUTPUT);
     gpio_set_drive_capability((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_DRIVE_CAP_3);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
+    const int imu_pins[3] = {r7i::PIN_IMU_CS, r7i::PIN_IMU_SCK, r7i::PIN_IMU_SDIO};
+    for (int i = 0; i < 3; ++i) {
+      gpio_set_direction((gpio_num_t)imu_pins[i], GPIO_MODE_OUTPUT);
+      gpio_set_level((gpio_num_t)imu_pins[i], 0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(60));
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_INPUT); // Rise with R22 10k pull-up
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 1);
+    vTaskDelay(pdMS_TO_TICKS(2));
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    // Try 2 MHz Hardware 3-Wire Half-Duplex SPI2 (Mode 3 then Mode 0) and record raw WHO_AM_I!
+    spi_bus_config_t sbus = {};
+    sbus.mosi_io_num = r7i::PIN_IMU_SDIO;
+    sbus.miso_io_num = -1;
+    sbus.sclk_io_num = r7i::PIN_IMU_SCK;
+    sbus.quadwp_io_num = -1;
+    sbus.quadhd_io_num = -1;
+    if (spi_bus_initialize(SPI2_HOST, &sbus, SPI_DMA_DISABLED) == ESP_OK) {
+      const uint8_t modes[2] = {3, 0};
+      for (int mi = 0; mi < 2; ++mi) {
+        spi_device_interface_config_t sdev = {};
+        sdev.command_bits = 8;
+        sdev.mode = modes[mi];
+        sdev.clock_speed_hz = 2000000;
+        sdev.spics_io_num = r7i::PIN_IMU_CS;
+        sdev.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
+        sdev.queue_size = 1;
+        if (spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_) == ESP_OK) {
+          for (int k = 0; k < 4; ++k) {
+            imuWriteReg(0x02, 0xD0); // SIM=1 (3-wire SPI), ADDR_AI=1, INT2_EN=1 -> 0xD0 (wait: bit7=0x80|0x40|0x10=0xD0!)
+            uint8_t who = 0;
+            imuReadRegs(0x00, &who, 1);
+            spi_who_dbg = who;
+            if (who == 0x05) {
+              imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
+              imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
+              imuWriteReg(0x06, 0x11); // LPF
+              imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
+              imu_ok = true;
+              imu_is_spi = true;
+              return;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+          }
+          spi_bus_remove_device(imu_spi_dev_);
+          imu_spi_dev_ = nullptr;
+        }
+      }
+      spi_bus_free(SPI2_HOST);
+    }
+
+    // Fallback to I2C1 if hardware-strapped to I2C only
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
     vTaskDelay(pdMS_TO_TICKS(60));
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
@@ -123,15 +198,15 @@ private:
       i2c_device_config_t dcfg = {};
       dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
       dcfg.device_address = addrs[k];
-      dcfg.scl_speed_hz = 1000000; // 1 MHz Fast-Mode Plus
+      dcfg.scl_speed_hz = 800000;
       if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
         uint8_t who = 0;
         if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
-          imuWriteReg(0x02, 0x40);
-          imuWriteReg(0x03, 0x23);
-          imuWriteReg(0x04, 0x53);
-          imuWriteReg(0x06, 0x11);
-          imuWriteReg(0x08, 0x03);
+          imuWriteReg(0x02, 0x50); // ADDR_AI=1 (bit6) + INT2_EN=1 (bit4 -> GPIO46 hardware DRDY!)
+          imuWriteReg(0x03, 0x24); // Accel 500 Hz ODR, ±8g
+          imuWriteReg(0x04, 0x54); // Gyro 500 Hz ODR, ±512 dps
+          imuWriteReg(0x06, 0x11); // LPF
+          imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
           imu_ok = true;
           return;
         }

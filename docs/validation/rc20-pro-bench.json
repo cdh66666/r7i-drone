@@ -1,0 +1,29 @@
+{
+  "ver": "r7i-v12.40-rc20-pro",
+  "boot": 3971234753,
+  "vb_mv": 3684,
+  "get_root_x3_ms": [
+    385.3,
+    253.9,
+    364.8
+  ],
+  "get_root_bytes": 22730,
+  "ws_x20_ok": 20,
+  "ws_p50_ms": 0.3,
+  "ws_max_ms": 16.3,
+  "http_x20_ok": 20,
+  "http_fail": 0,
+  "http_p50_ms": 34.9,
+  "http_max_ms": 85.0,
+  "ctrl_hz": [
+    500,
+    501
+  ],
+  "ctrl_max_us": 2504,
+  "ctrl_late": 0,
+  "flow_ok_ratio": "20/20",
+  "blocks": {
+    "": 20
+  },
+  "safety_zero_motor": true
+}

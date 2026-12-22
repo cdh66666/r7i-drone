@@ -1,0 +1,24 @@
+{
+  "ver": "r7i-v12.40-rc22-pro",
+  "boot": 3939191719,
+  "vb_mv": 3600,
+  "concurrent_duration_s": 5.81,
+  "fpv_frames": 610,
+  "fpv_fps": 105.0,
+  "ws_ok": 50,
+  "ws_fail": 0,
+  "ws_p50_ms": 0.1,
+  "ws_p95_ms": 5.4,
+  "ws_max_ms": 84.4,
+  "http_ok": 20,
+  "http_fail": 0,
+  "http_p50_ms": 55.8,
+  "http_max_ms": 72.7,
+  "ctrl_hz": [
+    500,
+    500
+  ],
+  "ctrl_max_us": 3050,
+  "ctrl_late": 0,
+  "safety_zero_motor": true
+}
