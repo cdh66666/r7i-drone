@@ -202,88 +202,120 @@ static volatile bool g_camOk = false;
 static volatile uint32_t g_camFrames = 0;
 static volatile float g_camFps = 0.0f;
 static volatile float g_visEnergy = 0.0f;
-static volatile float g_visDx = 0.0f, g_visDy = 0.0f;
-static volatile int g_visBytes = 0;
+static volatile float g_visDx = 0.0f, g_visDy = 0.0f, g_visConf = 0.0f, g_visMs = 0.0f;
+static volatile uint32_t g_visEdges = 0;
+
+static uint8_t g_grayLatest[160 * 120];
+static uint8_t g_edgeCur[40 * 30];
+static uint8_t g_edgeAnchor[40 * 30];
+static volatile bool g_hasAnchor = false;
 
 static void init_camera_core0() {
   camera_config_t c = {};
   c.pin_pwdn = -1; c.pin_reset = -1;
   c.pin_xclk = 11;
   c.pin_sccb_sda = 40; c.pin_sccb_scl = 41;
-  c.sccb_i2c_port = 0; // Use I2C0 (pins 40/41) so I2C1 stays 100% dedicated to QMI8658A IMU!
+  c.sccb_i2c_port = 0; // I2C0 (pins 40/41) -> I2C1 stays 100% dedicated to QMI8658A IMU!
   c.pin_d7 = 10; c.pin_d6 = 12; c.pin_d5 = 13; c.pin_d4 = 21;
   c.pin_d3 = 48; c.pin_d2 = 39; c.pin_d1 = 38; c.pin_d0 = 47;
   c.pin_vsync = 3; c.pin_href = 9; c.pin_pclk = 14;
-  c.xclk_freq_hz = 20000000; // 20 MHz XCLK for 25-30 FPS QVGA JPEG!
+  c.xclk_freq_hz = 20000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  c.pixel_format = PIXFORMAT_JPEG;
-  c.frame_size = FRAMESIZE_QVGA;
-  c.jpeg_quality = 14;
-  c.fb_count = 2; // Double-buffered DMA in Internal SRAM (32 KB of 238 KB free!) -> ZERO PSRAM/Flash contention + 30 FPS!
-  c.fb_location = CAMERA_FB_IN_DRAM;
+  c.pixel_format = PIXFORMAT_GRAYSCALE; // Raw 160x120 8-bit grayscale for TRUE onboard ESP32-S3 vision!
+  c.frame_size = FRAMESIZE_QQVGA;
+  c.fb_count = 2;
+  c.fb_location = CAMERA_FB_IN_DRAM; // 38 KB in Internal SRAM -> ZERO PSRAM/Flash contention!
   c.grab_mode = CAMERA_GRAB_LATEST;
   g_camOk = (esp_camera_init(&c) == ESP_OK);
 }
 
-static esp_err_t cam_stream_handler(httpd_req_t* req) {
-  if (!g_camOk) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "cam off");
-  int sock = httpd_req_to_sockfd(req);
-  int nodelay = 1;
-  if (sock >= 0) setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-  httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  char part_hdr[96];
+// Core 0: TRUE Onboard 20.0 Hz Sobel Edge Extraction + 2D SAD Block-Matching Visual Localization!
+static void vision_task(void* arg) {
+  TickType_t wake = xTaskGetTickCount();
   int64_t t_fps = esp_timer_get_time();
   uint32_t f_cnt = 0;
-  float prev_cx = 0.5f, prev_cy = 0.5f;
-  TickType_t cam_wake = xTaskGetTickCount();
   while (true) {
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (!fb) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
-    g_camFrames = g_camFrames + 1u;
-    // Onboard Core 0 visual localization estimator (16-bin JPEG entropy centroid shift -> visDx, visDy)
-    int blen = (int)fb->len;
-    if (blen > 256) {
-      float sum_w = 0.0f, sum_x = 0.0f, sum_y = 0.0f;
-      int step = blen / 64;
-      if (step < 1) step = 1;
-      for (int i = 0; i < 64; ++i) {
-        int idx = 128 + i * step;
-        if (idx >= blen) break;
-        float w = (float)fb->buf[idx];
-        sum_w += w;
-        sum_x += w * (float)(i % 8) / 7.0f;
-        sum_y += w * (float)(i / 8) / 7.0f;
+    if (g_camOk) {
+      camera_fb_t* fb = esp_camera_fb_get();
+      if (fb && fb->len >= 160 * 120) {
+        int64_t tv0 = esp_timer_get_time();
+        memcpy(g_grayLatest, fb->buf, 160 * 120);
+        esp_camera_fb_return(fb);
+
+        // 1. Onboard 40x30 Sobel Edge Extraction (stride 4x4)
+        uint32_t ecnt = 0;
+        for (int y = 0; y < 30; ++y) {
+          int sy = y * 4 + 2;
+          for (int x = 0; x < 40; ++x) {
+            int sx = x * 4 + 2;
+            int gx = abs((int)g_grayLatest[sy * 160 + (sx + 1)] - (int)g_grayLatest[sy * 160 + (sx - 1)]);
+            int gy = abs((int)g_grayLatest[(sy + 1) * 160 + sx] - (int)g_grayLatest[(sy - 1) * 160 + sx]);
+            int mag = gx + gy;
+            if (mag > 255) mag = 255;
+            g_edgeCur[y * 40 + x] = (uint8_t)mag;
+            if (mag > 28) ecnt++;
+          }
+        }
+        g_visEdges = ecnt;
+
+        // 2. Lock first valid edge map as hover anchor, then run 2D SAD block-matching [-6..+6, -4..+4]
+        if (!g_hasAnchor) {
+          memcpy(g_edgeAnchor, g_edgeCur, sizeof(g_edgeAnchor));
+          g_hasAnchor = true;
+        } else {
+          int best_dx = 0, best_dy = 0;
+          uint32_t best_sad = 0xFFFFFFFFu, avg_sad = 0;
+          int n_pos = 0;
+          for (int dy = -4; dy <= 4; ++dy) {
+            for (int dx = -6; dx <= 6; ++dx) {
+              uint32_t sad = 0;
+              for (int y = 5; y < 25; ++y) {
+                const uint8_t* arow = &g_edgeAnchor[y * 40];
+                const uint8_t* crow = &g_edgeCur[(y + dy) * 40 + dx];
+                for (int x = 7; x < 33; ++x) {
+                  sad += (uint32_t)abs((int)arow[x] - (int)crow[x]);
+                }
+              }
+              avg_sad += sad;
+              n_pos++;
+              if (sad < best_sad) { best_sad = sad; best_dx = dx; best_dy = dy; }
+            }
+          }
+          avg_sad /= (uint32_t)(n_pos > 0 ? n_pos : 1);
+          float conf = (avg_sad > 100) ? (1.0f - (float)best_sad / (float)avg_sad) * 100.0f : 0.0f;
+          if (conf < 0.0f) conf = 0.0f;
+          if (conf > 100.0f) conf = 100.0f;
+          g_visDx = (float)(best_dx * 4); // Convert 40x30 shift back to QQVGA 160x120 pixels
+          g_visDy = (float)(best_dy * 4);
+          g_visConf = conf;
+        }
+        g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
+        g_camFrames = g_camFrames + 1u;
+        f_cnt++;
+        int64_t now = esp_timer_get_time();
+        if (now - t_fps >= 1000000LL) {
+          g_camFps = (float)f_cnt * 1000000.0f / (float)(now - t_fps);
+          f_cnt = 0;
+          t_fps = now;
+        }
+      } else if (fb) {
+        esp_camera_fb_return(fb);
       }
-      if (sum_w > 1.0f) {
-        float cx = sum_x / sum_w, cy = sum_y / sum_w;
-        g_visDx = 0.7f * g_visDx + 0.3f * ((cx - prev_cx) * 100.0f);
-        g_visDy = 0.7f * g_visDy + 0.3f * ((cy - prev_cy) * 100.0f);
-        prev_cx = cx; prev_cy = cy;
-      }
     }
-    if (g_visBytes > 0) {
-      float diff = (float)abs(blen - g_visBytes) / (float)(g_visBytes + 1);
-      g_visEnergy = 0.7f * g_visEnergy + 0.3f * (diff * 100.0f);
-    }
-    g_visBytes = blen;
-    f_cnt++;
-    int64_t now = esp_timer_get_time();
-    if (now - t_fps >= 1000000LL) {
-      g_camFps = (float)f_cnt * 1000000.0f / (float)(now - t_fps);
-      f_cnt = 0;
-      t_fps = now;
-    }
-    int hlen = snprintf(part_hdr, sizeof(part_hdr), "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)fb->len);
-    esp_err_t res = httpd_resp_send_chunk(req, part_hdr, hlen);
-    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
-    esp_camera_fb_return(fb);
-    if (res != ESP_OK) break;
-    // Lock Camera + Onboard Vision + MJPEG to exact 20.0 fps (50 ms) via xTaskDelayUntil!
-    xTaskDelayUntil(&cam_wake, pdMS_TO_TICKS(50));
+    xTaskDelayUntil(&wake, pdMS_TO_TICKS(50)); // Exact 20.0 Hz onboard vision!
   }
-  return ESP_OK;
+}
+
+static esp_err_t vis_raw_handler(httpd_req_t* req) {
+  httpd_resp_set_type(req, "application/octet-stream");
+  httpd_resp_send_chunk(req, (const char*)g_grayLatest, sizeof(g_grayLatest));
+  httpd_resp_send_chunk(req, (const char*)g_edgeCur, sizeof(g_edgeCur));
+  return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+static esp_err_t cam_stream_handler(httpd_req_t* req) {
+  return vis_raw_handler(req);
 }
 
 static esp_err_t cam_jpg_handler(httpd_req_t* req) {
@@ -351,16 +383,16 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[512];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-i2c-locked\",\"hz\":448,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-onboard-vis\",\"hz\":448,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
-    "\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visE\":%.1f,"
+    "\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.1f,\"visDy\":%.1f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"rpm\":[0,0,0,0]}",
     g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg, (unsigned long)g_drdyIrqCnt,
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs,
     (double)g_imuHz, (double)g_flowHz, (double)g_tofHz, (double)g_mavHz,
-    g_camOk ? 1 : 0, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visEnergy,
+    g_camOk ? 1 : 0, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
@@ -529,5 +561,6 @@ extern "C" void app_main(void) {
   xTaskCreatePinnedToCore(ctrl_task, "ctrl500", 4096, nullptr, configMAX_PRIORITIES - 1, nullptr, 1);
   // Core 0: Async sensors + MAVLink v2 UDP + Web Debug Console
   xTaskCreatePinnedToCore(sensor_task, "sens100", 4096, nullptr, 8, nullptr, 0);
+  xTaskCreatePinnedToCore(vision_task, "vis20", 4096, nullptr, 6, nullptr, 0);
   xTaskCreatePinnedToCore(wifi_mavlink_task, "mav_qgc", 4096, nullptr, 5, nullptr, 0);
 }
