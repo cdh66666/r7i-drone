@@ -259,11 +259,15 @@ static void vision_task(void* arg) {
         }
         g_visEdges = ecnt;
 
-        // 2. Lock first valid edge map as hover anchor, then run 2D SAD block-matching [-6..+6, -4..+4]
-        if (!g_hasAnchor) {
+        // 2. Wait 25 frames (~1.25s) for OV2640 AEC/AGC to converge before locking hover anchor!
+        if (g_camFrames < 25) {
+          g_visDx = 0.0f; g_visDy = 0.0f; g_visConf = 0.0f;
+        } else if (!g_hasAnchor) {
           memcpy(g_edgeAnchor, g_edgeCur, sizeof(g_edgeAnchor));
           g_hasAnchor = true;
+          g_visDx = 0.0f; g_visDy = 0.0f; g_visConf = 100.0f;
         } else {
+          uint32_t sad_grid[9][13];
           int best_dx = 0, best_dy = 0;
           uint32_t best_sad = 0xFFFFFFFFu, avg_sad = 0;
           int n_pos = 0;
@@ -277,17 +281,34 @@ static void vision_task(void* arg) {
                   sad += (uint32_t)abs((int)arow[x] - (int)crow[x]);
                 }
               }
+              sad_grid[dy + 4][dx + 6] = sad;
               avg_sad += sad;
               n_pos++;
               if (sad < best_sad) { best_sad = sad; best_dx = dx; best_dy = dy; }
             }
           }
+          // Parabolic sub-pixel interpolation around (best_dx, best_dy)
+          float sub_x = (float)best_dx, sub_y = (float)best_dy;
+          if (best_dx > -6 && best_dx < 6) {
+            float sL = (float)sad_grid[best_dy + 4][best_dx + 5];
+            float sC = (float)sad_grid[best_dy + 4][best_dx + 6];
+            float sR = (float)sad_grid[best_dy + 4][best_dx + 7];
+            float den = 2.0f * (sL - 2.0f * sC + sR);
+            if (fabsf(den) > 1.0f) sub_x += (sL - sR) / den;
+          }
+          if (best_dy > -4 && best_dy < 4) {
+            float sU = (float)sad_grid[best_dy + 3][best_dx + 6];
+            float sC = (float)sad_grid[best_dy + 4][best_dx + 6];
+            float sD = (float)sad_grid[best_dy + 5][best_dx + 6];
+            float den = 2.0f * (sU - 2.0f * sC + sD);
+            if (fabsf(den) > 1.0f) sub_y += (sU - sD) / den;
+          }
           avg_sad /= (uint32_t)(n_pos > 0 ? n_pos : 1);
           float conf = (avg_sad > 100) ? (1.0f - (float)best_sad / (float)avg_sad) * 100.0f : 0.0f;
           if (conf < 0.0f) conf = 0.0f;
           if (conf > 100.0f) conf = 100.0f;
-          g_visDx = (float)(best_dx * 4); // Convert 40x30 shift back to QQVGA 160x120 pixels
-          g_visDy = (float)(best_dy * 4);
+          g_visDx = sub_x * 4.0f;
+          g_visDy = sub_y * 4.0f;
           g_visConf = conf;
         }
         g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
@@ -383,7 +404,7 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[512];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-onboard-vis\",\"hz\":448,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-onboard-vis-v2\",\"hz\":448,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
     "\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.1f,\"visDy\":%.1f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
