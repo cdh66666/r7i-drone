@@ -146,33 +146,42 @@ private:
     sbus.quadhd_io_num = -1;
     sbus.max_transfer_sz = 32;
     if (spi_bus_initialize(SPI2_HOST, &sbus, SPI_DMA_DISABLED) == ESP_OK) {
-      spi_device_interface_config_t sdev = {};
-      sdev.command_bits = 8;
-      sdev.mode = 3;
-      sdev.clock_speed_hz = 8000000;
-      sdev.spics_io_num = r7i::PIN_IMU_CS;
-      sdev.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
-      sdev.queue_size = 2;
-      if (spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_) == ESP_OK) {
-        for (int k = 0; k < 10; ++k) {
-          imuWriteReg(0x02, 0xC0); // SIM=1 (3-wire SPI) + ADDR_AI=1
-          uint8_t who = 0;
-          imuReadRegs(0x00, &who, 1);
-          spi_who_dbg = who;
-          if (who == 0x05) {
-            imuWriteReg(0x02, 0xD0); // Enable INT2 DRDY on GPIO46!
-            imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
-            imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
-            imuWriteReg(0x06, 0x11); // LPF
-            imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
-            imu_ok = true;
-            imu_is_spi = true;
-            return;
+      const uint8_t modes[2] = {3, 0};
+      for (int m = 0; m < 2; ++m) {
+        spi_device_interface_config_t sdev = {};
+        sdev.command_bits = 8;
+        sdev.mode = modes[m];
+        sdev.clock_speed_hz = 1000000; // 1 MHz safe handshake first
+        sdev.spics_io_num = r7i::PIN_IMU_CS;
+        sdev.cs_ena_pretrans = 2;
+        sdev.cs_ena_posttrans = 2;
+        sdev.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
+        sdev.queue_size = 2;
+        if (spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_) == ESP_OK) {
+          for (int k = 0; k < 5; ++k) {
+            imuWriteReg(0x02, 0xC0); // SIM=1 (3-wire SPI) + ADDR_AI=1
+            uint8_t who = 0;
+            imuReadRegs(0x00, &who, 1);
+            spi_who_dbg = who;
+            if (who == 0x05) {
+              imuWriteReg(0x02, 0xD0); // Enable INT2 DRDY on GPIO46!
+              imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
+              imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
+              imuWriteReg(0x06, 0x11); // LPF
+              imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
+              // Upgrade SPI2 clock to 8 MHz now that handshake succeeded!
+              spi_bus_remove_device(imu_spi_dev_);
+              sdev.clock_speed_hz = 8000000;
+              spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_);
+              imu_ok = true;
+              imu_is_spi = true;
+              return;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
           }
-          vTaskDelay(pdMS_TO_TICKS(20));
+          spi_bus_remove_device(imu_spi_dev_);
+          imu_spi_dev_ = nullptr;
         }
-        spi_bus_remove_device(imu_spi_dev_);
-        imu_spi_dev_ = nullptr;
       }
       spi_bus_free(SPI2_HOST);
     }
@@ -200,7 +209,7 @@ private:
       i2c_device_config_t dcfg = {};
       dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
       dcfg.device_address = addrs[k];
-      dcfg.scl_speed_hz = 800000;
+      dcfg.scl_speed_hz = 400000;
       if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
         uint8_t who = 0;
         if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
