@@ -79,8 +79,26 @@ public:
     s.pitch += gy * dt;
     s.yaw   += gz * dt;
 
-    float acc_r = fast_atan2f(ay_g, az_g);
-    float acc_p = fast_atan2f(-ax_g, sqrtf(ay_g * ay_g + az_g * az_g));
+    // Exact rigid-body IMU lever-arm compensation from KiCad PCB (r = [-5.75, +2.00, 0] mm)
+    // a_cg = a_imu - (w x (w x r) + alpha x r) / G
+    constexpr float RX = -0.00575f, RY = 0.00200f;
+    float inv_dt = 1.0f / fmaxf(dt, 0.0005f);
+    alpha_x_ += 0.15f * ((gx - prev_g_x_) * inv_dt - alpha_x_);
+    alpha_y_ += 0.15f * ((gy - prev_g_y_) * inv_dt - alpha_y_);
+    alpha_z_ += 0.15f * ((gz - prev_g_z_) * inv_dt - alpha_z_);
+    prev_g_x_ = gx; prev_g_y_ = gy; prev_g_z_ = gz;
+    // w x r = (-gz*RY, gz*RX, gx*RY - gy*RX)
+    float wxr_x = -gz * RY, wxr_y = gz * RX, wxr_z = gx * RY - gy * RX;
+    // w x (w x r) + alpha x r
+    float corr_x = (gy * wxr_z - gz * wxr_y - alpha_z_ * RY) * (1.0f / G);
+    float corr_y = (gz * wxr_x - gx * wxr_z + alpha_z_ * RX) * (1.0f / G);
+    float corr_z = (gx * wxr_y - gy * wxr_x + alpha_x_ * RY - alpha_y_ * RX) * (1.0f / G);
+    float ax_cg = ax_g - corr_x;
+    float ay_cg = ay_g - corr_y;
+    float az_cg = az_g - corr_z;
+
+    float acc_r = fast_atan2f(ay_cg, az_cg);
+    float acc_p = fast_atan2f(-ax_cg, sqrtf(ay_cg * ay_cg + az_cg * az_cg));
     const float alpha_att = 0.004f; // ~2 Hz accel trust
     float er = acc_r - s.roll;
     float ep = acc_p - s.pitch;
@@ -204,4 +222,6 @@ public:
 private:
   float ivx_ = 0, ivy_ = 0, ir_ = 0, ip_ = 0;
   float prev_gx_ = 0, prev_gy_ = 0;
+  float prev_g_x_ = 0, prev_g_y_ = 0, prev_g_z_ = 0;
+  float alpha_x_ = 0, alpha_y_ = 0, alpha_z_ = 0;
 };
