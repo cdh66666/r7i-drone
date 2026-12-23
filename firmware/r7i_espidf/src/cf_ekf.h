@@ -39,7 +39,27 @@ public:
     prev_gx_ = prev_gy_ = 0.0f;
   }
 
-  // 500 Hz IMU Prediction (Core 1)
+  static inline float fast_atan2f(float y, float x) {
+    // Fast continuous polynomial atan2f (~0.005 rad max error, zero Flash libm call!)
+    float ax = fabsf(x), ay = fabsf(y);
+    float mn = ax < ay ? ax : ay;
+    float mx = ax > ay ? ax : ay;
+    if (mx < 1e-6f) return 0.0f;
+    float a = mn / mx;
+    float s = a * a;
+    float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+    if (ay > ax) r = 1.57079637f - r;
+    if (x < 0.0f) r = 3.14159274f - r;
+    return (y < 0.0f) ? -r : r;
+  }
+
+  static inline float fast_sinf(float x) {
+    // Valid for tilt angles [-pi/2, pi/2], 3-cycle Taylor polynomial
+    float x2 = x * x;
+    return x * (1.0f - x2 * (0.16666667f - x2 * 0.00833333f));
+  }
+
+  // 1000 Hz IMU Prediction (Core 1, zero slow libm calls!)
   void predictImu(float ax_g, float ay_g, float az_g, float gx_rps, float gy_rps, float gz_rps, float dt) {
     // Complementary attitude + online slow gyro bias tracking
     float gx = gx_rps - s.gx_bias;
@@ -48,8 +68,8 @@ public:
     s.pitch += gy * dt;
     s.yaw   += gz_rps * dt;
 
-    float acc_r = atan2f(ay_g, az_g);
-    float acc_p = atan2f(-ax_g, sqrtf(ay_g * ay_g + az_g * az_g));
+    float acc_r = fast_atan2f(ay_g, az_g);
+    float acc_p = fast_atan2f(-ax_g, sqrtf(ay_g * ay_g + az_g * az_g));
     const float alpha_att = 0.004f; // ~2 Hz accel trust
     float er = acc_r - s.roll;
     float ep = acc_p - s.pitch;
@@ -61,8 +81,8 @@ public:
     // World-frame horizontal acceleration prediction (tilt projection)
     // Continuous altitude weight w_air in [0, 1] (no hard switch!): smoothly damps ground drift when pz ~ 0
     float w_air = clampf((s.pz - 0.03f) / 0.08f, 0.0f, 1.0f);
-    float ax_w =  G * sinf(s.pitch) * w_air;
-    float ay_w = -G * sinf(s.roll)  * w_air;
+    float ax_w =  G * fast_sinf(s.pitch) * w_air;
+    float ay_w = -G * fast_sinf(s.roll)  * w_air;
     float damp = 1.0f - (1.0f - w_air) * 4.0f * dt;
     s.vx = (s.vx + ax_w * dt) * damp;
     s.vy = (s.vy + ay_w * dt) * damp;
