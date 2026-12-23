@@ -359,7 +359,7 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 }
 
 static esp_err_t state_get_handler(httpd_req_t* req) {
-  char buf[512];
+  char buf[640];
   int n = snprintf(buf, sizeof(buf),
     "{\"ver\":\"r7i-espidf-6.0.1-vio-spi2-ready\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"spiDiag\":[%u,%u,%u,%u],\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
@@ -622,6 +622,7 @@ static void init_wifi_ap_low_latency() {
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
   ESP_ERROR_CHECK(esp_wifi_start());
   ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+  esp_wifi_set_max_tx_power(80); // Max 20 dBm TX power for rock-solid telemetry & video!
 }
 
 extern "C" void app_main(void) {
