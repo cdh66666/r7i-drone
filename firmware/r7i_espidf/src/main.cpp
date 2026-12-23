@@ -263,6 +263,7 @@ static void vision_task(void* arg) {
         esp_camera_fb_return(fb);
 
         g_vio.processFrame(g_grayLatest, g_ekf.s.px, g_ekf.s.py, g_ekf.s.pz, g_yawDeg, g_armed);
+        g_ekf.updateVio(g_vio.visDx, g_vio.visDy, g_vio.visConf);
         g_visDx = g_vio.visDx;
         g_visDy = g_vio.visDy;
         g_visConf = g_vio.visConf;
