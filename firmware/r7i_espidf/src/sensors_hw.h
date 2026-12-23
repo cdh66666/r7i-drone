@@ -1,8 +1,15 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "esp_idf_version.h"
 #include "driver/spi_master.h"
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
 #include "driver/i2c_master.h"
+#define R7I_USE_I2C_NG 1
+#else
+#include "driver/i2c.h"
+#define R7I_USE_I2C_NG 0
+#endif
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
 #include "freertos/FreeRTOS.h"
@@ -65,13 +72,21 @@ public:
   }
 
   bool readTof(float& range_m) {
+#if R7I_USE_I2C_NG
     if (!tof_ok || !tof_dev_) return false;
     uint8_t reg[2] = {0x00, 0x96};
     uint8_t buf[2] = {};
     if (i2c_master_transmit_receive(tof_dev_, reg, 2, buf, 2, 10) != ESP_OK) return false;
-    // Clear VL53L1X interrupt (0x0086 = 0x01) so next ranging cycle proceeds smoothly
     uint8_t clr[3] = {0x00, 0x86, 0x01};
     i2c_master_transmit(tof_dev_, clr, 3, 5);
+#else
+    if (!tof_ok) return false;
+    uint8_t reg[2] = {0x00, 0x96};
+    uint8_t buf[2] = {};
+    if (i2c_master_write_read_device(I2C_NUM_0, 0x29, reg, 2, buf, 2, pdMS_TO_TICKS(10)) != ESP_OK) return false;
+    uint8_t clr[3] = {0x00, 0x86, 0x01};
+    i2c_master_write_to_device(I2C_NUM_0, 0x29, clr, 3, pdMS_TO_TICKS(5));
+#endif
     uint16_t mm = (uint16_t)((uint16_t)buf[0] << 8 | buf[1]);
     if (mm > 4000) return false;
     range_m = mm * 0.001f;
@@ -88,10 +103,14 @@ public:
 
 private:
   spi_device_handle_t imu_spi_dev_ = nullptr;
+#if R7I_USE_I2C_NG
   i2c_master_bus_handle_t imu_i2c_bus_ = nullptr;
   i2c_master_dev_handle_t imu_i2c_dev_ = nullptr;
   i2c_master_bus_handle_t tof_i2c_bus_ = nullptr;
   i2c_master_dev_handle_t tof_dev_ = nullptr;
+#else
+  uint8_t imu_i2c_addr_ = 0x6B;
+#endif
   spi_device_handle_t flow_dev_ = nullptr;
   adc_oneshot_unit_handle_t adc_ = nullptr;
 
@@ -105,7 +124,11 @@ private:
       return spi_device_polling_transmit(imu_spi_dev_, &t) == ESP_OK;
     }
     uint8_t tx[2] = {reg, val};
+#if R7I_USE_I2C_NG
     return i2c_master_transmit(imu_i2c_dev_, tx, 2, 5) == ESP_OK;
+#else
+    return i2c_master_write_to_device(I2C_NUM_1, imu_i2c_addr_, tx, 2, pdMS_TO_TICKS(5)) == ESP_OK;
+#endif
   }
 
   bool imuReadRegs(uint8_t reg, uint8_t* out, size_t len) {
@@ -116,11 +139,19 @@ private:
       t.rx_buffer = out;
       return spi_device_polling_transmit(imu_spi_dev_, &t) == ESP_OK;
     }
+#if R7I_USE_I2C_NG
     return i2c_master_transmit_receive(imu_i2c_dev_, &reg, 1, out, len, 5) == ESP_OK;
+#else
+    return i2c_master_write_read_device(I2C_NUM_1, imu_i2c_addr_, &reg, 1, out, len, pdMS_TO_TICKS(5)) == ESP_OK;
+#endif
   }
 
   void initImu() {
-    // 1. Try 8 MHz Hardware 3-Wire SPI2 first (auto-activates the moment IMU_CS Pin 12 is reflowed!)
+    // 1. Try 8 MHz Hardware 3-Wire SPI2 first (reset JTAG/UART IOMUX on GPIO42/44/8/1!)
+    gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_PWR);
+    gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_CS);
+    gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_SCK);
+    gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_SDIO);
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_MODE_OUTPUT);
     gpio_set_drive_capability((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_DRIVE_CAP_3);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
@@ -130,13 +161,56 @@ private:
       gpio_set_level((gpio_num_t)imu_pins[i], 0);
     }
     vTaskDelay(pdMS_TO_TICKS(60));
-    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_INPUT);
-    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 1);
-    vTaskDelay(pdMS_TO_TICKS(2));
-    gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
+    // Keep CS LOW during power-on so QMI8658A latches SPI mode (not I2C)!
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 1);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    // 0. Pure GPIO 50 kHz 3-wire SPI bit-bang probe (rules out ESP-IDF SPI_DEVICE_3WIRE quirks)
+    auto bb_write_byte = [&](uint8_t b) {
+      gpio_set_direction((gpio_num_t)r7i::PIN_IMU_SDIO, GPIO_MODE_OUTPUT);
+      for (int i = 7; i >= 0; --i) {
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 0);
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SDIO, (b >> i) & 1);
+        esp_rom_delay_us(10);
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
+        esp_rom_delay_us(10);
+      }
+    };
+    auto bb_read_byte = [&]() -> uint8_t {
+      gpio_set_direction((gpio_num_t)r7i::PIN_IMU_SDIO, GPIO_MODE_INPUT);
+      uint8_t v = 0;
+      for (int i = 7; i >= 0; --i) {
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
+        esp_rom_delay_us(5);
+        if (gpio_get_level((gpio_num_t)r7i::PIN_IMU_SDIO)) v |= (1u << i);
+        esp_rom_delay_us(5);
+      }
+      return v;
+    };
+    // Write CTRL1 (0x02) = 0xC0 (SIM=1 3-wire SPI + ADDR_AI=1)
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
+    esp_rom_delay_us(10);
+    bb_write_byte(0x02);
+    bb_write_byte(0xC0);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
+    esp_rom_delay_us(50);
+    // Read WHO_AM_I (0x00 | 0x80 = 0x80)
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
+    esp_rom_delay_us(10);
+    bb_write_byte(0x80);
+    uint8_t bb_who = bb_read_byte();
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
+    spi_who_dbg = bb_who;
+    if (bb_who == 0x05) {
+      // Bit-bang 3-wire SPI ALREADY succeeded! Switch straight to 8 MHz hardware SPI2
+    }
 
     spi_bus_config_t sbus = {};
     sbus.mosi_io_num = r7i::PIN_IMU_SDIO;
@@ -151,7 +225,7 @@ private:
         spi_device_interface_config_t sdev = {};
         sdev.command_bits = 8;
         sdev.mode = modes[m];
-        sdev.clock_speed_hz = 1000000; // 1 MHz safe handshake first
+        sdev.clock_speed_hz = 400000; // 400 kHz safe handshake first
         sdev.spics_io_num = r7i::PIN_IMU_CS;
         sdev.cs_ena_pretrans = 2;
         sdev.cs_ena_posttrans = 2;
@@ -162,7 +236,7 @@ private:
             imuWriteReg(0x02, 0xC0); // SIM=1 (3-wire SPI) + ADDR_AI=1
             uint8_t who = 0;
             imuReadRegs(0x00, &who, 1);
-            spi_who_dbg = who;
+            spi_who_dbg = (bb_who == 0x05) ? 0x55 : who;
             if (who == 0x05) {
               imuWriteReg(0x02, 0xD0); // Enable INT2 DRDY on GPIO46!
               imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
@@ -186,6 +260,77 @@ private:
       spi_bus_free(SPI2_HOST);
     }
 
+    // 1b. Bootstrap SIM=1 (3-wire SPI) via working I2C1, then switch to 8 MHz SPI2 without power-cycling U4!
+#if !R7I_USE_I2C_NG
+    {
+      i2c_config_t icfg = {};
+      icfg.mode = I2C_MODE_MASTER;
+      icfg.sda_io_num = (gpio_num_t)r7i::PIN_IMU_SDIO;
+      icfg.scl_io_num = (gpio_num_t)r7i::PIN_IMU_SCK;
+      icfg.sda_pullup_en = GPIO_PULLUP_ENABLE;
+      icfg.scl_pullup_en = GPIO_PULLUP_ENABLE;
+      icfg.master.clk_speed = 400000;
+      i2c_param_config(I2C_NUM_1, &icfg);
+      if (i2c_driver_install(I2C_NUM_1, I2C_MODE_MASTER, 0, 0, 0) == ESP_OK) {
+        const uint8_t addrs[2] = {0x6B, 0x6A};
+        for (int k = 0; k < 2; ++k) {
+          uint8_t reg0 = 0x00, who = 0;
+          if (i2c_master_write_read_device(I2C_NUM_1, addrs[k], &reg0, 1, &who, 1, pdMS_TO_TICKS(10)) == ESP_OK && who == 0x05) {
+            uint8_t tx[2] = {0x02, 0xC0}; // SIM=1 (3-wire SPI) + ADDR_AI=1
+            i2c_master_write_to_device(I2C_NUM_1, addrs[k], tx, 2, pdMS_TO_TICKS(10));
+            break;
+          }
+        }
+        i2c_driver_delete(I2C_NUM_1);
+      }
+      gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_CS);
+      gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_SCK);
+      gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_SDIO);
+      spi_bus_config_t sbus2 = {};
+      sbus2.mosi_io_num = r7i::PIN_IMU_SDIO;
+      sbus2.miso_io_num = -1;
+      sbus2.sclk_io_num = r7i::PIN_IMU_SCK;
+      sbus2.quadwp_io_num = -1;
+      sbus2.quadhd_io_num = -1;
+      sbus2.max_transfer_sz = 32;
+      if (spi_bus_initialize(SPI2_HOST, &sbus2, SPI_DMA_DISABLED) == ESP_OK) {
+        const uint8_t m2[2] = {0, 3};
+        for (int mi = 0; mi < 2; ++mi) {
+          spi_device_interface_config_t sdev = {};
+          sdev.command_bits = 8;
+          sdev.mode = m2[mi];
+          sdev.clock_speed_hz = 1000000;
+          sdev.spics_io_num = r7i::PIN_IMU_CS;
+          sdev.cs_ena_pretrans = 2;
+          sdev.cs_ena_posttrans = 2;
+          sdev.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
+          sdev.queue_size = 2;
+          if (spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_) == ESP_OK) {
+            uint8_t who = 0;
+            imuReadRegs(0x00, &who, 1);
+            if (bb_who != 0x05) spi_who_dbg = who;
+            if (who == 0x05) {
+              imuWriteReg(0x02, 0xD0); // SIM=1 + ADDR_AI=1 + INT2_EN=1
+              imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
+              imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
+              imuWriteReg(0x06, 0x11); // LPF
+              imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
+              spi_bus_remove_device(imu_spi_dev_);
+              sdev.clock_speed_hz = 8000000;
+              spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_);
+              imu_ok = true;
+              imu_is_spi = true;
+              return;
+            }
+            spi_bus_remove_device(imu_spi_dev_);
+            imu_spi_dev_ = nullptr;
+          }
+        }
+        spi_bus_free(SPI2_HOST);
+      }
+    }
+#endif
+
     // 2. Fallback to I2C1 + GPIO46 DRDY (451 Hz) if SPI2 did not handshake
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
@@ -195,6 +340,7 @@ private:
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 1);
     vTaskDelay(pdMS_TO_TICKS(80));
 
+#if R7I_USE_I2C_NG
     i2c_master_bus_config_t bcfg = {};
     bcfg.i2c_port = I2C_NUM_1;
     bcfg.sda_io_num = (gpio_num_t)r7i::PIN_IMU_SDIO;
@@ -209,13 +355,13 @@ private:
       i2c_device_config_t dcfg = {};
       dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
       dcfg.device_address = addrs[k];
-      dcfg.scl_speed_hz = 400000;
+      dcfg.scl_speed_hz = 1000000; // 1 MHz Fast-Mode Plus for 1000 Hz ODR!
       if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
         uint8_t who = 0;
         if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
           imuWriteReg(0x02, 0x50); // ADDR_AI=1 (bit6) + INT2_EN=1 (bit4 -> GPIO46 hardware DRDY!)
-          imuWriteReg(0x03, 0x24); // Accel 500 Hz ODR, ±8g
-          imuWriteReg(0x04, 0x54); // Gyro 500 Hz ODR, ±512 dps
+          imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
+          imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
           imuWriteReg(0x06, 0x11); // LPF
           imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
           imu_ok = true;
@@ -225,6 +371,31 @@ private:
         imu_i2c_dev_ = nullptr;
       }
     }
+#else
+    i2c_config_t icfg = {};
+    icfg.mode = I2C_MODE_MASTER;
+    icfg.sda_io_num = (gpio_num_t)r7i::PIN_IMU_SDIO;
+    icfg.scl_io_num = (gpio_num_t)r7i::PIN_IMU_SCK;
+    icfg.sda_pullup_en = GPIO_PULLUP_ENABLE;
+    icfg.scl_pullup_en = GPIO_PULLUP_ENABLE;
+    icfg.master.clk_speed = 1000000; // 1 MHz Fast-Mode Plus for 1000 Hz ODR!
+    i2c_param_config(I2C_NUM_1, &icfg);
+    i2c_driver_install(I2C_NUM_1, I2C_MODE_MASTER, 0, 0, 0);
+    const uint8_t addrs[2] = {0x6B, 0x6A};
+    for (int k = 0; k < 2; ++k) {
+      imu_i2c_addr_ = addrs[k];
+      uint8_t who = 0;
+      if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
+        imuWriteReg(0x02, 0x50); // ADDR_AI=1 + INT2_EN=1 (GPIO46 1000Hz DRDY)
+        imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
+        imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
+        imuWriteReg(0x06, 0x11);
+        imuWriteReg(0x08, 0x03);
+        imu_ok = true;
+        return;
+      }
+    }
+#endif
   }
 
   void initFlow() {
@@ -252,7 +423,16 @@ private:
   }
 
   void initTof() {
-    // Reuse I2C_NUM_0 bus handle already created by esp_camera_init (driver_ng)!
+    static const uint8_t vl53_cfg[93] = {
+      0x00, 0x2D,
+      0x00,0x00,0x00,0x01,0x02,0x00,0x02,0x08,0x00,0x08,0x10,0x01,0x01,0x00,0x00,0x00,
+      0x00,0xff,0x00,0x0F,0x00,0x00,0x00,0x00,0x00,0x20,0x0b,0x00,0x00,0x02,0x0a,0x21,
+      0x00,0x00,0x05,0x00,0x00,0x00,0x00,0xc8,0x00,0x00,0x38,0xff,0x01,0x00,0x08,0x00,
+      0x00,0x01,0xcc,0x0f,0x01,0xf1,0x0d,0x01,0x68,0x00,0x80,0x08,0xb8,0x00,0x00,0x00,
+      0x00,0x0f,0x89,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x0f,0x0d,0x0e,0x0e,0x00,
+      0x00,0x02,0xc7,0xff,0x9B,0x00,0x00,0x00,0x01,0x00,0x40
+    };
+#if R7I_USE_I2C_NG
     if (i2c_master_get_bus_handle(I2C_NUM_0, &tof_i2c_bus_) != ESP_OK) {
       i2c_master_bus_config_t bcfg = {};
       bcfg.i2c_port = I2C_NUM_0;
@@ -268,20 +448,24 @@ private:
     dcfg.device_address = 0x29;
     dcfg.scl_speed_hz = 400000;
     if (i2c_master_bus_add_device(tof_i2c_bus_, &dcfg, &tof_dev_) == ESP_OK) {
-      // Standard ST VL53L1X ULD 91-byte default config (0x002D..0x0087) -> 50 Hz continuous ranging!
-      static const uint8_t vl53_cfg[93] = {
-        0x00, 0x2D,
-        0x00,0x00,0x00,0x01,0x02,0x00,0x02,0x08,0x00,0x08,0x10,0x01,0x01,0x00,0x00,0x00,
-        0x00,0xff,0x00,0x0F,0x00,0x00,0x00,0x00,0x00,0x20,0x0b,0x00,0x00,0x02,0x0a,0x21,
-        0x00,0x00,0x05,0x00,0x00,0x00,0x00,0xc8,0x00,0x00,0x38,0xff,0x01,0x00,0x08,0x00,
-        0x00,0x01,0xcc,0x0f,0x01,0xf1,0x0d,0x01,0x68,0x00,0x80,0x08,0xb8,0x00,0x00,0x00,
-        0x00,0x0f,0x89,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x0f,0x0d,0x0e,0x0e,0x00,
-        0x00,0x02,0xc7,0xff,0x9B,0x00,0x00,0x00,0x01,0x00,0x40
-      };
       if (i2c_master_transmit(tof_dev_, vl53_cfg, sizeof(vl53_cfg), 20) == ESP_OK) {
         tof_ok = true;
       }
     }
+#else
+    i2c_config_t tcfg = {};
+    tcfg.mode = I2C_MODE_MASTER;
+    tcfg.sda_io_num = (gpio_num_t)r7i::PIN_I2C_SDA;
+    tcfg.scl_io_num = (gpio_num_t)r7i::PIN_I2C_SCL;
+    tcfg.sda_pullup_en = GPIO_PULLUP_ENABLE;
+    tcfg.scl_pullup_en = GPIO_PULLUP_ENABLE;
+    tcfg.master.clk_speed = 400000;
+    i2c_param_config(I2C_NUM_0, &tcfg);
+    i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0);
+    if (i2c_master_write_to_device(I2C_NUM_0, 0x29, vl53_cfg, sizeof(vl53_cfg), pdMS_TO_TICKS(20)) == ESP_OK) {
+      tof_ok = true;
+    }
+#endif
   }
 
   void initVbat() {

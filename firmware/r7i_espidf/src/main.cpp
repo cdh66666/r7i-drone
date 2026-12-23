@@ -23,8 +23,10 @@
 #include "mavlink_qgc.h"
 #include "sensors_hw.h"
 #include "onboard_vio.h"
+#include "esc_1w_mute.h"
 
 static DShotRmt4 g_dshot;
+static volatile bool g_dshotHold = false;
 static CfEkfController g_ekf;
 static MavlinkQgcUdp g_mav;
 static SensorsHw g_hw;
@@ -115,7 +117,9 @@ static void ctrl_task(void* arg) {
     if (g_armed && g_thrCmd > 0) {
       for (int i = 0; i < 4; ++i) motors[i] = calc_motors[i];
     }
-    g_dshot.send(motors);
+    if (!g_dshotHold) {
+      g_dshot.send(motors);
+    }
 
     uint32_t ex_us = (uint32_t)(esp_timer_get_time() - t0_us);
     g_execUs = ex_us;
@@ -202,6 +206,7 @@ static void wifi_mavlink_task(void* arg) {
 }
 
 static volatile bool g_camOk = false;
+static volatile int g_camErr = 0;
 static volatile uint32_t g_camFrames = 0;
 static volatile float g_camFps = 0.0f;
 static volatile float g_visEnergy = 0.0f;
@@ -227,7 +232,9 @@ static void init_camera_core0() {
   c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_DRAM; // 38 KB in Internal SRAM -> ZERO PSRAM/Flash contention!
   c.grab_mode = CAMERA_GRAB_LATEST;
-  g_camOk = (esp_camera_init(&c) == ESP_OK);
+  esp_err_t cerr = esp_camera_init(&c);
+  g_camErr = (int)cerr;
+  g_camOk = (cerr == ESP_OK);
 }
 
 // Core 0: TRUE Onboard 20.0 Hz Sobel Edge Extraction + 2D SAD Block-Matching Visual Localization!
@@ -343,14 +350,14 @@ static esp_err_t state_get_handler(httpd_req_t* req) {
   int n = snprintf(buf, sizeof(buf),
     "{\"ver\":\"r7i-espidf-6.0.1-vio-spi2-ready\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
-    "\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,"
+    "\"camOk\":%d,\"camErr\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"rpm\":[0,0,0,0]}",
     g_hw.imu_is_spi ? 1000 : 448, g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg, (unsigned long)g_drdyIrqCnt,
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs,
     (double)g_imuHz, (double)g_flowHz, (double)g_tofHz, (double)g_mavHz,
-    g_camOk ? 1 : 0, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount,
+    g_camOk ? 1 : 0, (int)g_camErr, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
@@ -408,6 +415,70 @@ static esp_err_t stop_post_handler(httpd_req_t* req) {
   return httpd_resp_sendstr(req, "{\"ok\":1}");
 }
 
+static esp_err_t cs_post_handler(httpd_req_t* req) {
+  char q[32] = {};
+  httpd_req_get_url_query_str(req, q, sizeof(q));
+  if (strstr(q, "probe=1")) {
+    // Run 3-wire SPI bit-bang diagnostics across modes & CTRL1 values
+    gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_CS);
+    gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_SCK);
+    gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_SDIO);
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_SCK, GPIO_MODE_OUTPUT);
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_SDIO, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
+    auto wr = [&](uint8_t b) {
+      gpio_set_direction((gpio_num_t)r7i::PIN_IMU_SDIO, GPIO_MODE_OUTPUT);
+      for (int i = 7; i >= 0; --i) {
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 0);
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SDIO, (b >> i) & 1);
+        esp_rom_delay_us(10);
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
+        esp_rom_delay_us(10);
+      }
+    };
+    auto rd = [&]() -> uint8_t {
+      gpio_set_direction((gpio_num_t)r7i::PIN_IMU_SDIO, GPIO_MODE_INPUT);
+      uint8_t v = 0;
+      for (int i = 7; i >= 0; --i) {
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
+        esp_rom_delay_us(5);
+        if (gpio_get_level((gpio_num_t)r7i::PIN_IMU_SDIO)) v |= (1u << i);
+        esp_rom_delay_us(5);
+      }
+      return v;
+    };
+    // Write CTRL1(0x02)=0xC0, read WHO(0x00), REV(0x01), CTRL1(0x02)
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0); esp_rom_delay_us(10);
+    wr(0x02); wr(0xC0);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1); esp_rom_delay_us(50);
+
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0); esp_rom_delay_us(10);
+    wr(0x80); uint8_t w0 = rd();
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1); esp_rom_delay_us(50);
+
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0); esp_rom_delay_us(10);
+    wr(0x81); uint8_t w1 = rd();
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1); esp_rom_delay_us(50);
+
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0); esp_rom_delay_us(10);
+    wr(0x82); uint8_t w2 = rd();
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
+
+    char out[96];
+    snprintf(out, sizeof(out), "{\"w0\":%u,\"w1\":%u,\"w2\":%u}", w0, w1, w2);
+    return httpd_resp_sendstr(req, out);
+  }
+  int low = (strstr(q, "low=1") != nullptr) ? 1 : 0;
+  gpio_reset_pin((gpio_num_t)r7i::PIN_IMU_CS);
+  gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
+  gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, low ? 0 : 1);
+  return httpd_resp_sendstr(req, low ? "{\"ok\":1,\"cs\":0}" : "{\"ok\":1,\"cs\":1}");
+}
+
 static esp_err_t sleep_post_handler(httpd_req_t* req) {
   g_armed = false;
   g_thrCmd = 0;
@@ -445,11 +516,37 @@ static esp_err_t ota_post_handler(httpd_req_t* req) {
   return ESP_OK;
 }
 
+static esp_err_t esc_mute_get_handler(httpd_req_t* req) {
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_type(req, "application/json");
+  if (g_armed) {
+    httpd_resp_send(req, "{\"ok\":0,\"err\":\"armed\"}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+  }
+  char q[64] = {0};
+  bool dry = true;
+  int beaconVal = 0;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+    char v[16] = {0};
+    if (httpd_query_key_value(q, "dry", v, sizeof(v)) == ESP_OK) dry = (atoi(v) != 0);
+    if (httpd_query_key_value(q, "beacon", v, sizeof(v)) == ESP_OK) beaconVal = atoi(v);
+  }
+  g_dshotHold = true;
+  vTaskDelay(pdMS_TO_TICKS(10));
+  g_dshot.deinit();
+  char resp[768];
+  esc1w::runMuteAll(dry, beaconVal, resp, sizeof(resp));
+  g_dshot.init();
+  g_dshotHold = false;
+  httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+  return ESP_OK;
+}
+
 static void start_http_server() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.core_id = 0;
   cfg.stack_size = 8192;
-  cfg.max_uri_handlers = 12;
+  cfg.max_uri_handlers = 14;
   cfg.lru_purge_enable = true;
   httpd_handle_t srv = nullptr;
   if (httpd_start(&srv, &cfg) == ESP_OK) {
@@ -463,6 +560,8 @@ static void start_http_server() {
     httpd_uri_t u7 = {"/api/resetstats", HTTP_POST, resetstats_post_handler, nullptr};
     httpd_uri_t u8 = {"/api/cam/jpg", HTTP_GET, cam_jpg_handler, nullptr};
     httpd_uri_t u9 = {"/api/sleep", HTTP_POST, sleep_post_handler, nullptr};
+    httpd_uri_t u10 = {"/api/cs", HTTP_GET, cs_post_handler, nullptr};
+    httpd_uri_t u11 = {"/api/esc/1w_mute", HTTP_GET, esc_mute_get_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -473,6 +572,8 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u7);
     httpd_register_uri_handler(srv, &u8);
     httpd_register_uri_handler(srv, &u9);
+    httpd_register_uri_handler(srv, &u10);
+    httpd_register_uri_handler(srv, &u11);
   }
   // Dedicated port 81 MJPEG stream server on Core 0 (never blocks port 80 /api/state!)
   httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();

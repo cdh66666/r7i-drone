@@ -14,10 +14,13 @@ class DShotRmt4 {
 public:
   bool init() {
     rmt_bytes_encoder_config_t enc_cfg = {};
-    enc_cfg.bit0.level0 = 1; enc_cfg.bit0.duration0 = 40;
-    enc_cfg.bit0.level1 = 0; enc_cfg.bit0.duration1 = 93;
-    enc_cfg.bit1.level0 = 1; enc_cfg.bit1.duration0 = 93;
-    enc_cfg.bit1.level1 = 0; enc_cfg.bit1.duration1 = 40;
+    // Exact DShot300 spec @ 40 MHz (3.325 us/bit = 133 ticks):
+    // Bit 0: 1.250 us HIGH (50 ticks) + 2.075 us LOW (83 ticks)
+    // Bit 1: 2.500 us HIGH (100 ticks) + 0.825 us LOW (33 ticks)
+    enc_cfg.bit0.level0 = 1; enc_cfg.bit0.duration0 = 50;
+    enc_cfg.bit0.level1 = 0; enc_cfg.bit0.duration1 = 83;
+    enc_cfg.bit1.level0 = 1; enc_cfg.bit1.duration0 = 100;
+    enc_cfg.bit1.level1 = 0; enc_cfg.bit1.duration1 = 33;
     enc_cfg.flags.msb_first = 1;
 
     bool all_ok = true;
@@ -64,6 +67,21 @@ public:
   }
 
   bool isOk(int i) const { return (i >= 0 && i < 4) ? ok_[i] : false; }
+
+  void deinit() {
+    for (int i = 0; i < 4; ++i) {
+      if (ch_[i]) {
+        rmt_disable(ch_[i]);
+        rmt_del_channel(ch_[i]);
+        ch_[i] = nullptr;
+      }
+      if (enc_[i]) {
+        rmt_del_encoder(enc_[i]);
+        enc_[i] = nullptr;
+      }
+      ok_[i] = false;
+    }
+  }
 
 private:
   rmt_channel_handle_t ch_[4] = {};
