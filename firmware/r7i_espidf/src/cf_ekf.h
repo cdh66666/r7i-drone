@@ -1,4 +1,5 @@
 #pragma once
+#pragma GCC optimize("O2")
 #include <math.h>
 #include <stdint.h>
 
@@ -59,7 +60,7 @@ public:
 
     // World-frame horizontal acceleration prediction (tilt projection)
     // Continuous altitude weight w_air in [0, 1] (no hard switch!): smoothly damps ground drift when pz ~ 0
-    float w_air = fmaxf(0.0f, fminf(1.0f, (s.pz - 0.03f) / 0.08f));
+    float w_air = clampf((s.pz - 0.03f) / 0.08f, 0.0f, 1.0f);
     float ax_w =  G * sinf(s.pitch) * w_air;
     float ay_w = -G * sinf(s.roll)  * w_air;
     float damp = 1.0f - (1.0f - w_air) * 4.0f * dt;
