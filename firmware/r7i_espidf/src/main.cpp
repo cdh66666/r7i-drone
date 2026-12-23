@@ -11,6 +11,7 @@
 #include "lwip/sockets.h"
 #include "esp_http_server.h"
 #include "esp_ota_ops.h"
+#include "esp_sleep.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
 #include "driver/gptimer.h"
@@ -21,11 +22,13 @@
 #include "cf_ekf.h"
 #include "mavlink_qgc.h"
 #include "sensors_hw.h"
+#include "onboard_vio.h"
 
 static DShotRmt4 g_dshot;
 static CfEkfController g_ekf;
 static MavlinkQgcUdp g_mav;
 static SensorsHw g_hw;
+static OnboardVio g_vio;
 
 static volatile bool g_armed = false;
 static volatile uint32_t g_thrCmd = 0;
@@ -206,9 +209,6 @@ static volatile float g_visDx = 0.0f, g_visDy = 0.0f, g_visConf = 0.0f, g_visMs 
 static volatile uint32_t g_visEdges = 0;
 
 static uint8_t g_grayLatest[160 * 120];
-static uint8_t g_edgeCur[40 * 30];
-static uint8_t g_edgeAnchor[40 * 30];
-static volatile bool g_hasAnchor = false;
 
 static void init_camera_core0() {
   camera_config_t c = {};
@@ -243,74 +243,11 @@ static void vision_task(void* arg) {
         memcpy(g_grayLatest, fb->buf, 160 * 120);
         esp_camera_fb_return(fb);
 
-        // 1. Onboard 40x30 Sobel Edge Extraction (stride 4x4)
-        uint32_t ecnt = 0;
-        for (int y = 0; y < 30; ++y) {
-          int sy = y * 4 + 2;
-          for (int x = 0; x < 40; ++x) {
-            int sx = x * 4 + 2;
-            int gx = abs((int)g_grayLatest[sy * 160 + (sx + 1)] - (int)g_grayLatest[sy * 160 + (sx - 1)]);
-            int gy = abs((int)g_grayLatest[(sy + 1) * 160 + sx] - (int)g_grayLatest[(sy - 1) * 160 + sx]);
-            int mag = gx + gy;
-            if (mag > 255) mag = 255;
-            g_edgeCur[y * 40 + x] = (uint8_t)mag;
-            if (mag > 28) ecnt++;
-          }
-        }
-        g_visEdges = ecnt;
-
-        // 2. Wait 25 frames (~1.25s) for OV2640 AEC/AGC to converge before locking hover anchor!
-        if (g_camFrames < 25) {
-          g_visDx = 0.0f; g_visDy = 0.0f; g_visConf = 0.0f;
-        } else if (!g_hasAnchor) {
-          memcpy(g_edgeAnchor, g_edgeCur, sizeof(g_edgeAnchor));
-          g_hasAnchor = true;
-          g_visDx = 0.0f; g_visDy = 0.0f; g_visConf = 100.0f;
-        } else {
-          uint32_t sad_grid[9][13];
-          int best_dx = 0, best_dy = 0;
-          uint32_t best_sad = 0xFFFFFFFFu, avg_sad = 0;
-          int n_pos = 0;
-          for (int dy = -4; dy <= 4; ++dy) {
-            for (int dx = -6; dx <= 6; ++dx) {
-              uint32_t sad = 0;
-              for (int y = 5; y < 25; ++y) {
-                const uint8_t* arow = &g_edgeAnchor[y * 40];
-                const uint8_t* crow = &g_edgeCur[(y + dy) * 40 + dx];
-                for (int x = 7; x < 33; ++x) {
-                  sad += (uint32_t)abs((int)arow[x] - (int)crow[x]);
-                }
-              }
-              sad_grid[dy + 4][dx + 6] = sad;
-              avg_sad += sad;
-              n_pos++;
-              if (sad < best_sad) { best_sad = sad; best_dx = dx; best_dy = dy; }
-            }
-          }
-          // Parabolic sub-pixel interpolation around (best_dx, best_dy)
-          float sub_x = (float)best_dx, sub_y = (float)best_dy;
-          if (best_dx > -6 && best_dx < 6) {
-            float sL = (float)sad_grid[best_dy + 4][best_dx + 5];
-            float sC = (float)sad_grid[best_dy + 4][best_dx + 6];
-            float sR = (float)sad_grid[best_dy + 4][best_dx + 7];
-            float den = 2.0f * (sL - 2.0f * sC + sR);
-            if (fabsf(den) > 1.0f) sub_x += (sL - sR) / den;
-          }
-          if (best_dy > -4 && best_dy < 4) {
-            float sU = (float)sad_grid[best_dy + 3][best_dx + 6];
-            float sC = (float)sad_grid[best_dy + 4][best_dx + 6];
-            float sD = (float)sad_grid[best_dy + 5][best_dx + 6];
-            float den = 2.0f * (sU - 2.0f * sC + sD);
-            if (fabsf(den) > 1.0f) sub_y += (sU - sD) / den;
-          }
-          avg_sad /= (uint32_t)(n_pos > 0 ? n_pos : 1);
-          float conf = (avg_sad > 100) ? (1.0f - (float)best_sad / (float)avg_sad) * 100.0f : 0.0f;
-          if (conf < 0.0f) conf = 0.0f;
-          if (conf > 100.0f) conf = 100.0f;
-          g_visDx = sub_x * 4.0f;
-          g_visDy = sub_y * 4.0f;
-          g_visConf = conf;
-        }
+        g_vio.processFrame(g_grayLatest, g_ekf.s.px, g_ekf.s.py, g_ekf.s.pz, g_yawDeg, g_armed);
+        g_visDx = g_vio.visDx;
+        g_visDy = g_vio.visDy;
+        g_visConf = g_vio.visConf;
+        g_visEdges = g_vio.visEdges;
         g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
         g_camFrames = g_camFrames + 1u;
         f_cnt++;
@@ -331,7 +268,7 @@ static void vision_task(void* arg) {
 static esp_err_t vis_raw_handler(httpd_req_t* req) {
   httpd_resp_set_type(req, "application/octet-stream");
   httpd_resp_send_chunk(req, (const char*)g_grayLatest, sizeof(g_grayLatest));
-  httpd_resp_send_chunk(req, (const char*)g_edgeCur, sizeof(g_edgeCur));
+  httpd_resp_send_chunk(req, (const char*)g_vio.curEdge(), OnboardVio::N);
   return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
@@ -404,16 +341,16 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[512];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-onboard-vis-v2\",\"hz\":448,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-vio-spi2-ready\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
-    "\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.1f,\"visDy\":%.1f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,"
+    "\"camOk\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"rpm\":[0,0,0,0]}",
-    g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg, (unsigned long)g_drdyIrqCnt,
+    g_hw.imu_is_spi ? 1000 : 448, g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg, (unsigned long)g_drdyIrqCnt,
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs,
     (double)g_imuHz, (double)g_flowHz, (double)g_tofHz, (double)g_mavHz,
-    g_camOk ? 1 : 0, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges,
+    g_camOk ? 1 : 0, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
@@ -471,6 +408,18 @@ static esp_err_t stop_post_handler(httpd_req_t* req) {
   return httpd_resp_sendstr(req, "{\"ok\":1}");
 }
 
+static esp_err_t sleep_post_handler(httpd_req_t* req) {
+  g_armed = false;
+  g_thrCmd = 0;
+  httpd_resp_sendstr(req, "{\"ok\":1,\"mode\":\"deep_sleep\"}");
+  vTaskDelay(pdMS_TO_TICKS(150));
+  gpio_set_level((gpio_num_t)r7i::PIN_LED, 0);
+  gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
+  esp_wifi_stop();
+  esp_deep_sleep_start(); // Ultra-low-power deep sleep (~20 uA) until power-cycle/reset!
+  return ESP_OK;
+}
+
 static esp_err_t ota_post_handler(httpd_req_t* req) {
   if (g_armed) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "disarm first");
   const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
@@ -513,6 +462,7 @@ static void start_http_server() {
     httpd_uri_t u6 = {"/api/ota", HTTP_POST, ota_post_handler, nullptr};
     httpd_uri_t u7 = {"/api/resetstats", HTTP_POST, resetstats_post_handler, nullptr};
     httpd_uri_t u8 = {"/api/cam/jpg", HTTP_GET, cam_jpg_handler, nullptr};
+    httpd_uri_t u9 = {"/api/sleep", HTTP_POST, sleep_post_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -522,6 +472,7 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u6);
     httpd_register_uri_handler(srv, &u7);
     httpd_register_uri_handler(srv, &u8);
+    httpd_register_uri_handler(srv, &u9);
   }
   // Dedicated port 81 MJPEG stream server on Core 0 (never blocks port 80 /api/state!)
   httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();

@@ -120,9 +120,64 @@ private:
   }
 
   void initImu() {
-    // Clean I2C1 + GPIO46 DRDY init (1127 R7i board verified)
+    // 1. Try 8 MHz Hardware 3-Wire SPI2 first (auto-activates the moment IMU_CS Pin 12 is reflowed!)
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_MODE_OUTPUT);
     gpio_set_drive_capability((gpio_num_t)r7i::PIN_IMU_PWR, GPIO_DRIVE_CAP_3);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
+    const int imu_pins[3] = {r7i::PIN_IMU_CS, r7i::PIN_IMU_SCK, r7i::PIN_IMU_SDIO};
+    for (int i = 0; i < 3; ++i) {
+      gpio_set_direction((gpio_num_t)imu_pins[i], GPIO_MODE_OUTPUT);
+      gpio_set_level((gpio_num_t)imu_pins[i], 0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(60));
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_INPUT);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 1);
+    vTaskDelay(pdMS_TO_TICKS(2));
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_SCK, 1);
+    gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    spi_bus_config_t sbus = {};
+    sbus.mosi_io_num = r7i::PIN_IMU_SDIO;
+    sbus.miso_io_num = -1;
+    sbus.sclk_io_num = r7i::PIN_IMU_SCK;
+    sbus.quadwp_io_num = -1;
+    sbus.quadhd_io_num = -1;
+    sbus.max_transfer_sz = 32;
+    if (spi_bus_initialize(SPI2_HOST, &sbus, SPI_DMA_DISABLED) == ESP_OK) {
+      spi_device_interface_config_t sdev = {};
+      sdev.command_bits = 8;
+      sdev.mode = 3;
+      sdev.clock_speed_hz = 8000000;
+      sdev.spics_io_num = r7i::PIN_IMU_CS;
+      sdev.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
+      sdev.queue_size = 2;
+      if (spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_) == ESP_OK) {
+        for (int k = 0; k < 10; ++k) {
+          imuWriteReg(0x02, 0xC0); // SIM=1 (3-wire SPI) + ADDR_AI=1
+          uint8_t who = 0;
+          imuReadRegs(0x00, &who, 1);
+          spi_who_dbg = who;
+          if (who == 0x05) {
+            imuWriteReg(0x02, 0xD0); // Enable INT2 DRDY on GPIO46!
+            imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
+            imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
+            imuWriteReg(0x06, 0x11); // LPF
+            imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
+            imu_ok = true;
+            imu_is_spi = true;
+            return;
+          }
+          vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        spi_bus_remove_device(imu_spi_dev_);
+        imu_spi_dev_ = nullptr;
+      }
+      spi_bus_free(SPI2_HOST);
+    }
+
+    // 2. Fallback to I2C1 + GPIO46 DRDY (451 Hz) if SPI2 did not handshake
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
