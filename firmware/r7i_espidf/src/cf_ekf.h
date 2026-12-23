@@ -11,7 +11,7 @@ struct CfState {
   float px = 0, py = 0, pz = 0;       // Position (m), Z up
   float vx = 0, vy = 0, vz = 0;       // Velocity (m/s)
   float roll = 0, pitch = 0, yaw = 0; // Attitude (rad)
-  float gx_bias = 0, gy_bias = 0;     // Online gyro bias (rad/s)
+  float gx_bias = 0, gy_bias = 0, gz_bias = 0; // Online 3-axis gyro bias (rad/s)
   float dob_r = 0, dob_p = 0;         // Disturbance observer trim (rad)
   float vbat_filt = 3.7f;             // Filtered battery voltage (V)
 };
@@ -61,12 +61,23 @@ public:
 
   // 1000 Hz IMU Prediction (Core 1, zero slow libm calls!)
   void predictImu(float ax_g, float ay_g, float az_g, float gx_rps, float gy_rps, float gz_rps, float dt) {
+    // Continuous 3-axis online gyro bias adaptation (zero hard switches! smooth stillness weight w_still in (0,1])
+    float g_norm2 = gx_rps * gx_rps + gy_rps * gy_rps + gz_rps * gz_rps;
+    float a_norm = sqrtf(ax_g * ax_g + ay_g * ay_g + az_g * az_g);
+    float a_dev = a_norm - 1.0f;
+    float w_still = 1.0f / (1.0f + g_norm2 * 400.0f + a_dev * a_dev * 400.0f);
+    float k_bias = 1.2f * w_still * dt;
+    s.gx_bias += k_bias * (gx_rps - s.gx_bias);
+    s.gy_bias += k_bias * (gy_rps - s.gy_bias);
+    s.gz_bias += k_bias * (gz_rps - s.gz_bias);
+
     // Complementary attitude + online slow gyro bias tracking
     float gx = gx_rps - s.gx_bias;
     float gy = gy_rps - s.gy_bias;
+    float gz = gz_rps - s.gz_bias;
     s.roll  += gx * dt;
     s.pitch += gy * dt;
-    s.yaw   += gz_rps * dt;
+    s.yaw   += gz * dt;
 
     float acc_r = fast_atan2f(ay_g, az_g);
     float acc_p = fast_atan2f(-ax_g, sqrtf(ay_g * ay_g + az_g * az_g));
@@ -113,6 +124,21 @@ public:
     float dvy = (innov_y / scale) * (z_eff / r33);
     s.vx += k_gain * dvx;
     s.vy += k_gain * dvy;
+  }
+
+  // Continuous soft-weighted VIO position fusion (no hard switches!)
+  void updateVio(float vis_dx_px, float vis_dy_px, float vis_conf_pct) {
+    float w_conf = clampf(vis_conf_pct * 0.01f, 0.0f, 1.0f);
+    float w = 0.15f * w_conf * w_conf; // Quadratic soft confidence weight
+    float z_eff = fmaxf(s.pz, 0.15f);
+    constexpr float PX_TO_RAD = 0.0065f; // 160x120 OV2640 ~60 deg FOV
+    float meas_dx = vis_dx_px * PX_TO_RAD * z_eff;
+    float meas_dy = vis_dy_px * PX_TO_RAD * z_eff;
+    // Continuous Huber weight against outlier jumps
+    float norm = sqrtf(meas_dx * meas_dx + meas_dy * meas_dy);
+    float huber = 1.0f / (1.0f + norm / 0.15f);
+    s.px += w * huber * (meas_dx - s.px);
+    s.py += w * huber * (meas_dy - s.py);
   }
 
   // Crazyflie zranger2.c ToF update with R33 tilt projection

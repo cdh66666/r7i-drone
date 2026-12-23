@@ -97,8 +97,8 @@ static void ctrl_task(void* arg) {
     float a_g[3] = {0, 0, 1}, g_rps[3] = {0, 0, 0};
     if (g_hw.readImu(a_g, g_rps)) {
       g_imuCnt = g_imuCnt + 1u;
-      g_yawDeg = g_yawDeg + g_rps[2] * 57.2958f * dt_s;
       g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g_rps[0], g_rps[1], g_rps[2], dt_s);
+      g_yawDeg = g_ekf.s.yaw * 57.2958f;
     }
     int64_t t1_us = esp_timer_get_time();
 
