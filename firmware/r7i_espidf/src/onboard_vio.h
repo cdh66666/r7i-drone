@@ -27,6 +27,8 @@ public:
   uint32_t visEdges = 0;              // Strong edge count
   int kfCount = 0;                    // Saved trajectory keyframes
   int rthIdx = -1;                    // Current Auto-RTH backtrack index
+  float obsSteer = 0.0f;              // Continuous obstacle-avoidance open-corridor steer [-1=Left .. +1=Right]
+  float tgtX = 0.0f, tgtY = 0.0f;     // High-contrast visual target centroid [-1..+1]
 
   void reset() {
     has_ref_ = false;
@@ -74,6 +76,29 @@ public:
       }
     }
     visEdges = ecnt;
+
+    // Real-time Obstacle Corridor (Left vs Right edge/clutter balance) + High-Contrast Target Centroid (<0.15ms!)
+    uint32_t eL = 0, eR = 0;
+    float wSum = 0.0f, xSum = 0.0f, ySum = 0.0f;
+    for (int y = 4; y < H - 4; ++y) {
+      const uint8_t* erow = &cur_edge_[y * W];
+      for (int x = 2; x < W - 2; ++x) {
+        uint8_t e = erow[x];
+        if (x < W / 2) eL += e; else eR += e;
+        if (e > 40) {
+          float w = (float)(e - 40);
+          wSum += w;
+          xSum += w * ((float)x / (float)(W - 1) * 2.0f - 1.0f);
+          ySum += w * ((float)y / (float)(H - 1) * 2.0f - 1.0f);
+        }
+      }
+    }
+    // Continuous steering away from denser/closer side (no hard switches!)
+    obsSteer = ((float)eL - (float)eR) / ((float)(eL + eR) + 2000.0f);
+    if (wSum > 1.0f) {
+      tgtX = xSum / wSum;
+      tgtY = ySum / wSum;
+    }
 
     // Wait 25 frames (~1.25s) for OV2640 AEC/AGC to converge before locking initial reference
     if (warmup_ < 25) {

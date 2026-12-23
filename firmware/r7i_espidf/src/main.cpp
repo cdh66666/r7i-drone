@@ -103,8 +103,8 @@ static void ctrl_task(void* arg) {
     int64_t t1_us = esp_timer_get_time();
 
     uint32_t now_ms = (uint32_t)(t0_us / 1000ULL);
-    if (g_armed && (now_ms - g_lastCmdMs > 1500u)) {
-      g_armed = false;
+    if (g_armed && (now_ms - g_lastCmdMs > 1500u || fabsf(g_ekf.s.roll) > 1.13f || fabsf(g_ekf.s.pitch) > 1.13f)) {
+      g_armed = false; // Safety interlock: link timeout or >65 deg crash flip auto-disarm!
       g_thrCmd = 0;
     }
 
@@ -363,7 +363,7 @@ static esp_err_t state_get_handler(httpd_req_t* req) {
   int n = snprintf(buf, sizeof(buf),
     "{\"ver\":\"r7i-espidf-6.0.1-vio-spi2-ready\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"spiDiag\":[%u,%u,%u,%u],\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
-    "\"camOk\":%d,\"camErr\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,"
+    "\"camOk\":%d,\"camErr\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"obsSteer\":%.2f,\"tgtX\":%.2f,\"tgtY\":%.2f,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"rpm\":[0,0,0,0]}",
     g_hw.imu_is_spi ? 1000 : 448, g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg,
@@ -371,7 +371,7 @@ static esp_err_t state_get_handler(httpd_req_t* req) {
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs,
     (double)g_imuHz, (double)g_flowHz, (double)g_tofHz, (double)g_mavHz,
-    g_camOk ? 1 : 0, (int)g_camErr, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount,
+    g_camOk ? 1 : 0, (int)g_camErr, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount, (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,

@@ -202,9 +202,17 @@ public:
     ir_ = clampf(ir_ + ki_rate * er * dt * 57.2958f, -120.0f, 120.0f);
     ip_ = clampf(ip_ + ki_rate * ep * dt * 57.2958f, -120.0f, 120.0f);
 
-    float dr = (gx_rps - prev_gx_) / dt;
-    float dp = (gy_rps - prev_gy_) / dt;
-    prev_gx_ = gx_rps; prev_gy_ = gy_rps;
+    // 90 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz, -86% 220Hz prop vibration, ~3ms lag)
+    constexpr float B0 = 0.06839f, B1 = 0.13678f, B2 = 0.06839f;
+    constexpr float A1 = -1.13224f, A2 = 0.40580f;
+    float gr_f = B0 * gx_rps + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
+    bx2_ = bx1_; bx1_ = gx_rps; by2_ = by1_; by1_ = gr_f;
+    float gp_f = B0 * gy_rps + B1 * px1_ + B2 * px2_ - A1 * py1_ - A2 * py2_;
+    px2_ = px1_; px1_ = gy_rps; py2_ = py1_; py1_ = gp_f;
+
+    float dr = (gr_f - prev_gx_) / dt;
+    float dp = (gp_f - prev_gy_) / dt;
+    prev_gx_ = gr_f; prev_gy_ = gp_f;
 
     float uR = kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f;
     float uP = kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f;
@@ -224,4 +232,6 @@ private:
   float prev_gx_ = 0, prev_gy_ = 0;
   float prev_g_x_ = 0, prev_g_y_ = 0, prev_g_z_ = 0;
   float alpha_x_ = 0, alpha_y_ = 0, alpha_z_ = 0;
+  float bx1_ = 0, bx2_ = 0, by1_ = 0, by2_ = 0;
+  float px1_ = 0, px2_ = 0, py1_ = 0, py2_ = 0;
 };
