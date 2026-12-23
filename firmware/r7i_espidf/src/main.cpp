@@ -97,6 +97,7 @@ static void ctrl_task(void* arg) {
       g_yawDeg = g_yawDeg + g_rps[2] * 57.2958f * (float)dt_us * 1e-6f;
       g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g_rps[0], g_rps[1], g_rps[2], (float)dt_us * 1e-6f);
     }
+    int64_t t1_us = esp_timer_get_time();
 
     uint32_t now_ms = (uint32_t)(t0_us / 1000ULL);
     if (g_armed && (now_ms - g_lastCmdMs > 1500u)) {
@@ -112,6 +113,7 @@ static void ctrl_task(void* arg) {
     if (base_thr < 120.0f) base_thr = 120.0f;
     if (base_thr > 720.0f) base_thr = 720.0f;
     g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], r7i::CTRL_DT, calc_motors);
+    int64_t t2_us = esp_timer_get_time();
 
     int motors[4] = {0, 0, 0, 0};
     if (g_armed && g_thrCmd > 0) {
@@ -121,8 +123,15 @@ static void ctrl_task(void* arg) {
       g_dshot.send(motors);
     }
 
-    uint32_t ex_us = (uint32_t)(esp_timer_get_time() - t0_us);
+    int64_t t3_us = esp_timer_get_time();
+    uint32_t ex_us = (uint32_t)(t3_us - t0_us);
     g_execUs = ex_us;
+    uint32_t d0 = (uint32_t)(t1_us - t0_us);
+    uint32_t d1 = (uint32_t)(t2_us - t1_us);
+    uint32_t d2 = (uint32_t)(t3_us - t2_us);
+    g_hw.spi_diag[0] = (uint8_t)(d0 > 255 ? 255 : d0);
+    g_hw.spi_diag[1] = (uint8_t)(d1 > 255 ? 255 : d1);
+    g_hw.spi_diag[2] = (uint8_t)(d2 > 255 ? 255 : d2);
 
     if (loop_cnt > 50) {
       if (dt_us > g_dtMaxUs) g_dtMaxUs = dt_us;
@@ -348,12 +357,13 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static esp_err_t state_get_handler(httpd_req_t* req) {
   char buf[512];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-vio-spi2-ready\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.0.1-vio-spi2-ready\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"spiDiag\":[%u,%u,%u,%u],\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
     "\"camOk\":%d,\"camErr\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,"
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"rpm\":[0,0,0,0]}",
-    g_hw.imu_is_spi ? 1000 : 448, g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg, (unsigned long)g_drdyIrqCnt,
+    g_hw.imu_is_spi ? 1000 : 448, g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg,
+    (unsigned)g_hw.spi_diag[0], (unsigned)g_hw.spi_diag[1], (unsigned)g_hw.spi_diag[2], (unsigned)g_hw.spi_diag[3], (unsigned long)g_drdyIrqCnt,
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs,
     (double)g_imuHz, (double)g_flowHz, (double)g_tofHz, (double)g_mavHz,

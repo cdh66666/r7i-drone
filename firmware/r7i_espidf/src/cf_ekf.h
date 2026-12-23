@@ -103,12 +103,17 @@ public:
     s.pz += 0.25f * huber * err;
   }
 
-  // Continuous battery voltage feedforward
+  // Continuous battery voltage feedforward (cached comp, zero powf() in 1kHz loop!)
+  float vbat_comp_ = 1.0f;
   float voltageFeedforward(float base_thr_pm, float vbat_v) {
     s.vbat_filt += 0.02f * (vbat_v - s.vbat_filt);
     float v_clamped = fmaxf(2.65f, fminf(4.35f, s.vbat_filt));
-    float comp = powf(3.7f / v_clamped, 1.15f);
-    return base_thr_pm * comp;
+    vbat_comp_ = powf(3.7f / v_clamped, 1.15f);
+    return base_thr_pm * vbat_comp_;
+  }
+
+  static inline float clampf(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
   }
 
   // Cascaded Position -> Velocity -> Attitude -> Rate PID + X-quad mixer
@@ -118,19 +123,19 @@ public:
 
     float evx = sp_vx - s.vx;
     float evy = sp_vy - s.vy;
-    ivx_ = fmaxf(-0.15f, fminf(0.15f, ivx_ + ki_vel * evx * dt));
-    ivy_ = fmaxf(-0.15f, fminf(0.15f, ivy_ + ki_vel * evy * dt));
+    ivx_ = clampf(ivx_ + ki_vel * evx * dt, -0.15f, 0.15f);
+    ivy_ = clampf(ivy_ + ki_vel * evy * dt, -0.15f, 0.15f);
 
-    float sp_pitch = fmaxf(-0.35f, fminf(0.35f,  kp_vel * evx + ivx_ + s.dob_p));
-    float sp_roll  = fmaxf(-0.35f, fminf(0.35f, -kp_vel * evy - ivy_ + s.dob_r));
+    float sp_pitch = clampf( kp_vel * evx + ivx_ + s.dob_p, -0.35f, 0.35f);
+    float sp_roll  = clampf(-kp_vel * evy - ivy_ + s.dob_r, -0.35f, 0.35f);
 
     float sp_gr = kp_att * (sp_roll  - s.roll);
     float sp_gp = kp_att * (sp_pitch - s.pitch);
 
     float er = sp_gr - (gx_rps - s.gx_bias);
     float ep = sp_gp - (gy_rps - s.gy_bias);
-    ir_ = fmaxf(-120.0f, fminf(120.0f, ir_ + ki_rate * er * dt * 57.2958f));
-    ip_ = fmaxf(-120.0f, fminf(120.0f, ip_ + ki_rate * ep * dt * 57.2958f));
+    ir_ = clampf(ir_ + ki_rate * er * dt * 57.2958f, -120.0f, 120.0f);
+    ip_ = clampf(ip_ + ki_rate * ep * dt * 57.2958f, -120.0f, 120.0f);
 
     float dr = (gx_rps - prev_gx_) / dt;
     float dp = (gy_rps - prev_gy_) / dt;
@@ -139,7 +144,7 @@ public:
     float uR = kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f;
     float uP = kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f;
 
-    float thr = voltageFeedforward(base_thr_pm, s.vbat_filt);
+    float thr = base_thr_pm * vbat_comp_;
     // M1=FL(+R,+P), M2=FR(-R,+P), M3=RL(+R,-P), M4=RR(-R,-P)
     float m[4] = { thr + uR + uP, thr - uR + uP, thr + uR - uP, thr - uR - uP };
     for (int i = 0; i < 4; ++i) {

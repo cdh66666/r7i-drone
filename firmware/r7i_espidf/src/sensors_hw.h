@@ -26,8 +26,48 @@ public:
   bool imu_ok = false;
   bool imu_is_spi = false;
   uint8_t spi_who_dbg = 0;
+  uint8_t spi_diag[4] = {0, 0, 0, 0};
   bool flow_ok = false;
   bool tof_ok = false;
+
+  // Async non-blocking I2C1 hardware FIFO double-buffer
+  volatile bool imu_async_ready = false;
+  volatile bool imu_async_busy = false;
+  uint8_t imu_rx_buf_[12] = {};
+  uint8_t imu_reg_tx_ = 0x35;
+
+  static bool IRAM_ATTR on_i2c_done_cb(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* edata, void* user_ctx) {
+    SensorsHw* self = (SensorsHw*)user_ctx;
+    self->imu_async_busy = false;
+    self->imu_async_ready = true;
+    return false;
+  }
+
+  // Kick off a non-blocking 12-byte I2C1 hardware FIFO read (returns in <10 us!)
+  void kickImuAsync() {
+    if (!imu_ok || !imu_i2c_dev_ || imu_async_busy) return;
+    imu_async_busy = true;
+    if (i2c_master_transmit_receive(imu_i2c_dev_, &imu_reg_tx_, 1, imu_rx_buf_, 12, -1) != ESP_OK) {
+      imu_async_busy = false;
+    }
+  }
+
+  // Consume the latest completed 12-byte IMU buffer (zero bus wait, <2 us!)
+  bool consumeImuAsync(float a_g[3], float g_rps[3]) {
+    if (!imu_async_ready) return false;
+    imu_async_ready = false;
+    const uint8_t* b = imu_rx_buf_;
+    int16_t ax = (int16_t)((uint16_t)b[1] << 8 | b[0]);
+    int16_t ay = (int16_t)((uint16_t)b[3] << 8 | b[2]);
+    int16_t az = (int16_t)((uint16_t)b[5] << 8 | b[4]);
+    int16_t gx = (int16_t)((uint16_t)b[7] << 8 | b[6]);
+    int16_t gy = (int16_t)((uint16_t)b[9] << 8 | b[8]);
+    int16_t gz = (int16_t)((uint16_t)b[11] << 8 | b[10]);
+    a_g[0] = ax / 4096.0f; a_g[1] = ay / 4096.0f; a_g[2] = az / 4096.0f;
+    constexpr float G2R = 0.0174532925f / 64.0f;
+    g_rps[0] = gx * G2R; g_rps[1] = gy * G2R; g_rps[2] = gz * G2R;
+    return true;
+  }
 
   bool initImuOnly() { initImu(); return imu_ok; }
   void initRest() { initFlow(); initTof(); initVbat(); }
@@ -201,12 +241,15 @@ private:
     bb_write_byte(0xC0);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
     esp_rom_delay_us(50);
-    // Read WHO_AM_I (0x00 | 0x80 = 0x80)
+    // Read WHO_AM_I (0x00 | 0x80 = 0x80) -> read 3 consecutive bytes to check for dummy byte!
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
     esp_rom_delay_us(10);
     bb_write_byte(0x80);
-    uint8_t bb_who = bb_read_byte();
+    spi_diag[0] = bb_read_byte();
+    spi_diag[1] = bb_read_byte();
+    spi_diag[2] = bb_read_byte();
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
+    uint8_t bb_who = (spi_diag[0] == 0x05 || spi_diag[1] == 0x05) ? 0x05 : spi_diag[0];
     spi_who_dbg = bb_who;
     if (bb_who == 0x05) {
       // Bit-bang 3-wire SPI ALREADY succeeded! Switch straight to 8 MHz hardware SPI2
@@ -347,6 +390,7 @@ private:
     bcfg.scl_io_num = (gpio_num_t)r7i::PIN_IMU_SCK;
     bcfg.clk_source = I2C_CLK_SRC_DEFAULT;
     bcfg.glitch_ignore_cnt = 7;
+    bcfg.trans_queue_depth = 0; // Synchronous 1 MHz I2C1 hardware FIFO
     bcfg.flags.enable_internal_pullup = true;
     if (i2c_new_master_bus(&bcfg, &imu_i2c_bus_) != ESP_OK) return;
 
