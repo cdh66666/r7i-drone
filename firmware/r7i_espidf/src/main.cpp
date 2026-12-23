@@ -90,12 +90,15 @@ static void ctrl_task(void* arg) {
     int64_t t0_us = esp_timer_get_time();
     uint32_t dt_us = (uint32_t)(t0_us - last_us);
     last_us = t0_us;
+    float dt_s = (float)dt_us * 1e-6f;
+    if (dt_s < 0.0005f) dt_s = 0.0005f;
+    if (dt_s > 0.0030f) dt_s = 0.0030f;
 
     float a_g[3] = {0, 0, 1}, g_rps[3] = {0, 0, 0};
     if (g_hw.readImu(a_g, g_rps)) {
       g_imuCnt = g_imuCnt + 1u;
-      g_yawDeg = g_yawDeg + g_rps[2] * 57.2958f * (float)dt_us * 1e-6f;
-      g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g_rps[0], g_rps[1], g_rps[2], (float)dt_us * 1e-6f);
+      g_yawDeg = g_yawDeg + g_rps[2] * 57.2958f * dt_s;
+      g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g_rps[0], g_rps[1], g_rps[2], dt_s);
     }
     int64_t t1_us = esp_timer_get_time();
 
@@ -112,7 +115,7 @@ static void ctrl_task(void* arg) {
     float base_thr = (float)(g_armed ? g_thrCmd : 480u) + 180.0f * alt_err;
     if (base_thr < 120.0f) base_thr = 120.0f;
     if (base_thr > 720.0f) base_thr = 720.0f;
-    g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], r7i::CTRL_DT, calc_motors);
+    g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], dt_s, calc_motors);
     int64_t t2_us = esp_timer_get_time();
 
     int motors[4] = {0, 0, 0, 0};
