@@ -26,19 +26,23 @@ proto_ok = False
 last_ui_ts = 0.0
 last_drone_ts = 0.0
 
-def send_udp_stop_burst(n=3):
-    """Send UDP STOP burst to port 14551; require EXPLICIT arm==0 and thr==0."""
+def send_udp_stop_burst(seq=0, n=3):
+    """Send idempotent UDP STOP=<seq> burst to port 14551; require EXPLICIT arm==0 and thr==0."""
+    global cmd_seq
     confirmed = False
+    payload = f'STOP={seq}'.encode() if seq > 0 else b'STOP'
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0.25)
     try:
         for _ in range(n):
             try:
-                s.sendto(b'STOP', (DRONE_IP, 14551))
+                s.sendto(payload, (DRONE_IP, 14551))
                 data, _ = s.recvfrom(512)
                 d = json.loads(data.decode())
                 has_proto = ('arm' in d) and ('thr' in d)
                 with state_lock:
+                    if 'seq' in d:
+                        cmd_seq = max(cmd_seq, int(d['seq']))
                     latest_state.update(d)
                     latest_state['online'] = True
                     latest_state['protoOk'] = has_proto
@@ -68,7 +72,7 @@ def trigger_failsafe_stop(reason):
         cmd_thr = 0
         active_cid = None
         latest_state['failsafe'] = reason
-    udp_ok = send_udp_stop_burst(3)
+    udp_ok = send_udp_stop_burst(seq, 3)
     http_ok = send_http_post(f'/api/stop?seq={seq}', timeout=0.8)
     print(f'[FAILSAFE] {reason} -> udp_ok={udp_ok} http_ok={http_ok}', flush=True)
     return udp_ok or http_ok
@@ -143,6 +147,8 @@ def udp_rc_loop():
             has_proto = ('arm' in d) and ('thr' in d)
             last_drone_ts = time.monotonic()
             with state_lock:
+                if 'seq' in d:
+                    cmd_seq = max(cmd_seq, int(d['seq']))
                 proto_ok = has_proto
                 latest_state['rttMs'] = rtt
                 latest_state['online'] = True
@@ -256,8 +262,8 @@ window.addEventListener('keydown',e=>{
   if(e.key==='w'||e.key==='W')setThr(thr+2);
   if(e.key==='s'||e.key==='S')setThr(thr-2);
 });
-window.addEventListener('beforeunload',()=>{ try{navigator.sendBeacon('/api/stop');}catch(e){} });
-window.addEventListener('pagehide',()=>{ try{navigator.sendBeacon('/api/stop');}catch(e){} });
+window.addEventListener('beforeunload',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
+window.addEventListener('pagehide',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
 function drawHud(){
   const cv=document.getElementById('hud'),c=cv.getContext('2d'),w=cv.width,h=cv.height;
   c.clearRect(0,0,w,h);
@@ -340,6 +346,13 @@ class Handler(BaseHTTPRequestHandler):
         global cmd_thr, cmd_armed, active_cid, arm_epoch, cmd_seq, last_ui_ts
         path, qs = self._parse()
         if path == '/api/stop':
+            is_unload = (qs.get('unload', ['0'])[0] == '1')
+            cid = qs.get('cid', [None])[0]
+            if is_unload:
+                with state_lock:
+                    if (not cmd_armed) or (active_cid is None) or (cid != active_cid):
+                        self._send_json(200, {'ok': 1, 'ignored': 'passive_observer_unload'})
+                        return
             with state_lock:
                 arm_epoch += 1
                 cmd_seq += 1
@@ -348,7 +361,7 @@ class Handler(BaseHTTPRequestHandler):
                 cmd_thr = 0
                 active_cid = None
                 latest_state['failsafe'] = ''
-            udp_ok = send_udp_stop_burst(3)
+            udp_ok = send_udp_stop_burst(seq, 3)
             http_ok = send_http_post(f'/api/stop?seq={seq}', timeout=1.0)
             if udp_ok or http_ok:
                 self._send_json(200, {'ok': 1, 'confirmed': 1, 'udp': int(udp_ok), 'http': int(http_ok)})
@@ -385,7 +398,10 @@ class Handler(BaseHTTPRequestHandler):
                     active_cid = None
                     preempted = False
             if preempted:
-                send_udp_stop_burst(2)
+                with state_lock:
+                    cmd_seq += 1
+                    pseq = cmd_seq
+                send_udp_stop_burst(pseq, 2)
                 self._send_json(409, {'ok': 0, 'err': 'preempted_by_stop'})
             elif ok:
                 self._send_json(200, {'ok': 1, 'arm': int(want_arm)})

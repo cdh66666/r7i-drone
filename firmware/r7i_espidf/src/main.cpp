@@ -533,7 +533,8 @@ static esp_err_t stop_post_handler(httpd_req_t* req) {
   g_armed = false;
   g_thrCmd = 0;
   g_lastCmdMs = 0;
-  g_cmdSeq = (seq > g_cmdSeq) ? seq : (g_cmdSeq + 1);
+  if (seq > g_cmdSeq) g_cmdSeq = seq;
+  else if (seq == 0) g_cmdSeq = g_cmdSeq + 1;
   return httpd_resp_sendstr(req, "{\"ok\":1}");
 }
 
@@ -908,7 +909,12 @@ static void udp_fast_task(void* arg) {
         g_armed = false;
         g_thrCmd = 0;
         g_lastCmdMs = 0;
-        g_cmdSeq = g_cmdSeq + 1;
+        if (rx[4] == '=') {
+          uint32_t seq = (uint32_t)strtoul(rx + 5, nullptr, 10);
+          if (seq > g_cmdSeq) g_cmdSeq = seq;
+        } else {
+          g_cmdSeq = g_cmdSeq + 1;
+        }
       } else if (strncmp(rx, "THR=", 4) == 0) {
         if (g_armed) {
           int v = atoi(rx + 4);
@@ -919,11 +925,11 @@ static void udp_fast_task(void* arg) {
         }
       }
       int m = snprintf(tx, sizeof(tx),
-        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"arm\":%d,\"thr\":%lu}",
+        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"arm\":%d,\"thr\":%lu,\"seq\":%lu}",
         (double)g_imuHz, (unsigned long)g_execMaxUs,
         (double)(g_ekf.s.roll * 57.2958f), (double)(g_ekf.s.pitch * 57.2958f), (double)g_yawDeg,
         (unsigned)(g_ekf.s.vbat_filt * 1000.0f), (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
-        g_armed ? 1 : 0, (unsigned long)g_thrCmd);
+        g_armed ? 1 : 0, (unsigned long)g_thrCmd, (unsigned long)g_cmdSeq);
       sendto(s_rc, tx, m, 0, (struct sockaddr*)&peer, plen);
     }
     plen = sizeof(peer);
