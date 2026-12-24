@@ -480,35 +480,60 @@ static esp_err_t bb_get_handler(httpd_req_t* req) {
   return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
+static volatile uint32_t g_cmdSeq = 0;
+
 static esp_err_t arm_post_handler(httpd_req_t* req) {
-  char q[64] = {};
-  httpd_req_get_url_query_str(req, q, sizeof(q));
-  if (strstr(q, "on=1")) {
+  char q[64] = {}, v[16] = {};
+  bool wantArm = false;
+  uint32_t seq = 0;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+    if (httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK) wantArm = (atoi(v) != 0);
+    if (httpd_query_key_value(q, "seq", v, sizeof(v)) == ESP_OK) seq = (uint32_t)strtoul(v, nullptr, 10);
+  }
+  if (wantArm && seq > 0 && seq <= g_cmdSeq) {
+    httpd_resp_set_status(req, "409 Conflict");
+    return httpd_resp_sendstr(req, "{\"ok\":0,\"err\":\"stale_seq\"}");
+  }
+  if (seq > g_cmdSeq) g_cmdSeq = seq;
+  g_thrCmd = 0;
+  if (wantArm) {
     g_ekf.s.px = 0; g_ekf.s.py = 0;
     g_dtMaxUs = 0; g_dtMinUs = 999999; g_execMaxUs = 0; g_lateCnt = 0;
     g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
     g_armed = true;
   } else {
     g_armed = false;
-    g_thrCmd = 0;
   }
   return httpd_resp_sendstr(req, "{\"ok\":1}");
 }
 
 static esp_err_t stick_post_handler(httpd_req_t* req) {
+  if (!g_armed) {
+    g_thrCmd = 0;
+    return httpd_resp_sendstr(req, "{\"ok\":0,\"err\":\"disarmed\"}");
+  }
   char q[64] = {};
   httpd_req_get_url_query_str(req, q, sizeof(q));
   char val[16] = {};
   if (httpd_query_key_value(q, "thr", val, sizeof(val)) == ESP_OK) {
-    g_thrCmd = (uint32_t)atoi(val);
+    int v = atoi(val);
+    g_thrCmd = (uint32_t)(v < 0 ? 0 : (v > 1000 ? 1000 : v));
     g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
   }
   return httpd_resp_sendstr(req, "{\"ok\":1}");
 }
 
 static esp_err_t stop_post_handler(httpd_req_t* req) {
+  char q[64] = {}, v[16] = {};
+  uint32_t seq = 0;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+      httpd_query_key_value(q, "seq", v, sizeof(v)) == ESP_OK) {
+    seq = (uint32_t)strtoul(v, nullptr, 10);
+  }
   g_armed = false;
   g_thrCmd = 0;
+  g_lastCmdMs = 0;
+  g_cmdSeq = (seq > g_cmdSeq) ? seq : (g_cmdSeq + 1);
   return httpd_resp_sendstr(req, "{\"ok\":1}");
 }
 
@@ -883,6 +908,7 @@ static void udp_fast_task(void* arg) {
         g_armed = false;
         g_thrCmd = 0;
         g_lastCmdMs = 0;
+        g_cmdSeq = g_cmdSeq + 1;
       } else if (strncmp(rx, "THR=", 4) == 0) {
         if (g_armed) {
           int v = atoi(rx + 4);

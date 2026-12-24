@@ -1,4 +1,4 @@
-import socket, threading, time, json, urllib.request, os
+import socket, threading, time, json, urllib.request, urllib.parse, os
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 import numpy as np, cv2
@@ -11,7 +11,7 @@ DRONE_TIMEOUT_S = 1.0
 latest_state = {
     'imuHz': 0, 'exMax': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'vb': 0,
     'obs': 0, 'tx': 0, 'ty': 0, 'arm': 0, 'thr': 0, 'vidFps': 0.0,
-    'rttMs': 0.0, 'mode': 0, 'online': False, 'failsafe': ''
+    'rttMs': 0.0, 'mode': 0, 'online': False, 'protoOk': False, 'failsafe': ''
 }
 latest_jpg = b''
 vid_lock = threading.Lock()
@@ -19,11 +19,15 @@ state_lock = threading.Lock()
 
 cmd_thr = 0
 cmd_armed = False
+active_cid = None
+arm_epoch = 0
+cmd_seq = 0
+proto_ok = False
 last_ui_ts = 0.0
 last_drone_ts = 0.0
 
 def send_udp_stop_burst(n=3):
-    """Send UDP STOP burst to port 14551 and check if drone confirms arm==0."""
+    """Send UDP STOP burst to port 14551; require EXPLICIT arm==0 and thr==0."""
     confirmed = False
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0.25)
@@ -33,10 +37,12 @@ def send_udp_stop_burst(n=3):
                 s.sendto(b'STOP', (DRONE_IP, 14551))
                 data, _ = s.recvfrom(512)
                 d = json.loads(data.decode())
+                has_proto = ('arm' in d) and ('thr' in d)
                 with state_lock:
                     latest_state.update(d)
                     latest_state['online'] = True
-                if d.get('arm', 0) == 0:
+                    latest_state['protoOk'] = has_proto
+                if has_proto and d['arm'] == 0 and d['thr'] == 0:
                     confirmed = True
             except Exception:
                 pass
@@ -53,13 +59,17 @@ def send_http_post(path, timeout=1.0):
         return False
 
 def trigger_failsafe_stop(reason):
-    global cmd_armed, cmd_thr
+    global cmd_armed, cmd_thr, active_cid, arm_epoch, cmd_seq
     with state_lock:
+        arm_epoch += 1
+        cmd_seq += 1
+        seq = cmd_seq
         cmd_armed = False
         cmd_thr = 0
+        active_cid = None
         latest_state['failsafe'] = reason
     udp_ok = send_udp_stop_burst(3)
-    http_ok = send_http_post('/api/stop', timeout=0.8)
+    http_ok = send_http_post(f'/api/stop?seq={seq}', timeout=0.8)
     print(f'[FAILSAFE] {reason} -> udp_ok={udp_ok} http_ok={http_ok}', flush=True)
     return udp_ok or http_ok
 
@@ -104,38 +114,44 @@ def udp_vid_loop():
             pass
 
 def udp_rc_loop():
-    global cmd_armed, cmd_thr, last_drone_ts
+    global cmd_armed, cmd_thr, active_cid, last_drone_ts, proto_ok
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0.1)
     while True:
         t0 = time.perf_counter()
         now_m = time.monotonic()
         ui_alive = (last_ui_ts > 0.0) and ((now_m - last_ui_ts) <= UI_TIMEOUT_S)
+        drone_alive = (last_drone_ts > 0.0) and ((now_m - last_drone_ts) <= DRONE_TIMEOUT_S)
 
-        # P0 Safety Failsafe: if browser UI stops heartbeating while armed, immediately disarm + STOP
-        if cmd_armed and not ui_alive:
+        # P0 Safety Failsafes: disarm + STOP if EITHER drone telemetry OR active controller UI is lost
+        if cmd_armed and not drone_alive:
+            trigger_failsafe_stop('TELEMETRY_LOST')
+        elif cmd_armed and not ui_alive:
             trigger_failsafe_stop('UI_HEARTBEAT_LOST')
 
         try:
             with state_lock:
                 armed_now = cmd_armed
                 thr_now = cmd_thr
-            # Only send THR= when BOTH armed AND browser UI heartbeat is alive!
-            msg = f'THR={thr_now}'.encode() if (armed_now and ui_alive) else b'PING'
+                p_ok = proto_ok
+            # Only send THR= when armed, active UI alive, drone telemetry alive, AND protocol verified
+            msg = f'THR={thr_now}'.encode() if (armed_now and ui_alive and drone_alive and p_ok) else b'PING'
             s.sendto(msg, (DRONE_IP, 14551))
             data, _ = s.recvfrom(512)
             rtt = round((time.perf_counter() - t0) * 1000.0, 1)
             d = json.loads(data.decode())
+            has_proto = ('arm' in d) and ('thr' in d)
             last_drone_ts = time.monotonic()
             with state_lock:
+                proto_ok = has_proto
                 latest_state['rttMs'] = rtt
                 latest_state['online'] = True
-                # Trust ONLY real drone-reported telemetry (never overwrite 'arm' with local cmd_armed!)
+                latest_state['protoOk'] = has_proto
                 latest_state.update(d)
-                if 'arm' in d and d['arm'] == 0 and cmd_armed:
-                    # Drone disarmed itself (e.g. onboard failsafe) -> sync local state to disarmed
+                if has_proto and d['arm'] == 0 and cmd_armed:
                     cmd_armed = False
                     cmd_thr = 0
+                    active_cid = None
         except Exception:
             if (time.monotonic() - last_drone_ts) > DRONE_TIMEOUT_S:
                 with state_lock:
@@ -143,7 +159,7 @@ def udp_rc_loop():
                     latest_state['vidFps'] = 0.0
                     latest_state['arm'] = 0
 
-        rem = 0.025 - (time.perf_counter() - t0)
+        rem = 0.020 - (time.perf_counter() - t0)
         if rem > 0: time.sleep(rem)
 
 GCS_HTML = r"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>R7i 专业地面站控制台 (UDP 18fps / 50Hz)</title>
@@ -174,7 +190,7 @@ canvas{width:100%;background:#070b14;border-radius:8px;border:1px solid #263450;
   <div class="card">
     <h3>实时 FPV 图传（绿框=目标跟踪 | 青箭头=避障转向）</h3>
     <img src="/mjpeg" style="width:100%;border-radius:8px;border:1px solid #263450;background:#070b14">
-    <div style="margin-top:8px;font-size:12px;color:#94a3b8">快捷键：<b>W / S</b> 加减油门 · <b>空格 Space</b> 一键急停断桨 · 关页面 0.5s 自动断桨</div>
+    <div style="margin-top:8px;font-size:12px;color:#94a3b8">快捷键：<b>W / S</b> 加减油门 · <b>空格 Space</b> 一键急停断桨 · 关页面/断联 0.5s 自动断桨</div>
   </div>
   <div class="card">
     <h3>人工地平仪 & 实时传感器遥测</h3>
@@ -203,7 +219,8 @@ canvas{width:100%;background:#070b14;border-radius:8px;border:1px solid #263450;
   </div>
 </div>
 <script>
-let st={arm:0,online:false,roll:0,pitch:0,yaw:0}, thr=0;
+const CID = Math.random().toString(36).slice(2, 10);
+let st={arm:0,online:false,protoOk:false,roll:0,pitch:0,yaw:0}, thr=0;
 function showAlert(msg){
   const b=document.getElementById('alertBanner');
   if(!msg){b.style.display='none';b.textContent='';return;}
@@ -214,24 +231,25 @@ async function stopAll(){
   try{
     const r=await fetch('/api/stop',{method:'POST'});
     const j=await r.json();
-    if(!r.ok||!j.ok) showAlert('⚠️ 急停指令未收到飞控确认（可能断联），请立即物理断电！');
+    if(!r.ok||!j.ok) showAlert('⚠️ 急停指令未收到飞控显式确认（arm=0,thr=0），请立即物理断电！');
     else showAlert('');
   }catch(e){ showAlert('⚠️ 本地地面站通信异常，请立即物理断电！'); }
 }
 async function toggleArm(){
   if(st.arm){await stopAll();return;}
   if(!st.online){showAlert('⚠️ 飞控离线，禁止解锁！');return;}
+  if(!st.protoOk){showAlert('⚠️ 飞控固件协议过旧（缺少 arm/thr 字段），禁止解锁！');return;}
   if(confirm('确认周围安全、手远离桨叶并解锁电机？')){
     thr=0;document.getElementById('ts').value=0;document.getElementById('tv').textContent='0%';
     try{
-      const r=await fetch('/api/arm?on=1',{method:'POST'});
+      const r=await fetch('/api/arm?on=1&cid='+CID,{method:'POST'});
       const j=await r.json();
-      if(!r.ok||!j.ok) showAlert('⚠️ 解锁失败：飞控未响应');
+      if(!r.ok||!j.ok) showAlert('⚠️ 解锁失败：'+(j.err||'飞控未响应'));
       else showAlert('');
     }catch(e){ showAlert('⚠️ 解锁请求异常'); }
   }
 }
-function setThr(v){thr=Math.max(0,Math.min(100,+v));document.getElementById('ts').value=thr;document.getElementById('tv').textContent=thr+'%';fetch('/api/thr?v='+Math.round(thr*10),{method:'POST'});}
+function setThr(v){thr=Math.max(0,Math.min(100,+v));document.getElementById('ts').value=thr;document.getElementById('tv').textContent=thr+'%';fetch('/api/thr?v='+Math.round(thr*10)+'&cid='+CID,{method:'POST'});}
 function setMode(m){fetch('/api/mode?m='+m,{method:'POST'});for(let i=0;i<3;i++)document.getElementById('m'+i).className='mbtn'+(i===m?' on':'');}
 window.addEventListener('keydown',e=>{
   if(e.code==='Space'){e.preventDefault();stopAll();}
@@ -254,7 +272,7 @@ function drawHud(){
 }
 async function poll(){
   try{
-    const d=await (await fetch('/api/state')).json(); st=d;
+    const d=await (await fetch('/api/state?cid='+CID)).json(); st=d;
     const linkEl=document.getElementById('link');
     if(!d.online){
       linkEl.textContent='🔴 飞控离线 OFFLINE';
@@ -268,8 +286,8 @@ async function poll(){
     document.getElementById('att').textContent=`${d.roll}° / ${d.pitch}° / ${d.yaw}°`;
     document.getElementById('vis').textContent=`(${d.tx},${d.ty}) / ${d.obs}`;
     const ab=document.getElementById('armBtn');
-    ab.disabled=!d.online && !d.arm;
-    ab.textContent=!d.online?'飞控离线（禁止解锁）':(d.arm?'✅ 机端已解锁（点此上锁）':'解锁电机（二次确认）');
+    ab.disabled=(!d.online || !d.protoOk) && !d.arm;
+    ab.textContent=!d.online?'飞控离线（禁止解锁）':(!d.protoOk?'旧固件（禁止解锁）':(d.arm?'✅ 机端已解锁（点此上锁）':'解锁电机（二次确认）'));
     ab.className='arm'+(d.arm?' on':'');
     if(!d.arm && thr>0){thr=0;document.getElementById('ts').value=0;document.getElementById('tv').textContent='0%';}
     drawHud();
@@ -288,18 +306,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _parse(self):
+        u = urllib.parse.urlsplit(self.path)
+        return u.path, urllib.parse.parse_qs(u.query)
+
     def do_GET(self):
         global last_ui_ts
-        if self.path == '/':
-            last_ui_ts = time.monotonic()
+        path, qs = self._parse()
+        if path == '/':
             b = GCS_HTML.encode('utf-8')
             self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
-        elif self.path == '/api/state':
-            last_ui_ts = time.monotonic()
+        elif path == '/api/state':
+            cid = qs.get('cid', [None])[0]
             with state_lock:
+                # ONLY the active controller session can renew last_ui_ts! Passive observers cannot.
+                if cmd_armed and active_cid is not None and cid == active_cid:
+                    last_ui_ts = time.monotonic()
                 snap = dict(latest_state)
             self._send_json(200, snap)
-        elif self.path == '/mjpeg':
+        elif path == '/mjpeg':
             self.send_response(200); self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame'); self.end_headers()
             try:
                 while True:
@@ -312,44 +337,74 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
-        global cmd_thr, cmd_armed, last_ui_ts
-        if self.path.startswith('/api/stop'):
+        global cmd_thr, cmd_armed, active_cid, arm_epoch, cmd_seq, last_ui_ts
+        path, qs = self._parse()
+        if path == '/api/stop':
             with state_lock:
+                arm_epoch += 1
+                cmd_seq += 1
+                seq = cmd_seq
                 cmd_armed = False
                 cmd_thr = 0
+                active_cid = None
                 latest_state['failsafe'] = ''
             udp_ok = send_udp_stop_burst(3)
-            http_ok = send_http_post('/api/stop', timeout=1.0)
+            http_ok = send_http_post(f'/api/stop?seq={seq}', timeout=1.0)
             if udp_ok or http_ok:
                 self._send_json(200, {'ok': 1, 'confirmed': 1, 'udp': int(udp_ok), 'http': int(http_ok)})
             else:
                 self._send_json(504, {'ok': 0, 'confirmed': 0, 'err': 'drone_unreachable'})
-        elif self.path.startswith('/api/arm'):
-            last_ui_ts = time.monotonic()
-            want_arm = ('on=1' in self.path)
+        elif path == '/api/arm':
+            want_arm = (qs.get('on', ['0'])[0] == '1')
+            cid = qs.get('cid', ['default'])[0]
             with state_lock:
+                if want_arm and not proto_ok:
+                    self._send_json(409, {'ok': 0, 'err': 'legacy_proto_rejected'})
+                    return
+                my_epoch = arm_epoch
+                cmd_seq += 1
+                seq = cmd_seq
                 cmd_thr = 0
                 latest_state['failsafe'] = ''
-            ok = send_http_post('/api/arm?on=' + ('1' if want_arm else '0'), timeout=1.5)
-            if ok:
-                with state_lock:
+            ok = send_http_post(f'/api/arm?on={1 if want_arm else 0}&seq={seq}', timeout=1.5)
+            with state_lock:
+                if want_arm and arm_epoch != my_epoch:
+                    # A STOP happened while ARM was in flight! Reject & ensure drone is disarmed.
+                    cmd_armed = False
+                    cmd_thr = 0
+                    active_cid = None
+                    preempted = True
+                elif ok:
                     cmd_armed = want_arm
+                    active_cid = cid if want_arm else None
+                    if want_arm:
+                        last_ui_ts = time.monotonic()
+                    preempted = False
+                else:
+                    cmd_armed = False
+                    active_cid = None
+                    preempted = False
+            if preempted:
+                send_udp_stop_burst(2)
+                self._send_json(409, {'ok': 0, 'err': 'preempted_by_stop'})
+            elif ok:
                 self._send_json(200, {'ok': 1, 'arm': int(want_arm)})
             else:
-                with state_lock:
-                    cmd_armed = False
                 self._send_json(504, {'ok': 0, 'err': 'drone_unreachable'})
-        elif self.path.startswith('/api/thr'):
-            last_ui_ts = time.monotonic()
+        elif path == '/api/thr':
+            cid = qs.get('cid', [None])[0]
             try:
-                v = max(0, min(1000, int(self.path.split('v=')[1])))
+                v = max(0, min(1000, int(qs.get('v', ['0'])[0])))
                 with state_lock:
-                    cmd_thr = v if cmd_armed else 0
+                    if cmd_armed and active_cid is not None and cid == active_cid:
+                        last_ui_ts = time.monotonic()
+                        cmd_thr = v
+                    else:
+                        cmd_thr = 0
                 self._send_json(200, {'ok': 1, 'thr': cmd_thr})
             except Exception:
                 self._send_json(400, {'ok': 0, 'err': 'bad_thr'})
-        elif self.path.startswith('/api/mode'):
-            last_ui_ts = time.monotonic()
+        elif path == '/api/mode':
             ok = send_http_post(self.path, timeout=1.0)
             if ok: self._send_json(200, {'ok': 1})
             else: self._send_json(504, {'ok': 0, 'err': 'drone_unreachable'})
