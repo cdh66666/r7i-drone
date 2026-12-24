@@ -283,32 +283,26 @@ static void vision_task(void* arg) {
         // Heartbeat LED blink: 2Hz steady when disarmed, 5Hz fast when armed!
         uint32_t blinkDiv = g_armed ? 2u : 5u;
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
-        // Ultra-fast 20fps UDP video push: 80x60 4-bit packed = 2400B = ONLY 2 UDP pkts!
+        // True 20.0 Hz SINGLE-PACKET UDP video push: 64x44 4-bit = 1408B = 1 UDP pkt/frame (zero fragmentation!)
         int64_t now = esp_timer_get_time();
         if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
           uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
           g_udpFrameId = fid;
-          static uint8_t pk[2400];
-          for (int y = 0; y < 60; ++y) {
-            const uint8_t* r0 = g_grayLatest + (y * 2) * 160;
-            const uint8_t* r1 = r0 + 160;
-            uint8_t* out = pk + y * 40;
-            for (int x = 0; x < 40; ++x) {
-              uint8_t p0 = (uint8_t)(((uint16_t)r0[x*4] + r0[x*4+1] + r1[x*4] + r1[x*4+1]) >> 6);
-              uint8_t p1 = (uint8_t)(((uint16_t)r0[x*4+2] + r0[x*4+3] + r1[x*4+2] + r1[x*4+3]) >> 6);
-              out[x] = (uint8_t)((p0 << 4) | (p1 & 0x0F));
-            }
-          }
-          static uint8_t pkt[1208];
+          static uint8_t pkt[1416];
           pkt[0] = 0x52; pkt[1] = 0x37; // 'R','7'
           pkt[2] = (uint8_t)(fid & 0xFF); pkt[3] = (uint8_t)(fid >> 8);
-          pkt[5] = 2; pkt[6] = 80; pkt[7] = 60; // 2 pkts, 4-bit packed 80x60
-          for (uint8_t p = 0; p < 2; ++p) {
-            pkt[4] = p;
-            memcpy(pkt + 8, pk + p * 1200, 1200);
-            sendto(g_udpVidSock, pkt, sizeof(pkt), 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
-            taskYIELD();
+          pkt[4] = 0; pkt[5] = 1; pkt[6] = 64; pkt[7] = 44; // 1 pkt/frame, 64x44 4-bit
+          uint8_t* out = pkt + 8;
+          for (int y = 0; y < 44; ++y) {
+            int sy = (y * 120) / 44;
+            const uint8_t* row = g_grayLatest + sy * 160;
+            for (int x = 0; x < 32; ++x) {
+              uint8_t p0 = row[(x * 2 * 160) / 64] >> 4;
+              uint8_t p1 = row[((x * 2 + 1) * 160) / 64] >> 4;
+              out[y * 32 + x] = (uint8_t)((p0 << 4) | (p1 & 0x0F));
+            }
           }
+          sendto(g_udpVidSock, pkt, sizeof(pkt), 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
         }
         f_cnt++;
         if (now - t_fps >= 1000000LL) {
