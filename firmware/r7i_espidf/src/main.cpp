@@ -407,6 +407,7 @@ setInterval(poll,150);poll();pullCam();
 </script></body></html>)HTML";
 
 static esp_err_t index_get_handler(httpd_req_t* req) {
+  httpd_resp_set_hdr(req, "Connection", "close");
   httpd_resp_set_type(req, "text/html; charset=utf-8");
   return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
 }
@@ -734,6 +735,9 @@ static void start_http_server() {
   cfg.core_id = 0;
   cfg.stack_size = 8192;
   cfg.max_uri_handlers = 18;
+  cfg.max_open_sockets = 7;
+  cfg.recv_wait_timeout = 3;
+  cfg.send_wait_timeout = 3;
   cfg.lru_purge_enable = true;
   httpd_handle_t srv = nullptr;
   if (httpd_start(&srv, &cfg) == ESP_OK) {
@@ -776,6 +780,9 @@ static void start_http_server() {
   scfg.ctrl_port = 32769;
   scfg.core_id = 0;
   scfg.stack_size = 6144;
+  scfg.max_open_sockets = 4;
+  scfg.recv_wait_timeout = 3;
+  scfg.send_wait_timeout = 3;
   scfg.lru_purge_enable = true;
   httpd_handle_t ssrv = nullptr;
   if (httpd_start(&ssrv, &scfg) == ESP_OK) {
