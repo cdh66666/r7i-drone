@@ -43,6 +43,12 @@ static volatile uint32_t g_lateCnt = 0;
 static volatile uint32_t g_imuCnt = 0, g_flowCnt = 0, g_tofCnt = 0, g_mavCnt = 0;
 static volatile float g_imuHz = 0, g_flowHz = 0, g_tofHz = 0, g_mavHz = 0;
 static volatile float g_yawDeg = 0.0f;
+static volatile uint8_t g_visMode = 0; // 0=Hover, 1=ObstacleAvoid, 2=TargetTrack
+static volatile int8_t g_txPwrQ = 56;  // quarter-dBm (56=14.0dBm empirical sweet spot)
+static volatile uint8_t g_apCh = 6;
+static volatile int g_chBestScore = 0;
+static char g_staIp[20] = "";
+static esp_netif_t* g_staNetif = nullptr;
 
 struct BbSample {
   uint32_t ms;
@@ -286,6 +292,8 @@ static void vision_task(void* arg) {
 }
 
 static esp_err_t vis_raw_handler(httpd_req_t* req) {
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_type(req, "application/octet-stream");
   httpd_resp_send_chunk(req, (const char*)g_grayLatest, sizeof(g_grayLatest));
   httpd_resp_send_chunk(req, (const char*)g_vio.curEdge(), OnboardVio::N);
@@ -308,44 +316,64 @@ static esp_err_t cam_jpg_handler(httpd_req_t* req) {
   return res;
 }
 
-// Built-in Web Debug Console at http://192.168.4.1/ (zero external deps, Core 0)
-static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>R7i 原生 ESP-IDF 6.0.1 实时调试台</title>
-<style>body{margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;padding:16px}h1{font-size:18px;margin:0 0 12px;color:#38bdf8}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}.card{background:#131c31;border:1px solid #263450;border-radius:10px;padding:12px}.lbl{font-size:12px;color:#94a3b8}.val{font-size:20px;font-weight:700;margin-top:4px}canvas{width:100%;height:180px;background:#070b14;border:1px solid #263450;border-radius:8px;display:block}button{background:#ef4444;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;margin-right:8px}</style></head>
-<body><h1>R7i 原生 ESP-IDF 6.0.1 实时调试控制台</h1>
+// Built-in Web Debug Console at http://<ip>/ (zero external deps, Core 0)
+static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>R7i 机载实时监控 HUD</title>
+<style>body{margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;padding:12px}h1{font-size:17px;margin:0 0 10px;color:#38bdf8}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;margin-bottom:10px}.card{background:#131c31;border:1px solid #263450;border-radius:8px;padding:9px}.lbl{font-size:11px;color:#94a3b8}.val{font-size:16px;font-weight:700;margin-top:3px}canvas{width:100%;background:#070b14;border:1px solid #263450;border-radius:8px;display:block}button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:7px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer;margin:0 6px 6px 0}button.on{background:#0284c7;border-color:#38bdf8;color:#fff}button.stop{background:#dc2626;border-color:#f87171;color:#fff}</style></head>
+<body><h1>R7i 机载实时监控 HUD (ESP-IDF 6.1.1)</h1>
 <div class="grid">
-  <div class="card"><div class="lbl">固件版本</div><div class="val" id="ver" style="font-size:13px">-</div></div>
-  <div class="card"><div class="lbl">500Hz 周期 (min/max µs)</div><div class="val" id="dt" style="color:#22c55e">-</div></div>
-  <div class="card"><div class="lbl">单步耗时 (cur/max µs)</div><div class="val" id="ex" style="color:#38bdf8">-</div></div>
-  <div class="card"><div class="lbl">图传帧率 / 视觉能量</div><div class="val" id="camstat" style="color:#a855f7">-</div></div>
-  <div class="card"><div class="lbl">姿态 Roll / Pitch</div><div class="val" id="att">-</div></div>
-  <div class="card"><div class="lbl">位置 px / py / 高度</div><div class="val" id="pos">-</div></div>
-  <div class="card"><div class="lbl">电池 / 4外设</div><div class="val" id="vb">-</div></div>
+  <div class="card"><div class="lbl">IMU / 执行最大耗时</div><div class="val" id="ex" style="color:#38bdf8">-</div></div>
+  <div class="card"><div class="lbl">视觉帧率 / 置信度</div><div class="val" id="camstat" style="color:#a855f7">-</div></div>
+  <div class="card"><div class="lbl">姿态 Roll / Pitch / Yaw</div><div class="val" id="att">-</div></div>
+  <div class="card"><div class="lbl">位置 X / Y / 高度</div><div class="val" id="pos">-</div></div>
+  <div class="card"><div class="lbl">Wi-Fi 信道 / 功率 / STA</div><div class="val" id="wf" style="color:#22c55e">-</div></div>
+  <div class="card"><div class="lbl">电池 / 外设</div><div class="val" id="vb">-</div></div>
 </div>
-<div style="margin-bottom:12px"><button onclick="fetch('/api/stop',{method:'POST'})">🛑 急停上锁</button><button style="background:#38bdf8;color:#04111d" onclick="fetch('/api/resetstats',{method:'POST'});trail.length=0;">🔄 重置统计与轨迹</button></div>
-<div style="display:grid;grid-template-columns:1fr 240px 340px;gap:12px;align-items:start"><canvas id="cv"></canvas><canvas id="traj" style="height:180px"></canvas><img id="cam" style="width:100%;border-radius:8px;border:1px solid #263450;background:#070b14" src="http://192.168.4.1:81/stream"></div>
+<div style="margin-bottom:8px">
+  <button class="stop" onclick="fetch('/api/stop',{method:'POST'})">急停上锁</button>
+  <button id="m0" onclick="setM(0)">悬停模式</button>
+  <button id="m1" onclick="setM(1)">自主避障</button>
+  <button id="m2" onclick="setM(2)">目标跟踪</button>
+  <button onclick="fetch('/api/resetstats',{method:'POST'});trail.length=0;">重置统计</button>
+  <button onclick="location.href='/api/bb'">导出黑匣子CSV</button>
+</div>
+<div style="display:grid;grid-template-columns:320px 1fr 220px;gap:10px;align-items:start">
+  <canvas id="cam" width="320" height="240" style="height:240px"></canvas>
+  <canvas id="cv" style="height:240px"></canvas>
+  <canvas id="traj" style="height:240px"></canvas>
+</div>
 <script>
-const hist=[],trail=[];const cv=document.getElementById('cv'),tr=document.getElementById('traj');
-function draw(){const w=cv.clientWidth||420,h=180;cv.width=w;cv.height=h;const c=cv.getContext('2d');c.clearRect(0,0,w,h);
-c.strokeStyle='#22c55e55';c.beginPath();c.moveTo(0,h*0.2);c.lineTo(w,h*0.2);c.stroke();
+const hist=[],trail=[];let st={obsSteer:0,tgtX:0,tgtY:0,visMode:0};
+const cv=document.getElementById('cv'),tr=document.getElementById('traj'),cam=document.getElementById('cam'),cc=cam.getContext('2d');
+const off=document.createElement('canvas');off.width=160;off.height=120;const oc=off.getContext('2d'),img=oc.createImageData(160,120);
+function setM(m){fetch('/api/mode?m='+m,{method:'POST'});}
+function draw(){const w=cv.clientWidth||360,h=240;cv.width=w;cv.height=h;const c=cv.getContext('2d');c.clearRect(0,0,w,h);
+c.strokeStyle='#22c55e55';c.beginPath();c.moveTo(0,h*0.44);c.lineTo(w,h*0.44);c.stroke();
 c.strokeStyle='#38bdf8';c.lineWidth=2;c.beginPath();
 hist.forEach((v,i)=>{const x=i*(w/120),y=h-Math.min(h-4,Math.max(4,(v/2000)*h));if(!i)c.moveTo(x,y);else c.lineTo(x,y);});c.stroke();
-c.fillStyle='#94a3b8';c.font='12px monospace';c.fillText('Core 1 500Hz execUs (0..2000 µs)',8,16);
-const tw=tr.clientWidth||240,th=180;tr.width=tw;tr.height=th;const g=tr.getContext('2d');g.clearRect(0,0,tw,th);
+c.fillStyle='#94a3b8';c.font='12px monospace';c.fillText('Core1 execUs (线=1116us)',8,16);
+const tw=tr.clientWidth||220,th=240;tr.width=tw;tr.height=th;const g=tr.getContext('2d');g.clearRect(0,0,tw,th);
 g.strokeStyle='#334155';g.beginPath();g.moveTo(tw/2,0);g.lineTo(tw/2,th);g.moveTo(0,th/2);g.lineTo(tw,th/2);g.stroke();
 g.strokeStyle='#22c55e';g.lineWidth=2;g.beginPath();
 trail.forEach((p,i)=>{const x=tw/2+p[0]*80,y=th/2-p[1]*80;if(!i)g.moveTo(x,y);else g.lineTo(x,y);});g.stroke();
 if(trail.length){const l=trail[trail.length-1];g.fillStyle='#f59e0b';g.beginPath();g.arc(tw/2+l[0]*80,th/2-l[1]*80,4,0,6.28);g.fill();}
-g.fillStyle='#94a3b8';g.font='12px monospace';g.fillText('2D 轨迹 (±1m)',8,16);}
-async function poll(){try{const r=await fetch('/api/state');const d=await r.json();
-document.getElementById('ver').textContent=d.ver;
-document.getElementById('dt').textContent=d.minUs+' / '+d.maxUs;
-document.getElementById('ex').textContent=d.execUs+' / '+d.execMaxUs;
-document.getElementById('camstat').textContent=d.camFps+' fps / E:'+d.visE;
-document.getElementById('att').textContent=d.roll+'° / '+d.pitch+'°';
+g.fillStyle='#94a3b8';g.font='12px monospace';g.fillText('2D 融合轨迹 (±1m)',8,16);}
+async function poll(){try{const r=await fetch('/api/state');const d=await r.json();st=d;
+document.getElementById('ex').textContent=d.imuHz+'Hz / '+d.execMaxUs+'us';
+document.getElementById('camstat').textContent=d.camFps+'fps / '+d.visConf+'%';
+document.getElementById('att').textContent=d.roll+' / '+d.pitch+' / '+d.yaw+'°';
 document.getElementById('pos').textContent=d.px+' / '+d.py+' / '+d.altEst+'mm';
-document.getElementById('vb').textContent=(d.vb/1000).toFixed(2)+'V (I:'+d.imu+' C:'+d.camOk+' F:'+d.flowOk+' T:'+d.tofOk+')';
+document.getElementById('wf').textContent='CH'+d.apCh+' / '+(d.txPwr*0.25)+'dBm '+(d.staIp||'AP');
+document.getElementById('vb').textContent=(d.vb/1000).toFixed(2)+'V (I'+d.imu+'C'+d.camOk+'F'+d.flowOk+'T'+d.tofOk+')';
+for(let i=0;i<3;i++)document.getElementById('m'+i).className=(d.visMode===i)?'on':'';
 hist.push(d.execUs);if(hist.length>120)hist.shift();trail.push([d.px,d.py]);if(trail.length>200)trail.shift();draw();}catch(e){}}
-setInterval(poll,200);poll();
+async function pullCam(){try{const r=await fetch('http://'+location.hostname+':81/stream');const b=new Uint8Array(await r.arrayBuffer());
+if(b.length>=19200){const p=img.data;for(let i=0,j=0;i<19200;i++,j+=4){const v=b[i];p[j]=v;p[j+1]=v;p[j+2]=v;p[j+3]=255;}
+oc.putImageData(img,0,0);cc.drawImage(off,0,0,320,240);
+const tx=160+st.tgtX*160,ty=120+st.tgtY*120;cc.strokeStyle='#22c55e';cc.lineWidth=2;
+cc.beginPath();cc.moveTo(tx-10,ty);cc.lineTo(tx+10,ty);cc.moveTo(tx,ty-10);cc.lineTo(tx,ty+10);cc.stroke();
+cc.strokeStyle='#38bdf8';cc.lineWidth=3;cc.beginPath();cc.moveTo(160,215);cc.lineTo(160+st.obsSteer*90,215);cc.stroke();
+}}catch(e){}setTimeout(pullCam,60);}
+setInterval(poll,150);poll();pullCam();
 </script></body></html>)HTML";
 
 static esp_err_t index_get_handler(httpd_req_t* req) {
@@ -359,11 +387,12 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 }
 
 static esp_err_t state_get_handler(httpd_req_t* req) {
-  char buf[640];
+  char buf[768];
   int n = snprintf(buf, sizeof(buf),
-    "{\"ver\":\"r7i-espidf-6.0.1-vio-spi2-ready\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"spiDiag\":[%u,%u,%u,%u],\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+    "{\"ver\":\"r7i-espidf-6.1.1-hud-rf\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"spiDiag\":[%u,%u,%u,%u],\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
     "\"execUs\":%lu,\"execMaxUs\":%lu,\"imuHz\":%.1f,\"flowHz\":%.1f,\"tofHz\":%.1f,\"mavHz\":%.1f,"
-    "\"camOk\":%d,\"camErr\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"obsSteer\":%.2f,\"tgtX\":%.2f,\"tgtY\":%.2f,"
+    "\"camOk\":%d,\"camErr\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"obsSteer\":%.2f,\"tgtX\":%.2f,\"tgtY\":%.2f,\"visMode\":%u,"
+    "\"apCh\":%u,\"chScore\":%d,\"txPwr\":%d,\"staIp\":\"%s\","
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
     "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"rpm\":[0,0,0,0]}",
     g_hw.imu_is_spi ? 1000 : 448, g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg,
@@ -371,7 +400,8 @@ static esp_err_t state_get_handler(httpd_req_t* req) {
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
     (unsigned long)g_execUs, (unsigned long)g_execMaxUs,
     (double)g_imuHz, (double)g_flowHz, (double)g_tofHz, (double)g_mavHz,
-    g_camOk ? 1 : 0, (int)g_camErr, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount, (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
+    g_camOk ? 1 : 0, (int)g_camErr, (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy, (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount, (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY, (unsigned)g_visMode,
+    (unsigned)g_apCh, (int)g_chBestScore, (int)g_txPwrQ, g_staIp,
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
@@ -556,11 +586,121 @@ static esp_err_t esc_mute_get_handler(httpd_req_t* req) {
   return ESP_OK;
 }
 
+static uint8_t scan_best_channel(int scores[14], int* outApCount) {
+  for (int i = 0; i < 14; ++i) scores[i] = 0;
+  wifi_scan_config_t sc = {};
+  sc.show_hidden = true;
+  sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+  sc.scan_time.active.min = 30;
+  sc.scan_time.active.max = 80;
+  if (esp_wifi_scan_start(&sc, true) != ESP_OK) {
+    if (outApCount) *outApCount = 0;
+    return g_apCh;
+  }
+  uint16_t n = 0;
+  esp_wifi_scan_get_ap_num(&n);
+  if (n > 32) n = 32;
+  wifi_ap_record_t recs[32];
+  if (n > 0) esp_wifi_scan_get_ap_records(&n, recs);
+  if (outApCount) *outApCount = (int)n;
+  static const float kOv[5] = {1.00f, 0.75f, 0.45f, 0.20f, 0.05f};
+  for (uint16_t i = 0; i < n; ++i) {
+    int c = recs[i].primary;
+    int pwr = recs[i].rssi + 100;
+    if (pwr < 1) pwr = 1;
+    for (int ch = 1; ch <= 13; ++ch) {
+      int d = abs(ch - c);
+      if (d <= 4) scores[ch] += (int)(pwr * kOv[d]);
+    }
+  }
+  uint8_t best = 1;
+  int bestS = scores[1];
+  for (uint8_t ch = 2; ch <= 13; ++ch) {
+    if (scores[ch] < bestS) { bestS = scores[ch]; best = ch; }
+  }
+  g_chBestScore = bestS;
+  return best;
+}
+
+static esp_err_t mode_post_handler(httpd_req_t* req) {
+  char q[32] = {}, v[8] = {};
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+      httpd_query_key_value(q, "m", v, sizeof(v)) == ESP_OK) {
+    int m = atoi(v);
+    if (m >= 0 && m <= 2) g_visMode = (uint8_t)m;
+  }
+  char out[48];
+  snprintf(out, sizeof(out), "{\"ok\":1,\"visMode\":%u}", (unsigned)g_visMode);
+  return httpd_resp_sendstr(req, out);
+}
+
+static esp_err_t txpwr_post_handler(httpd_req_t* req) {
+  char q[32] = {}, v[8] = {};
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+      httpd_query_key_value(q, "q", v, sizeof(v)) == ESP_OK) {
+    int p = atoi(v);
+    if (p < 8) p = 8;
+    if (p > 80) p = 80;
+    if (esp_wifi_set_max_tx_power((int8_t)p) == ESP_OK) {
+      int8_t actual = p;
+      esp_wifi_get_max_tx_power(&actual);
+      g_txPwrQ = actual;
+    }
+  }
+  char out[64];
+  snprintf(out, sizeof(out), "{\"ok\":1,\"txPwr\":%d,\"dbm\":%.2f}", (int)g_txPwrQ, (double)g_txPwrQ * 0.25);
+  return httpd_resp_sendstr(req, out);
+}
+
+static esp_err_t scan_get_handler(httpd_req_t* req) {
+  char q[32] = {};
+  bool apply = (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "apply=1") != nullptr);
+  int scores[14], apCnt = 0;
+  uint8_t best = scan_best_channel(scores, &apCnt);
+  if (apply && g_staIp[0] == '\0' && best != g_apCh) {
+    wifi_config_t ap_cfg = {};
+    esp_wifi_get_config(WIFI_IF_AP, &ap_cfg);
+    ap_cfg.ap.channel = best;
+    esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+    g_apCh = best;
+  }
+  char out[256];
+  snprintf(out, sizeof(out),
+    "{\"ok\":1,\"aps\":%d,\"bestCh\":%u,\"apCh\":%u,\"scores\":[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]}",
+    apCnt, (unsigned)best, (unsigned)g_apCh,
+    scores[1], scores[2], scores[3], scores[4], scores[5], scores[6], scores[7],
+    scores[8], scores[9], scores[10], scores[11], scores[12], scores[13]);
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_sendstr(req, out);
+}
+
+static esp_err_t wifi_post_handler(httpd_req_t* req) {
+  char body[160] = {};
+  int r = httpd_req_recv(req, body, sizeof(body) - 1);
+  if (r <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+  body[r] = '\0';
+  char ssid[36] = {}, pass[68] = {};
+  httpd_query_key_value(body, "ssid", ssid, sizeof(ssid));
+  httpd_query_key_value(body, "pass", pass, sizeof(pass));
+  if (ssid[0] == '\0') {
+    esp_wifi_disconnect();
+    g_staIp[0] = '\0';
+    return httpd_resp_sendstr(req, "{\"ok\":1,\"sta\":\"disconnected\"}");
+  }
+  wifi_config_t sta_cfg = {};
+  snprintf((char*)sta_cfg.sta.ssid, sizeof(sta_cfg.sta.ssid), "%s", ssid);
+  snprintf((char*)sta_cfg.sta.password, sizeof(sta_cfg.sta.password), "%s", pass);
+  esp_wifi_disconnect();
+  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
+  esp_wifi_connect();
+  return httpd_resp_sendstr(req, "{\"ok\":1,\"sta\":\"connecting\"}");
+}
+
 static void start_http_server() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.core_id = 0;
   cfg.stack_size = 8192;
-  cfg.max_uri_handlers = 14;
+  cfg.max_uri_handlers = 18;
   cfg.lru_purge_enable = true;
   httpd_handle_t srv = nullptr;
   if (httpd_start(&srv, &cfg) == ESP_OK) {
@@ -576,6 +716,10 @@ static void start_http_server() {
     httpd_uri_t u9 = {"/api/sleep", HTTP_POST, sleep_post_handler, nullptr};
     httpd_uri_t u10 = {"/api/cs", HTTP_GET, cs_post_handler, nullptr};
     httpd_uri_t u11 = {"/api/esc/1w_mute", HTTP_GET, esc_mute_get_handler, nullptr};
+    httpd_uri_t u12 = {"/api/mode", HTTP_POST, mode_post_handler, nullptr};
+    httpd_uri_t u13 = {"/api/txpwr", HTTP_POST, txpwr_post_handler, nullptr};
+    httpd_uri_t u14 = {"/api/scan", HTTP_GET, scan_get_handler, nullptr};
+    httpd_uri_t u15 = {"/api/wifi", HTTP_POST, wifi_post_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -588,8 +732,12 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u9);
     httpd_register_uri_handler(srv, &u10);
     httpd_register_uri_handler(srv, &u11);
+    httpd_register_uri_handler(srv, &u12);
+    httpd_register_uri_handler(srv, &u13);
+    httpd_register_uri_handler(srv, &u14);
+    httpd_register_uri_handler(srv, &u15);
   }
-  // Dedicated port 81 MJPEG stream server on Core 0 (never blocks port 80 /api/state!)
+  // Dedicated port 81 raw video stream server on Core 0 (never blocks port 80 /api/state!)
   httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();
   scfg.server_port = 81;
   scfg.ctrl_port = 32769;
@@ -603,10 +751,24 @@ static void start_http_server() {
   }
 }
 
+static void wifi_ip_event_handler(void* arg, esp_event_base_t base, int32_t id, void* data) {
+  if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+    auto* ev = (ip_event_got_ip_t*)data;
+    snprintf(g_staIp, sizeof(g_staIp), IPSTR, IP2STR(&ev->ip_info.ip));
+    uint8_t primary = g_apCh; wifi_second_chan_t second;
+    if (esp_wifi_get_channel(&primary, &second) == ESP_OK) g_apCh = primary;
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    g_staIp[0] = '\0';
+  }
+}
+
 static void init_wifi_ap_low_latency() {
   ESP_ERROR_CHECK(esp_netif_init());
   ESP_ERROR_CHECK(esp_event_loop_create_default());
   esp_netif_create_default_wifi_ap();
+  g_staNetif = esp_netif_create_default_wifi_sta();
+  ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_ip_event_handler, nullptr));
+  ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &wifi_ip_event_handler, nullptr));
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -618,11 +780,22 @@ static void init_wifi_ap_low_latency() {
   ap_cfg.ap.max_connection = 4;
   ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
 
-  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+  ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20));
+  ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20));
   ESP_ERROR_CHECK(esp_wifi_start());
   ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-  esp_wifi_set_max_tx_power(80); // Max 20 dBm TX power for rock-solid telemetry & video!
+  esp_wifi_set_max_tx_power(g_txPwrQ);
+
+  // Auto-scan 2.4GHz channels 1-13 and pick the cleanest channel on boot!
+  int scores[14], apCnt = 0;
+  uint8_t bestCh = scan_best_channel(scores, &apCnt);
+  if (bestCh >= 1 && bestCh <= 13) {
+    ap_cfg.ap.channel = bestCh;
+    esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+    g_apCh = bestCh;
+  }
 }
 
 extern "C" void app_main(void) {
