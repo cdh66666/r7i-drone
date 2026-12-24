@@ -358,13 +358,16 @@ static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html><html lang="zh-CN"><head>
   <div class="card"><div class="lbl">Wi-Fi 信道 / 功率 / STA</div><div class="val" id="wf" style="color:#22c55e">-</div></div>
   <div class="card"><div class="lbl">电池 / 外设</div><div class="val" id="vb">-</div></div>
 </div>
-<div style="margin-bottom:8px">
-  <button class="stop" onclick="fetch('/api/stop',{method:'POST'})">急停上锁</button>
-  <button id="m0" onclick="setM(0)">悬停模式</button>
-  <button id="m1" onclick="setM(1)">自主避障</button>
-  <button id="m2" onclick="setM(2)">目标跟踪</button>
-  <button onclick="fetch('/api/resetstats',{method:'POST'});trail.length=0;">重置统计</button>
-  <button onclick="location.href='/api/bb'">导出黑匣子CSV</button>
+<div style="margin-bottom:8px;display:flex;flex-wrap:wrap;align-items:center;gap:6px">
+  <button class="stop" onclick="stopAll()">急停上锁</button>
+  <button id="armBtn" onclick="toggleArm()" style="background:#b45309;border-color:#f59e0b;color:#fff">解锁电机</button>
+  <span style="font-size:13px;color:#f59e0b;font-weight:700">油门 <b id="tv">0</b>%</span>
+  <input id="ts" type="range" min="0" max="100" value="0" style="width:160px;accent-color:#f59e0b" oninput="setThr(this.value)">
+  <button id="m0" onclick="setM(0)">悬停</button>
+  <button id="m1" onclick="setM(1)">避障</button>
+  <button id="m2" onclick="setM(2)">跟踪</button>
+  <button onclick="fetch('/api/resetstats',{method:'POST'});trail.length=0;">重置</button>
+  <button onclick="location.href='/api/bb'">黑匣子CSV</button>
 </div>
 <div style="display:grid;grid-template-columns:320px 1fr 220px;gap:10px;align-items:start">
   <canvas id="cam" width="320" height="240" style="height:240px"></canvas>
@@ -376,6 +379,10 @@ const hist=[],trail=[];let st={obsSteer:0,tgtX:0,tgtY:0,visMode:0};
 const cv=document.getElementById('cv'),tr=document.getElementById('traj'),cam=document.getElementById('cam'),cc=cam.getContext('2d');
 const off=document.createElement('canvas');off.width=160;off.height=120;const oc=off.getContext('2d'),img=oc.createImageData(160,120);
 function setM(m){fetch('/api/mode?m='+m,{method:'POST'});}
+let curThr=0;
+function stopAll(){curThr=0;document.getElementById('ts').value=0;document.getElementById('tv').textContent='0';fetch('/api/stop',{method:'POST'});}
+function toggleArm(){if(st.arm){stopAll();return;}if(confirm('确认周围安全、手已远离桨叶并解锁电机？')){curThr=0;document.getElementById('ts').value=0;document.getElementById('tv').textContent='0';fetch('/api/arm?on=1',{method:'POST'});}}
+function setThr(v){curThr=+v;document.getElementById('tv').textContent=v;if(st.arm)fetch('/api/stick?thr='+Math.round(curThr*10),{method:'POST'});}
 function draw(){const w=cv.clientWidth||360,h=240;cv.width=w;cv.height=h;const c=cv.getContext('2d');c.clearRect(0,0,w,h);
 c.strokeStyle='#22c55e55';c.beginPath();c.moveTo(0,h*0.44);c.lineTo(w,h*0.44);c.stroke();
 c.strokeStyle='#38bdf8';c.lineWidth=2;c.beginPath();
@@ -395,6 +402,8 @@ document.getElementById('pos').textContent=d.px+' / '+d.py+' / '+d.altEst+'mm';
 document.getElementById('wf').textContent='CH'+d.apCh+' / '+(d.txPwr*0.25)+'dBm '+(d.staIp||'AP');
 document.getElementById('vb').textContent=(d.vb/1000).toFixed(2)+'V (I'+d.imu+'C'+d.camOk+'F'+d.flowOk+'T'+d.tofOk+')';
 for(let i=0;i<3;i++)document.getElementById('m'+i).className=(d.visMode===i)?'on':'';
+const ab=document.getElementById('armBtn');ab.textContent=d.arm?'已解锁(点此上锁)':'解锁电机';ab.style.background=d.arm?'#15803d':'#b45309';
+if(d.arm)fetch('/api/stick?thr='+Math.round(curThr*10),{method:'POST'});
 hist.push(d.execUs);if(hist.length>120)hist.shift();trail.push([d.px,d.py]);if(trail.length>200)trail.shift();draw();}catch(e){}}
 async function pullCam(){try{const r=await fetch('http://'+location.hostname+':81/stream');const b=new Uint8Array(await r.arrayBuffer());
 if(b.length>=19200){const p=img.data;for(let i=0,j=0;i<19200;i++,j+=4){const v=b[i];p[j]=v;p[j+1]=v;p[j+2]=v;p[j+3]=255;}
