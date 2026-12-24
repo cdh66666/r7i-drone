@@ -118,7 +118,7 @@ def udp_vid_loop():
             pass
 
 def udp_rc_loop():
-    global cmd_armed, cmd_thr, active_cid, last_drone_ts, proto_ok
+    global cmd_armed, cmd_thr, active_cid, last_drone_ts, proto_ok, cmd_seq
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0.1)
     while True:
