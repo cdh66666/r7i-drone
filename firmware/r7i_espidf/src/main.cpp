@@ -407,9 +407,19 @@ setInterval(poll,150);poll();pullCam();
 </script></body></html>)HTML";
 
 static esp_err_t index_get_handler(httpd_req_t* req) {
-  httpd_resp_set_hdr(req, "Connection", "close");
+  int fd = httpd_req_to_sockfd(req);
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   httpd_resp_set_type(req, "text/html; charset=utf-8");
-  return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
+  const char* p = INDEX_HTML;
+  size_t rem = strlen(INDEX_HTML);
+  while (rem > 0) {
+    size_t chunk = rem > 1024 ? 1024 : rem;
+    if (httpd_resp_send_chunk(req, p, chunk) != ESP_OK) return ESP_FAIL;
+    p += chunk;
+    rem -= chunk;
+  }
+  return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
 static esp_err_t resetstats_post_handler(httpd_req_t* req) {
