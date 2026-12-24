@@ -872,22 +872,32 @@ static void udp_fast_task(void* arg) {
   setsockopt(s_rc, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(s_vid, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-  char rx[64], tx[192];
+  char rx[64], tx[224];
   while (true) {
     struct sockaddr_in peer = {};
     socklen_t plen = sizeof(peer);
     int n = recvfrom(s_rc, rx, sizeof(rx) - 1, 0, (struct sockaddr*)&peer, &plen);
     if (n > 0) {
       rx[n] = '\0';
-      if (strncmp(rx, "THR=", 4) == 0) {
-        g_thrCmd = (uint32_t)atoi(rx + 4);
-        g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
+      if (strncmp(rx, "STOP", 4) == 0) {
+        g_armed = false;
+        g_thrCmd = 0;
+        g_lastCmdMs = 0;
+      } else if (strncmp(rx, "THR=", 4) == 0) {
+        if (g_armed) {
+          int v = atoi(rx + 4);
+          g_thrCmd = (uint32_t)(v < 0 ? 0 : (v > 1000 ? 1000 : v));
+          g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
+        } else {
+          g_thrCmd = 0;
+        }
       }
       int m = snprintf(tx, sizeof(tx),
-        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f}",
+        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"arm\":%d,\"thr\":%lu}",
         (double)g_imuHz, (unsigned long)g_execMaxUs,
         (double)(g_ekf.s.roll * 57.2958f), (double)(g_ekf.s.pitch * 57.2958f), (double)g_yawDeg,
-        (unsigned)(g_ekf.s.vbat_filt * 1000.0f), (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY);
+        (unsigned)(g_ekf.s.vbat_filt * 1000.0f), (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
+        g_armed ? 1 : 0, (unsigned long)g_thrCmd);
       sendto(s_rc, tx, m, 0, (struct sockaddr*)&peer, plen);
     }
     plen = sizeof(peer);
