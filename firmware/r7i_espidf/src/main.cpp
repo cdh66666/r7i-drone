@@ -49,6 +49,10 @@ static volatile uint8_t g_apCh = 6;
 static volatile int g_chBestScore = 0;
 static char g_staIp[20] = "";
 static esp_netif_t* g_staNetif = nullptr;
+static int g_udpVidSock = -1;
+static struct sockaddr_in g_udpVidPeer = {};
+static volatile int64_t g_udpVidUntilUs = 0;
+static volatile uint16_t g_udpFrameId = 0;
 
 struct BbSample {
   uint32_t ms;
@@ -276,8 +280,22 @@ static void vision_task(void* arg) {
         g_visEdges = g_vio.visEdges;
         g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
         g_camFrames = g_camFrames + 1u;
-        f_cnt++;
+        // Zero-head-of-line-blocking UDP 20fps video push (16 pkts x 1200B) to active subscriber!
         int64_t now = esp_timer_get_time();
+        if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
+          uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
+          g_udpFrameId = fid;
+          static uint8_t pkt[1208];
+          pkt[0] = 0x52; pkt[1] = 0x37; // 'R','7'
+          pkt[2] = (uint8_t)(fid & 0xFF); pkt[3] = (uint8_t)(fid >> 8);
+          pkt[5] = 16; pkt[6] = 0; pkt[7] = 0;
+          for (uint8_t p = 0; p < 16; ++p) {
+            pkt[4] = p;
+            memcpy(pkt + 8, g_grayLatest + p * 1200, 1200);
+            sendto(g_udpVidSock, pkt, sizeof(pkt), 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
+          }
+        }
+        f_cnt++;
         if (now - t_fps >= 1000000LL) {
           g_camFps = (float)f_cnt * 1000000.0f / (float)(now - t_fps);
           f_cnt = 0;
@@ -292,6 +310,9 @@ static void vision_task(void* arg) {
 }
 
 static esp_err_t vis_raw_handler(httpd_req_t* req) {
+  int fd = httpd_req_to_sockfd(req);
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_type(req, "application/octet-stream");
@@ -387,6 +408,9 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 }
 
 static esp_err_t state_get_handler(httpd_req_t* req) {
+  int fd = httpd_req_to_sockfd(req);
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   char buf[768];
   int n = snprintf(buf, sizeof(buf),
     "{\"ver\":\"r7i-espidf-6.1.1-hud-rf\",\"hz\":%d,\"imuSpi\":%d,\"spiWho\":%u,\"spiDiag\":[%u,%u,%u,%u],\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
@@ -798,6 +822,48 @@ static void init_wifi_ap_low_latency() {
   }
 }
 
+// Core 0: Ultra-low-latency UDP RC/Telemetry (port 14551) + UDP Video Subscriber (port 14552)
+static void udp_fast_task(void* arg) {
+  int s_rc = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+  int s_vid = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+  struct sockaddr_in a1 = {}, a2 = {};
+  a1.sin_family = AF_INET; a1.sin_port = htons(14551); a1.sin_addr.s_addr = htonl(INADDR_ANY);
+  a2.sin_family = AF_INET; a2.sin_port = htons(14552); a2.sin_addr.s_addr = htonl(INADDR_ANY);
+  bind(s_rc, (struct sockaddr*)&a1, sizeof(a1));
+  bind(s_vid, (struct sockaddr*)&a2, sizeof(a2));
+  g_udpVidSock = s_vid;
+
+  struct timeval tv = {0, 20000};
+  setsockopt(s_rc, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(s_vid, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  char rx[64], tx[192];
+  while (true) {
+    struct sockaddr_in peer = {};
+    socklen_t plen = sizeof(peer);
+    int n = recvfrom(s_rc, rx, sizeof(rx) - 1, 0, (struct sockaddr*)&peer, &plen);
+    if (n > 0) {
+      rx[n] = '\0';
+      if (strncmp(rx, "THR=", 4) == 0) {
+        g_thrCmd = (uint32_t)atoi(rx + 4);
+        g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
+      }
+      int m = snprintf(tx, sizeof(tx),
+        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f}",
+        (double)g_imuHz, (unsigned long)g_execMaxUs,
+        (double)(g_ekf.s.roll * 57.2958f), (double)(g_ekf.s.pitch * 57.2958f), (double)g_yawDeg,
+        (unsigned)(g_ekf.s.vbat_filt * 1000.0f), (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY);
+      sendto(s_rc, tx, m, 0, (struct sockaddr*)&peer, plen);
+    }
+    plen = sizeof(peer);
+    n = recvfrom(s_vid, rx, sizeof(rx) - 1, 0, (struct sockaddr*)&peer, &plen);
+    if (n > 0) {
+      g_udpVidPeer = peer;
+      g_udpVidUntilUs = esp_timer_get_time() + 10000000LL; // 10s lease, renew with any UDP ping
+    }
+  }
+}
+
 extern "C" void app_main(void) {
   esp_ota_mark_app_valid_cancel_rollback();
   esp_err_t ret = nvs_flash_init();
@@ -824,4 +890,5 @@ extern "C" void app_main(void) {
   xTaskCreatePinnedToCore(sensor_task, "sens100", 4096, nullptr, 8, nullptr, 0);
   xTaskCreatePinnedToCore(vision_task, "vis20", 4096, nullptr, 6, nullptr, 0);
   xTaskCreatePinnedToCore(wifi_mavlink_task, "mav_qgc", 4096, nullptr, 5, nullptr, 0);
+  xTaskCreatePinnedToCore(udp_fast_task, "udp_fast", 4096, nullptr, 7, nullptr, 0);
 }
