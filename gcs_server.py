@@ -559,6 +559,9 @@ class Handler(BaseHTTPRequestHandler):
                 seq = cmd_seq
                 cmd_armed = False
                 cmd_thr = 0
+                cmd_roll_mr = 0
+                cmd_pitch_mr = 0
+                cmd_hover = 0
                 active_cid = None
                 latest_state['failsafe'] = ''
             udp_ok = send_udp_stop_burst(seq, 3)
