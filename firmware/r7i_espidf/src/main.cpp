@@ -34,6 +34,7 @@ static OnboardVio g_vio;
 
 static volatile bool g_armed = false;
 static volatile uint32_t g_thrCmd = 0;
+static volatile int g_lastMotors[4] = {0, 0, 0, 0};
 static volatile float g_rollCmd = 0.0f;
 static volatile float g_pitchCmd = 0.0f;
 static volatile float g_yawCmd = 0.0f;
@@ -142,6 +143,7 @@ static void ctrl_task(void* arg) {
     if (!g_dshotHold) {
       g_dshot.send(motors);
     }
+    for (int i = 0; i < 4; ++i) g_lastMotors[i] = motors[i];
 
     int64_t t3_us = esp_timer_get_time();
     uint32_t ex_us = (uint32_t)(t3_us - t0_us);
@@ -160,7 +162,11 @@ static void ctrl_task(void* arg) {
       if (dt_us > 2050u) g_lateCnt = g_lateCnt + 1u;
     }
 
-    if ((loop_cnt % 10) == 0) { // 50 Hz blackbox @ 500 Hz loop
+    // Freeze on-drone blackbox on disarm (with 0.5s tail) so flight data is NEVER overwritten by idle ground data!
+    static uint32_t s_bbTail = 0;
+    if (g_armed) s_bbTail = 250;
+    if (s_bbTail > 0 && (loop_cnt % 10) == 0) { // 50 Hz blackbox @ 500 Hz loop
+      if (!g_armed) s_bbTail--;
       int idx = g_bbHead;
       g_bb[idx].ms = now_ms;
       g_bb[idx].dtUs = (uint16_t)(dt_us > 65535u ? 65535u : dt_us);
@@ -908,7 +914,7 @@ static void udp_fast_task(void* arg) {
   setsockopt(s_rc, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(s_vid, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-  char rx[64], tx[224];
+  char rx[64], tx[280];
   while (true) {
     struct sockaddr_in peer = {};
     socklen_t plen = sizeof(peer);
@@ -957,11 +963,12 @@ static void udp_fast_task(void* arg) {
         }
       }
       int m = snprintf(tx, sizeof(tx),
-        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"arm\":%d,\"thr\":%lu,\"seq\":%lu}",
+        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"arm\":%d,\"thr\":%lu,\"seq\":%lu,\"m\":[%d,%d,%d,%d]}",
         (double)g_imuHz, (unsigned long)g_execMaxUs,
         (double)(g_ekf.s.roll * 57.2958f), (double)(g_ekf.s.pitch * 57.2958f), (double)g_yawDeg,
         (unsigned)(g_ekf.s.vbat_filt * 1000.0f), (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
-        g_armed ? 1 : 0, (unsigned long)g_thrCmd, (unsigned long)g_cmdSeq);
+        g_armed ? 1 : 0, (unsigned long)g_thrCmd, (unsigned long)g_cmdSeq,
+        (int)g_lastMotors[0], (int)g_lastMotors[1], (int)g_lastMotors[2], (int)g_lastMotors[3]);
       sendto(s_rc, tx, m, 0, (struct sockaddr*)&peer, plen);
     }
     plen = sizeof(peer);

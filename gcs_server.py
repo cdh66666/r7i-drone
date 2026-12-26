@@ -3,6 +3,24 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 import numpy as np, cv2
 
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gcs_flight_log.csv')
+log_lock = threading.Lock()
+if not os.path.exists(LOG_PATH):
+    with open(LOG_PATH, 'w', encoding='utf-8') as _f:
+        _f.write('ts,event,arm,hover,thr,altCm,altEst,roll,pitch,yaw,px,py,vb,vidFps,rttMs,seq,m0,m1,m2,m3,failsafe\n')
+
+def log_event(ev, st=None):
+    try:
+        s = st if st is not None else latest_state
+        m = s.get('m', [0, 0, 0, 0])
+        if not isinstance(m, list) or len(m) < 4: m = [0, 0, 0, 0]
+        line = f"{time.time():.3f},{ev},{s.get('arm',0)},{cmd_hover},{cmd_thr},{cmd_alt_cm},{s.get('altEst',0)},{s.get('roll',0)},{s.get('pitch',0)},{s.get('yaw',0)},{s.get('px',0)},{s.get('py',0)},{s.get('vb',0)},{s.get('vidFps',0)},{s.get('rttMs',0)},{s.get('seq',0)},{m[0]},{m[1]},{m[2]},{m[3]},{s.get('failsafe','')}\n"
+        with log_lock:
+            with open(LOG_PATH, 'a', encoding='utf-8') as _f:
+                _f.write(line)
+    except Exception as e:
+        print(f'[LOG_ERR] {e}', flush=True)
+
 DRONE_IP = os.environ.get('R7I_DRONE_IP', '192.168.4.1')
 GCS_PORT = int(os.environ.get('R7I_GCS_PORT', '8090'))
 UI_TIMEOUT_S = 0.5
@@ -16,6 +34,7 @@ latest_state = {
     'apCh': 0, 'txPwr': 56, 'imu': 0, 'camOk': 0, 'flowOk': 0, 'tofOk': 0, 'seq': 0
 }
 latest_jpg = b''
+vid_seq = 0
 vid_lock = threading.Lock()
 state_lock = threading.Lock()
 
@@ -87,6 +106,7 @@ def trigger_failsafe_stop(reason):
         latest_state['failsafe'] = reason
     udp_ok = send_udp_stop_burst(seq, 3)
     http_ok = send_http_post(f'/api/stop?seq={seq}', timeout=0.8)
+    log_event(f'FAILSAFE:{reason}')
     print(f'[FAILSAFE] {reason} -> udp_ok={udp_ok} http_ok={http_ok}', flush=True)
     return udp_ok or http_ok
 
@@ -110,7 +130,7 @@ def http_ext_state_loop():
         time.sleep(1.0)
 
 def udp_vid_loop():
-    global latest_jpg
+    global latest_jpg, vid_seq
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0.25)
     last_sub = 0; f_cnt = 0; t_fps = time.perf_counter()
@@ -140,11 +160,14 @@ def udp_vid_loop():
                 cv2.arrowedLine(bgr, (240, 300), (ax1, 300), (248, 189, 56), 3, tipLength=0.25)
                 ok, enc = cv2.imencode('.jpg', bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                 if ok:
-                    with vid_lock: latest_jpg = enc.tobytes()
+                    with vid_lock:
+                        latest_jpg = enc.tobytes()
+                        vid_seq += 1
                 f_cnt += 1
-                if now - t_fps >= 1.0:
+                dt_fps = now - t_fps
+                if dt_fps >= 1.0:
                     with state_lock:
-                        latest_state['vidFps'] = round(f_cnt / (now - t_fps), 1)
+                        latest_state['vidFps'] = round(f_cnt / dt_fps, 1) if dt_fps < 3.0 else round(f_cnt, 1)
                     f_cnt = 0; t_fps = now
         except Exception:
             pass
@@ -192,7 +215,10 @@ def udp_rc_loop():
                 latest_state['online'] = True
                 latest_state['protoOk'] = has_proto
                 latest_state.update(d)
+                if d.get('arm') == 1 or cmd_armed:
+                    log_event('TEL', latest_state)
                 if has_proto and d['arm'] == 0 and cmd_armed and (time.monotonic() - arm_set_ts) > 0.35:
+                    log_event('DRONE_DISARMED', latest_state)
                     cmd_armed = False
                     cmd_thr = 0
                     cmd_roll_mr = 0
@@ -579,12 +605,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(504, {'ok': 0, 'err': 'bb_fetch_failed'})
         elif path == '/mjpeg':
             self.send_response(200); self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame'); self.end_headers()
+            last_seq = -1
             try:
                 while True:
-                    with vid_lock: jpg = latest_jpg
-                    if jpg:
+                    with vid_lock:
+                        jpg, cur_seq = latest_jpg, vid_seq
+                    if jpg and cur_seq != last_seq:
+                        last_seq = cur_seq
                         self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + str(len(jpg)).encode() + b'\r\n\r\n' + jpg + b'\r\n')
-                    time.sleep(0.05)
+                    time.sleep(0.015)
             except Exception: pass
         else:
             self.send_response(404); self.end_headers()
@@ -655,8 +684,10 @@ class Handler(BaseHTTPRequestHandler):
                     cmd_seq += 1
                     pseq = cmd_seq
                 send_udp_stop_burst(pseq, 2)
+                log_event('ARM_PREEMPTED')
                 self._send_json(409, {'ok': 0, 'err': 'preempted_by_stop'})
             elif ok:
+                log_event(f'ARM:{int(want_arm)}')
                 self._send_json(200, {'ok': 1, 'arm': int(want_arm)})
             else:
                 self._send_json(504, {'ok': 0, 'err': 'drone_unreachable'})
