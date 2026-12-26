@@ -115,8 +115,10 @@ static void ctrl_task(void* arg) {
     }
     int64_t t1_us = esp_timer_get_time();
 
-    uint32_t now_ms = (uint32_t)(t0_us / 1000ULL);
-    if (g_armed && (now_ms - g_lastCmdMs > 1500u || fabsf(g_ekf.s.roll) > 1.13f || fabsf(g_ekf.s.pitch) > 1.13f)) {
+    uint32_t last_cmd_ms = g_lastCmdMs;
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    int32_t cmd_age_ms = (int32_t)(now_ms - last_cmd_ms);
+    if (g_armed && (cmd_age_ms > 1500 || fabsf(g_ekf.s.roll) > 1.13f || fabsf(g_ekf.s.pitch) > 1.13f)) {
       g_armed = false; // Safety interlock: link timeout or >65 deg crash flip auto-disarm!
       g_thrCmd = 0;
     }
