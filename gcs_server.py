@@ -20,6 +20,9 @@ vid_lock = threading.Lock()
 state_lock = threading.Lock()
 
 cmd_thr = 0
+cmd_roll_mr = 0
+cmd_pitch_mr = 0
+cmd_hover = 0
 cmd_armed = False
 active_cid = None
 arm_epoch = 0
@@ -72,6 +75,9 @@ def trigger_failsafe_stop(reason):
         seq = cmd_seq
         cmd_armed = False
         cmd_thr = 0
+        cmd_roll_mr = 0
+        cmd_pitch_mr = 0
+        cmd_hover = 0
         active_cid = None
         latest_state['failsafe'] = reason
     udp_ok = send_udp_stop_burst(seq, 3)
@@ -139,7 +145,7 @@ def udp_vid_loop():
             pass
 
 def udp_rc_loop():
-    global cmd_armed, cmd_thr, active_cid, last_drone_ts, proto_ok, cmd_seq
+    global cmd_armed, cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, active_cid, last_drone_ts, proto_ok, cmd_seq
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0.1)
     while True:
@@ -157,8 +163,14 @@ def udp_rc_loop():
             with state_lock:
                 armed_now = cmd_armed
                 thr_now = cmd_thr
+                r_now = cmd_roll_mr
+                p_now = cmd_pitch_mr
+                h_now = cmd_hover
                 p_ok = proto_ok
-            msg = f'THR={thr_now}'.encode() if (armed_now and ui_alive and drone_alive and p_ok) else b'PING'
+            if armed_now and ui_alive and drone_alive and p_ok:
+                msg = f'THR={thr_now},{r_now},{p_now},{h_now}'.encode() if (r_now or p_now or h_now) else f'THR={thr_now}'.encode()
+            else:
+                msg = b'PING'
             s.sendto(msg, (DRONE_IP, 14551))
             data, _ = s.recvfrom(512)
             rtt = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -235,7 +247,7 @@ canvas{width:100%;background:#050914;border-radius:8px;border:1px solid #1e293b;
         <div class="sdot" id="sFlow">FLOW</div>
         <div class="sdot" id="sTof">ToF</div>
       </div>
-      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>W / S</b> 油门±2% · <b>空格 Space</b> 急停断桨 · 关页/断联 0.5s 自动锁桨</div>
+      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>Enter</b> 一键悬停 · <b>Space</b> 急停断桨 · <b>W / S</b> 油门±3% · <b>↑↓←→</b> 扶正</div>
     </div>
 
     <div class="card">
@@ -290,6 +302,7 @@ canvas{width:100%;background:#050914;border-radius:8px;border:1px solid #1e293b;
       <h3><span>飞行控制（安全联锁）</span><span id="seqTxt" style="font-family:Consolas;color:#64748b">seq=0</span></h3>
       <button class="stop" onclick="stopAll()">🛑 急停断桨 (Space)</button>
       <button class="arm" id="armBtn" onclick="toggleArm()" disabled>等待飞控上线...</button>
+      <button class="tbtn" id="hoverBtn" onclick="toggleHover()" style="width:100%;margin-top:6px;background:#0369a1;color:#fff;border-color:#38bdf8;padding:9px">🚁 一键悬停 (Enter · 需先解锁)</button>
       <div style="margin:14px 0 8px">
         <div style="display:flex;justify-content:space-between;font-size:14px;font-weight:700;color:#f59e0b">
           <span>油门 Throttle</span><span id="tv">0%</span>
@@ -361,7 +374,20 @@ async function toggleArm(){
     }catch(e){ showAlert('⚠️ 解锁请求异常'); }
   }
 }
-function setThr(v){thr=Math.max(0,Math.min(100,+v));document.getElementById('ts').value=thr;document.getElementById('tv').textContent=thr+'%';fetch('/api/thr?v='+Math.round(thr*10)+'&cid='+CID,{method:'POST'});}
+const keys={}; let hoverOn=false;
+function sendStick(){
+  const T=60; // ~3.4 deg gentle nudge
+  const r=(keys.ArrowRight?T:0)-(keys.ArrowLeft?T:0);
+  const p=(keys.ArrowUp?T:0)-(keys.ArrowDown?T:0);
+  fetch(`/api/thr?v=${Math.round(thr*10)}&r=${r}&p=${p}&h=${hoverOn?1:0}&cid=${CID}`,{method:'POST'});
+}
+function setThr(v){thr=Math.max(0,Math.min(100,+v));document.getElementById('ts').value=thr;document.getElementById('tv').textContent=thr+'%';sendStick();}
+function toggleHover(){
+  if(!st.arm){showAlert('⚠️ 请先解锁电机，再按 Enter 启动一键悬停');return;}
+  hoverOn=!hoverOn;
+  document.getElementById('hoverBtn').textContent=hoverOn?'✅ 一键悬停中 (Enter 退出)':'🚁 一键悬停 (Enter · 需先解锁)';
+  if(hoverOn && thr<28) setThr(32); else sendStick();
+}
 async function setMode(m){
   const r=await fetch('/api/mode?m='+m,{method:'POST'});
   if(!r.ok) showAlert('⚠️ 切换模式失败：飞控未响应');
@@ -379,9 +405,18 @@ async function resetStats(){
   await fetch('/api/resetstats',{method:'POST'});
 }
 window.addEventListener('keydown',e=>{
-  if(e.code==='Space'){e.preventDefault();stopAll();}
-  if(e.key==='w'||e.key==='W')setThr(thr+2);
-  if(e.key==='s'||e.key==='S')setThr(thr-2);
+  if(e.code==='Space'){e.preventDefault();hoverOn=false;stopAll();return;}
+  if(e.key==='Enter'){e.preventDefault();toggleHover();return;}
+  if(e.key==='w'||e.key==='W'){hoverOn=false;setThr(thr+3);return;}
+  if(e.key==='s'||e.key==='S'){hoverOn=false;setThr(thr-3);return;}
+  if(e.key==='ArrowUp'||e.key==='ArrowDown'||e.key==='ArrowLeft'||e.key==='ArrowRight'){
+    e.preventDefault(); if(!keys[e.key]){keys[e.key]=true; sendStick();}
+  }
+});
+window.addEventListener('keyup',e=>{
+  if(e.key==='ArrowUp'||e.key==='ArrowDown'||e.key==='ArrowLeft'||e.key==='ArrowRight'){
+    keys[e.key]=false; sendStick();
+  }
 });
 window.addEventListener('beforeunload',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
 window.addEventListener('pagehide',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
@@ -508,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
-        global cmd_thr, cmd_armed, active_cid, arm_epoch, cmd_seq, last_ui_ts
+        global cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, cmd_armed, active_cid, arm_epoch, cmd_seq, last_ui_ts
         path, qs = self._parse()
         if path == '/api/stop':
             is_unload = (qs.get('unload', ['0'])[0] == '1')
@@ -575,13 +610,19 @@ class Handler(BaseHTTPRequestHandler):
             cid = qs.get('cid', [None])[0]
             try:
                 v = max(0, min(1000, int(qs.get('v', ['0'])[0])))
+                r_mr = max(-150, min(150, int(qs.get('r', ['0'])[0])))
+                p_mr = max(-150, min(150, int(qs.get('p', ['0'])[0])))
+                hov = 1 if qs.get('h', ['0'])[0] == '1' else 0
                 with state_lock:
                     if cmd_armed and active_cid is not None and cid == active_cid:
                         last_ui_ts = time.monotonic()
                         cmd_thr = v
+                        cmd_roll_mr = r_mr
+                        cmd_pitch_mr = p_mr
+                        cmd_hover = hov
                     else:
-                        cmd_thr = 0
-                self._send_json(200, {'ok': 1, 'thr': cmd_thr})
+                        cmd_thr = 0; cmd_roll_mr = 0; cmd_pitch_mr = 0; cmd_hover = 0
+                self._send_json(200, {'ok': 1, 'thr': cmd_thr, 'r': cmd_roll_mr, 'p': cmd_pitch_mr, 'h': cmd_hover})
             except Exception:
                 self._send_json(400, {'ok': 0, 'err': 'bad_thr'})
         elif path in ('/api/mode', '/api/txpwr', '/api/resetstats'):

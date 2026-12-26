@@ -34,6 +34,9 @@ static OnboardVio g_vio;
 
 static volatile bool g_armed = false;
 static volatile uint32_t g_thrCmd = 0;
+static volatile float g_rollCmd = 0.0f;
+static volatile float g_pitchCmd = 0.0f;
+static volatile bool g_autoHover = false;
 static volatile uint32_t g_lastCmdMs = 0;
 static volatile uint32_t g_dtMaxUs = 0;
 static volatile uint32_t g_dtMinUs = 999999;
@@ -118,20 +121,19 @@ static void ctrl_task(void* arg) {
       g_thrCmd = 0;
     }
 
-    // Always run full Crazyflie EKF + Cascaded PID + Voltage Feedforward math every 1000Hz tick (real-flight load!),
-    // but clamp motor output to [0,0,0,0] whenever disarmed for 100% zero-prop-spin safety!
-    int calc_motors[4] = {0, 0, 0, 0};
-    float alt_err = 0.45f - g_ekf.s.pz;
-    float base_thr = (float)(g_armed ? g_thrCmd : 480u) + 180.0f * alt_err;
-    if (base_thr < 120.0f) base_thr = 120.0f;
-    if (base_thr > 720.0f) base_thr = 720.0f;
-    g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], dt_s, calc_motors);
+    // Safety interlock: always reset PID integrators when disarmed so ground tilt NEVER winds up before takeoff!
+    int motors[4] = {0, 0, 0, 0};
+    if (!g_armed) {
+      g_ekf.resetIntegrators();
+    } else if (g_thrCmd > 0) {
+      float base_thr = (float)g_thrCmd;
+      if (base_thr > 750.0f) base_thr = 750.0f;
+      g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], dt_s, motors, g_rollCmd, g_pitchCmd, g_autoHover);
+    } else {
+      g_ekf.resetIntegrators();
+    }
     int64_t t2_us = esp_timer_get_time();
 
-    int motors[4] = {0, 0, 0, 0};
-    if (g_armed && g_thrCmd > 0) {
-      for (int i = 0; i < 4; ++i) motors[i] = calc_motors[i];
-    }
     if (!g_dshotHold) {
       g_dshot.send(motors);
     }
@@ -532,6 +534,9 @@ static esp_err_t stop_post_handler(httpd_req_t* req) {
   }
   g_armed = false;
   g_thrCmd = 0;
+  g_rollCmd = 0.0f;
+  g_pitchCmd = 0.0f;
+  g_autoHover = false;
   g_lastCmdMs = 0;
   if (seq > g_cmdSeq) g_cmdSeq = seq;
   else if (seq == 0) g_cmdSeq = g_cmdSeq + 1;
@@ -908,6 +913,9 @@ static void udp_fast_task(void* arg) {
       if (strncmp(rx, "STOP", 4) == 0) {
         g_armed = false;
         g_thrCmd = 0;
+        g_rollCmd = 0.0f;
+        g_pitchCmd = 0.0f;
+        g_autoHover = false;
         g_lastCmdMs = 0;
         if (rx[4] == '=') {
           uint32_t seq = (uint32_t)strtoul(rx + 5, nullptr, 10);
@@ -917,11 +925,21 @@ static void udp_fast_task(void* arg) {
         }
       } else if (strncmp(rx, "THR=", 4) == 0) {
         if (g_armed) {
-          int v = atoi(rx + 4);
+          char* p = rx + 4;
+          int v = (int)strtol(p, &p, 10);
+          int r_mr = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 0;
+          int p_mr = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 0;
+          int hov  = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 0;
           g_thrCmd = (uint32_t)(v < 0 ? 0 : (v > 1000 ? 1000 : v));
+          g_rollCmd = (float)r_mr * 0.001f;
+          g_pitchCmd = (float)p_mr * 0.001f;
+          g_autoHover = (hov != 0);
           g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
         } else {
           g_thrCmd = 0;
+          g_rollCmd = 0.0f;
+          g_pitchCmd = 0.0f;
+          g_autoHover = false;
         }
       }
       int m = snprintf(tx, sizeof(tx),

@@ -181,26 +181,49 @@ public:
     return x < lo ? lo : (x > hi ? hi : x);
   }
 
+  void resetIntegrators() {
+    ivx_ = 0.0f; ivy_ = 0.0f;
+    ir_ = 0.0f; ip_ = 0.0f;
+    prev_gx_ = 0.0f; prev_gy_ = 0.0f;
+    bx1_ = bx2_ = by1_ = by2_ = 0.0f;
+    px1_ = px2_ = py1_ = py2_ = 0.0f;
+  }
+
   // Cascaded Position -> Velocity -> Attitude -> Rate PID + X-quad mixer
-  void computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt, int out[4]) {
-    float sp_vx = kp_pos * (sp_px - s.px);
-    float sp_vy = kp_pos * (sp_py - s.py);
+  // cmd_roll_rad / cmd_pitch_rad: pilot nudge from arrow keys; use_pos_hold: enable optical-flow position loop
+  void computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt, int out[4],
+                    float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, bool use_pos_hold = false) {
+    // Continuous authority weight (0..1) smoothly ramps attitude & integral authority with throttle (Rule #9: no hard jump!)
+    float auth = clampf((base_thr_pm - 40.0f) / 180.0f, 0.0f, 1.0f);
 
-    float evx = sp_vx - s.vx;
-    float evy = sp_vy - s.vy;
-    ivx_ = clampf(ivx_ + ki_vel * evx * dt, -0.15f, 0.15f);
-    ivy_ = clampf(ivy_ + ki_vel * evy * dt, -0.15f, 0.15f);
+    float pos_r = 0.0f, pos_p = 0.0f;
+    if (use_pos_hold) {
+      float sp_vx = kp_pos * (sp_px - s.px);
+      float sp_vy = kp_pos * (sp_py - s.py);
+      float evx = sp_vx - s.vx;
+      float evy = sp_vy - s.vy;
+      ivx_ = clampf(ivx_ * (1.0f - (1.0f - auth) * 4.0f * dt) + ki_vel * evx * dt * auth, -0.15f, 0.15f);
+      ivy_ = clampf(ivy_ * (1.0f - (1.0f - auth) * 4.0f * dt) + ki_vel * evy * dt * auth, -0.15f, 0.15f);
+      pos_p = kp_vel * evx + ivx_ + s.dob_p;
+      pos_r = -kp_vel * evy - ivy_ + s.dob_r;
+    } else {
+      ivx_ *= (1.0f - 4.0f * dt);
+      ivy_ *= (1.0f - 4.0f * dt);
+    }
 
-    float sp_pitch = clampf( kp_vel * evx + ivx_ + s.dob_p, -0.35f, 0.35f);
-    float sp_roll  = clampf(-kp_vel * evy - ivy_ + s.dob_r, -0.35f, 0.35f);
+    float sp_pitch = clampf(pos_p + cmd_pitch_rad, -0.35f, 0.35f);
+    float sp_roll  = clampf(pos_r + cmd_roll_rad,  -0.35f, 0.35f);
 
     float sp_gr = kp_att * (sp_roll  - s.roll);
     float sp_gp = kp_att * (sp_pitch - s.pitch);
 
     float er = sp_gr - (gx_rps - s.gx_bias);
     float ep = sp_gp - (gy_rps - s.gy_bias);
-    ir_ = clampf(ir_ + ki_rate * er * dt * 57.2958f, -120.0f, 120.0f);
-    ip_ = clampf(ip_ + ki_rate * ep * dt * 57.2958f, -120.0f, 120.0f);
+    // Smoothly bleed integrators at low throttle and ramp in continuously with auth
+    float bleed = 1.0f - (1.0f - auth) * 6.0f * dt;
+    if (bleed < 0.0f) bleed = 0.0f;
+    ir_ = clampf(ir_ * bleed + ki_rate * er * dt * 57.2958f * auth, -120.0f, 120.0f);
+    ip_ = clampf(ip_ * bleed + ki_rate * ep * dt * 57.2958f * auth, -120.0f, 120.0f);
 
     // 90 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz, -86% 220Hz prop vibration, ~3ms lag)
     constexpr float B0 = 0.06839f, B1 = 0.13678f, B2 = 0.06839f;
@@ -214,8 +237,8 @@ public:
     float dp = (gp_f - prev_gy_) / dt;
     prev_gx_ = gr_f; prev_gy_ = gp_f;
 
-    float uR = kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f;
-    float uP = kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f;
+    float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
+    float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
 
     float thr = base_thr_pm * vbat_comp_;
     // M1=FL(+R,+P), M2=FR(-R,+P), M3=RL(+R,-P), M4=RR(-R,-P)
