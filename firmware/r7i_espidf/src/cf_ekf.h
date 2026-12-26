@@ -163,6 +163,13 @@ public:
   void updateTof(float range_m) {
     float r33 = fmaxf(0.3f, cosf(s.roll) * cosf(s.pitch));
     float z_meas = range_m * r33;
+    if (!tof_initialized_) {
+      tof_prev_z_ = z_meas;
+      tof_initialized_ = true;
+    }
+    float raw_vz = (z_meas - tof_prev_z_) * 50.0f;
+    tof_prev_z_ = z_meas;
+    tof_vz_ = 0.85f * tof_vz_ + 0.15f * clampf(raw_vz, -3.0f, 3.0f);
     float err = z_meas - s.pz;
     float huber = 1.0f / (1.0f + fabsf(err) / 0.25f);
     s.pz += 0.25f * huber * err;
@@ -194,6 +201,11 @@ public:
     land_active_ = false;
     land_start_thr_ = 0.0f;
     land_t_ = 0.0f;
+    yaw_sp_ = s.yaw;
+    hover_prev_ = false;
+    tof_vz_ = 0.0f;
+    tof_prev_z_ = s.pz;
+    tof_initialized_ = false;
   }
 
   float hover_thr_est_ = 430.0f;
@@ -203,6 +215,11 @@ public:
   bool  land_active_ = false;
   float land_start_thr_ = 0.0f;
   float land_t_ = 0.0f;
+  float yaw_sp_ = 0.0f;
+  bool hover_prev_ = false;
+  float tof_vz_ = 0.0f;
+  float tof_prev_z_ = 0.0f;
+  bool tof_initialized_ = false;
 
   // Cascaded Position -> Velocity -> Attitude -> Rate PID + Adaptive Auto-Hover + 2s Soft-Land + X-quad mixer
   // hover_mode: 0=manual, 1=auto-hover, 2=2s linear RPM soft-land (pure open-loop RPM ramp-down, returns true when finished)
@@ -227,12 +244,12 @@ public:
       land_t_ = 0.0f;
       if (use_pos_hold) {
         takeoff_ramp_ = clampf(takeoff_ramp_ + dt * 1.1f, 0.0f, 1.0f);
-        float vz = clampf((s.pz - prev_pz_) / fmaxf(dt, 0.001f), -2.0f, 2.0f);
+        float vz = clampf(tof_vz_, -2.0f, 2.0f);
         prev_pz_ = s.pz;
         float alt_err = clampf(alt_sp_m - s.pz, -0.6f, 0.6f);
         // Smoothly adapt hover throttle estimate to weight/CG/battery changes
         hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * alt_err * dt * takeoff_ramp_, 260.0f, 680.0f);
-        float alt_pd = 240.0f * alt_err - 60.0f * vz;
+        float alt_pd = 220.0f * alt_err - 90.0f * vz;
         eff_thr_pm = clampf((hover_thr_est_ + alt_pd) * takeoff_ramp_, 0.0f, 820.0f);
       } else {
         takeoff_ramp_ = 0.0f;
@@ -287,7 +304,20 @@ public:
 
     float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
     float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
-    float uY = clampf(1.8f * (cmd_yaw_rps - gz_rps) * 57.2958f * auth, -140.0f, 140.0f);
+    if (use_pos_hold) {
+      if (!hover_prev_ || fabsf(cmd_yaw_rps) > 0.02f) yaw_sp_ = s.yaw;
+      hover_prev_ = true;
+    } else {
+      hover_prev_ = false;
+      yaw_sp_ = s.yaw;
+    }
+    float yaw_err = yaw_sp_ - s.yaw;
+    while (yaw_err > 3.14159265f) yaw_err -= 6.28318531f;
+    while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
+    float yaw_rate_cmd = cmd_yaw_rps;
+    if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f)
+      yaw_rate_cmd = clampf(2.0f * yaw_err, -1.5f, 1.5f);
+    float uY = clampf(1.8f * (yaw_rate_cmd - gz_rps) * 57.2958f * auth, -140.0f, 140.0f);
 
     float thr = eff_thr_pm * vbat_comp_;
     // Mathematically solved from Flight 1 (M1>>M4 => -R,-P) & Flight 2 (M2>>M3 => -R,+P):
