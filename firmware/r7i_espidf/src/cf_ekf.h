@@ -265,9 +265,9 @@ public:
     float uY = clampf(1.8f * (cmd_yaw_rps - gz_rps) * 57.2958f * auth, -140.0f, 140.0f);
 
     float thr = eff_thr_pm * vbat_comp_;
-    // Verified from 50Hz flight blackbox (gcs_flight_log.csv):
-    // M1=IO7(-R,-P,+Y), M2=IO6(+R,-P,-Y), M3=IO5(-R,+P,-Y), M4=IO4(+R,+P,+Y)
-    float m[4] = { thr - uR - uP + uY, thr + uR - uP - uY, thr - uR + uP - uY, thr + uR + uP + uY };
+    // Mathematically solved from Flight 1 (M1>>M4 => -R,-P) & Flight 2 (M2>>M3 => -R,+P):
+    // M1=IO7(-R,-P,+Y), M2=IO6(-R,+P,-Y), M3=IO5(+R,-P,-Y), M4=IO4(+R,+P,+Y)
+    float m[4] = { thr - uR - uP + uY, thr - uR + uP - uY, thr + uR - uP - uY, thr + uR + uP + uY };
     for (int i = 0; i < 4; ++i) {
       if (m[i] < 0.0f) m[i] = 0.0f;
       if (m[i] > 980.0f) m[i] = 980.0f;
