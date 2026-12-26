@@ -187,12 +187,12 @@ public:
     prev_gx_ = 0.0f; prev_gy_ = 0.0f;
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
-    hover_thr_est_ = 320.0f;
+    hover_thr_est_ = 430.0f;
     takeoff_ramp_ = 0.0f;
     prev_pz_ = s.pz;
   }
 
-  float hover_thr_est_ = 320.0f;
+  float hover_thr_est_ = 430.0f;
   float takeoff_ramp_ = 0.0f;
   float prev_pz_ = 0.0f;
 
@@ -208,9 +208,9 @@ public:
       prev_pz_ = s.pz;
       float alt_err = clampf(alt_sp_m - s.pz, -0.6f, 0.6f);
       // Smoothly adapt hover throttle estimate to weight/CG/battery changes
-      hover_thr_est_ = clampf(hover_thr_est_ + 35.0f * alt_err * dt * takeoff_ramp_, 240.0f, 580.0f);
-      float alt_pd = 160.0f * alt_err - 45.0f * vz;
-      eff_thr_pm = clampf((hover_thr_est_ + alt_pd) * takeoff_ramp_, 0.0f, 750.0f);
+      hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * alt_err * dt * takeoff_ramp_, 260.0f, 680.0f);
+      float alt_pd = 240.0f * alt_err - 60.0f * vz;
+      eff_thr_pm = clampf((hover_thr_est_ + alt_pd) * takeoff_ramp_, 0.0f, 820.0f);
     } else {
       takeoff_ramp_ = 0.0f;
       prev_pz_ = s.pz;
