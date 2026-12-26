@@ -492,7 +492,20 @@ private:
     dcfg.device_address = 0x29;
     dcfg.scl_speed_hz = 400000;
     if (i2c_master_bus_add_device(tof_i2c_bus_, &dcfg, &tof_dev_) == ESP_OK) {
-      if (i2c_master_transmit(tof_dev_, vl53_cfg, sizeof(vl53_cfg), 20) == ESP_OK) {
+      if (i2c_master_transmit(tof_dev_, vl53_cfg, sizeof(vl53_cfg), 50) == ESP_OK) {
+        // Complete ST ULD VL53L1X SensorInit: start -> wait -> clear -> stop -> set VHV loop -> start continuous
+        uint8_t start_r[3] = {0x00, 0x87, 0x40};
+        uint8_t clr_r[3]   = {0x00, 0x86, 0x01};
+        uint8_t stop_r[3]  = {0x00, 0x87, 0x00};
+        uint8_t vhv1[3]    = {0x00, 0x08, 0x09};
+        uint8_t vhv2[3]    = {0x00, 0x0B, 0x00};
+        i2c_master_transmit(tof_dev_, start_r, 3, 20);
+        vTaskDelay(pdMS_TO_TICKS(60));
+        i2c_master_transmit(tof_dev_, clr_r, 3, 20);
+        i2c_master_transmit(tof_dev_, stop_r, 3, 20);
+        i2c_master_transmit(tof_dev_, vhv1, 3, 20);
+        i2c_master_transmit(tof_dev_, vhv2, 3, 20);
+        i2c_master_transmit(tof_dev_, start_r, 3, 20);
         tof_ok = true;
       }
     }
