@@ -4,7 +4,7 @@ import gcs_server
 
 # Mock drone state
 mock = {
-    'arm': 0, 'thr': 0, 'roll_mr': 0, 'pitch_mr': 0, 'hover': 0,
+    'arm': 0, 'thr': 0, 'roll_mr': 0, 'pitch_mr': 0, 'yaw_mr': 0, 'alt_cm': 45, 'hover': 0,
     'seq': 0, 'stale_packets_left': 0, 'drop_udp': False,
     'stop_count': 0, 'thr_packets': 0
 }
@@ -55,6 +55,8 @@ def mock_udp_loop(udp_sock):
             mock['thr'] = int(parts[0]) if mock['arm'] else 0
             if len(parts) >= 4 and mock['arm']:
                 mock['roll_mr'] = int(parts[1]); mock['pitch_mr'] = int(parts[2]); mock['hover'] = int(parts[3])
+            if len(parts) >= 6 and mock['arm']:
+                mock['yaw_mr'] = int(parts[4]); mock['alt_cm'] = int(parts[5])
         rep_arm = mock['arm']
         if mock['stale_packets_left'] > 0:
             mock['stale_packets_left'] -= 1
@@ -107,8 +109,12 @@ def main():
             try:
                 with gcs_server.state_lock:
                     armed_now, thr_now = gcs_server.cmd_armed, gcs_server.cmd_thr
-                    r_now, p_now, h_now, p_ok = gcs_server.cmd_roll_mr, gcs_server.cmd_pitch_mr, gcs_server.cmd_hover, gcs_server.proto_ok
-                msg = (f'THR={thr_now},{r_now},{p_now},{h_now}'.encode() if (r_now or p_now or h_now) else f'THR={thr_now}'.encode()) if (armed_now and ui_alive and drone_alive and p_ok) else b'PING'
+                    r_now, p_now, y_now, a_now, h_now, p_ok = (
+                        gcs_server.cmd_roll_mr, gcs_server.cmd_pitch_mr, gcs_server.cmd_yaw_mr,
+                        gcs_server.cmd_alt_cm, gcs_server.cmd_hover, gcs_server.proto_ok
+                    )
+                msg = (f'THR={thr_now},{r_now},{p_now},{h_now},{y_now},{a_now}'.encode()
+                       if (r_now or p_now or h_now or y_now or a_now != 45) else f'THR={thr_now}'.encode()) if (armed_now and ui_alive and drone_alive and p_ok) else b'PING'
                 s.sendto(msg, ('127.0.0.1', mock_udp_port))
                 d = json.loads(s.recvfrom(512)[0].decode())
                 has_proto = ('arm' in d) and ('thr' in d)
@@ -136,12 +142,14 @@ def main():
         with urllib.request.urlopen(req, timeout=2) as r: return r.status, json.loads(r.read().decode())
 
     time.sleep(0.2)
-    # 1. Default safe state + HTML Enter hold state machine check
+    # 1. Default safe state + arm=0 motion block + HTML WASD/QE/Arrows/Enter check
     html = urllib.request.urlopen(base + '/', timeout=2).read().decode('utf-8')
-    assert 'ENTER_HOLD_MS = 800' in html and 'confirm(' not in html and 'blur' in html and 'keyup' in html
+    assert 'ENTER_HOLD_MS = 800' in html and 'confirm(' not in html and 'if(!st.arm) return;' in html and 'ArrowUp' in html
     s0 = get('/api/state?cid=c1')
     assert s0['online'] and s0['protoOk'] and s0['arm'] == 0 and s0['thr'] == 0
-    print('[PASS 1] Default safe state arm=0/thr=0 & Enter 0.8s hold HTML/cancel guards')
+    _, j_blk = post('/api/thr?v=0&r=60&p=60&y=400&a=65&h=1&cid=c1')
+    assert j_blk['r'] == 0 and j_blk['p'] == 0 and j_blk['y'] == 0 and j_blk['h'] == 0 and mock['hover'] == 0
+    print('[PASS 1] Default arm=0/thr=0, motion blocked while disarmed, Enter+WASD/QE/Arrows HTML verified')
 
     # 2. Arm + survive 3 stale UDP arm=0 packets (0.35s grace window) + sustain 1.2s with UI heartbeat
     code, j = post('/api/arm?on=1&cid=c1')
@@ -152,11 +160,14 @@ def main():
     assert st['arm'] == 1 and gcs_server.cmd_armed is True and mock['thr_packets'] > 10
     print(f"[PASS 2] Arm survived 3 stale arm=0 UDP packets & sustained 1.2s (thr_packets={mock['thr_packets']})")
 
-    # 3. Hover + W/S throttle + Arrow nudge
-    code, j = post('/api/thr?v=320&r=60&p=-60&h=1&cid=c1')
+    # 3. One-key hover (thr=0, hover=1) + WASD/QE/Arrows + key-release neutral return
+    code, j = post('/api/thr?v=0&r=60&p=-60&y=400&a=65&h=1&cid=c1')
     time.sleep(0.1)
-    assert code == 200 and mock['thr'] == 320 and mock['roll_mr'] == 60 and mock['pitch_mr'] == -60 and mock['hover'] == 1
-    print('[PASS 3] Hover + throttle + arrow nudge forwarded to drone')
+    assert code == 200 and mock['thr'] == 0 and mock['hover'] == 1 and mock['roll_mr'] == 60 and mock['pitch_mr'] == -60 and mock['yaw_mr'] == 400 and mock['alt_cm'] == 65
+    post('/api/thr?v=0&r=0&p=0&y=0&a=65&h=1&cid=c1')
+    time.sleep(0.1)
+    assert mock['roll_mr'] == 0 and mock['pitch_mr'] == 0 and mock['yaw_mr'] == 0 and mock['hover'] == 1
+    print('[PASS 3] One-key hover (zero manual throttle) + WASD/QE/Arrows + key-release neutral return verified')
 
     # 4. Space E-stop idempotency
     code1, j1 = post('/api/stop')

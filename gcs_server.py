@@ -22,6 +22,8 @@ state_lock = threading.Lock()
 cmd_thr = 0
 cmd_roll_mr = 0
 cmd_pitch_mr = 0
+cmd_yaw_mr = 0
+cmd_alt_cm = 45
 cmd_hover = 0
 cmd_armed = False
 arm_set_ts = 0.0
@@ -69,7 +71,7 @@ def send_http_post(path, timeout=1.0):
         return False
 
 def trigger_failsafe_stop(reason):
-    global cmd_armed, cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, active_cid, arm_epoch, cmd_seq
+    global cmd_armed, cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_yaw_mr, cmd_alt_cm, cmd_hover, active_cid, arm_epoch, cmd_seq
     with state_lock:
         arm_epoch += 1
         cmd_seq += 1
@@ -78,6 +80,8 @@ def trigger_failsafe_stop(reason):
         cmd_thr = 0
         cmd_roll_mr = 0
         cmd_pitch_mr = 0
+        cmd_yaw_mr = 0
+        cmd_alt_cm = 45
         cmd_hover = 0
         active_cid = None
         latest_state['failsafe'] = reason
@@ -146,7 +150,7 @@ def udp_vid_loop():
             pass
 
 def udp_rc_loop():
-    global cmd_armed, cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, active_cid, last_drone_ts, proto_ok, cmd_seq
+    global cmd_armed, cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_yaw_mr, cmd_alt_cm, cmd_hover, active_cid, last_drone_ts, proto_ok, cmd_seq
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0.1)
     while True:
@@ -166,10 +170,12 @@ def udp_rc_loop():
                 thr_now = cmd_thr
                 r_now = cmd_roll_mr
                 p_now = cmd_pitch_mr
+                y_now = cmd_yaw_mr
+                a_now = cmd_alt_cm
                 h_now = cmd_hover
                 p_ok = proto_ok
             if armed_now and ui_alive and drone_alive and p_ok:
-                msg = f'THR={thr_now},{r_now},{p_now},{h_now}'.encode() if (r_now or p_now or h_now) else f'THR={thr_now}'.encode()
+                msg = f'THR={thr_now},{r_now},{p_now},{h_now},{y_now},{a_now}'.encode() if (r_now or p_now or h_now or y_now or a_now != 45) else f'THR={thr_now}'.encode()
             else:
                 msg = b'PING'
             s.sendto(msg, (DRONE_IP, 14551))
@@ -251,7 +257,7 @@ canvas{width:100%;background:#050914;border-radius:8px;border:1px solid #1e293b;
         <div class="sdot" id="sFlow">FLOW</div>
         <div class="sdot" id="sTof">ToF</div>
       </div>
-      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>长按 Enter (0.8s)</b> 直接解锁 · <b>短按 Enter</b> 一键悬停 · <b>Space</b> 急停断桨 · <b>W / S</b> 油门±3% · <b>↑↓←→</b> 扶正</div>
+      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>长按 Enter (0.8s)</b> 解锁 · <b>短按 Enter</b> 一键悬停 · <b>W/S/A/D</b> 前后左右 · <b>Q/E</b> 左转右转 · <b>↑/↓</b> 高度 · <b>Space</b> 急停</div>
     </div>
 
     <div class="card">
@@ -385,19 +391,21 @@ async function doArmDirect(){
     else showAlert('');
   }catch(e){ showAlert('⚠️ 解锁请求异常'); }
 }
-const keys={}; let hoverOn=false;
+const keys={}; let hoverOn=false, altCm=45;
 function sendStick(){
-  const T=60; // ~3.4 deg gentle nudge
-  const r=(keys.ArrowRight?T:0)-(keys.ArrowLeft?T:0);
-  const p=(keys.ArrowUp?T:0)-(keys.ArrowDown?T:0);
-  fetch(`/api/thr?v=${Math.round(thr*10)}&r=${r}&p=${p}&h=${hoverOn?1:0}&cid=${CID}`,{method:'POST'});
+  if(!st.arm) return;
+  const T=60, Y=400; // ~3.4 deg tilt, 0.4 rad/s yaw
+  const r=(keys.d?T:0)-(keys.a?T:0);
+  const p=(keys.w?T:0)-(keys.s?T:0);
+  const y=(keys.e?Y:0)-(keys.q?Y:0);
+  fetch(`/api/thr?v=${Math.round(thr*10)}&r=${r}&p=${p}&h=${hoverOn?1:0}&y=${y}&a=${altCm}&cid=${CID}`,{method:'POST'});
 }
 function setThr(v){thr=Math.max(0,Math.min(100,+v));document.getElementById('ts').value=thr;document.getElementById('tv').textContent=thr+'%';sendStick();}
 function toggleHover(){
   if(!st.arm){showAlert('⚠️ 未解锁：请长按 Enter 0.8s 直接解锁电机');return;}
   hoverOn=!hoverOn;
-  document.getElementById('hoverBtn').textContent=hoverOn?'✅ 一键悬停中 (短按 Enter 退出)':'🚁 一键悬停 (解锁后短按 Enter)';
-  if(hoverOn && thr<28) setThr(32); else sendStick();
+  document.getElementById('hoverBtn').textContent=hoverOn?`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`:'🚁 一键悬停 (解锁后短按 Enter)';
+  sendStick();
 }
 async function setMode(m){
   const r=await fetch('/api/mode?m='+m,{method:'POST'});
@@ -437,19 +445,26 @@ window.addEventListener('keydown',e=>{
     }, 30);
     return;
   }
-  if(e.key==='w'||e.key==='W'){hoverOn=false;setThr(thr+3);return;}
-  if(e.key==='s'||e.key==='S'){hoverOn=false;setThr(thr-3);return;}
-  if(e.key==='ArrowUp'||e.key==='ArrowDown'||e.key==='ArrowLeft'||e.key==='ArrowRight'){
-    e.preventDefault(); if(!keys[e.key]){keys[e.key]=true; sendStick();}
+  if(!st.arm) return;
+  const k=e.key.toLowerCase();
+  if(k==='w'||k==='s'||k==='a'||k==='d'||k==='q'||k==='e'){
+    e.preventDefault(); if(!keys[k]){keys[k]=true; sendStick();} return;
   }
+  if(e.key==='ArrowUp'){e.preventDefault();altCm=Math.min(150,altCm+5);if(hoverOn)document.getElementById('hoverBtn').textContent=`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`;sendStick();return;}
+  if(e.key==='ArrowDown'){e.preventDefault();altCm=Math.max(15,altCm-5);if(hoverOn)document.getElementById('hoverBtn').textContent=`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`;sendStick();return;}
 });
 window.addEventListener('keyup',e=>{
   if(e.key==='Enter'){ resetEnterHold(); return; }
-  if(e.key==='ArrowUp'||e.key==='ArrowDown'||e.key==='ArrowLeft'||e.key==='ArrowRight'){
-    keys[e.key]=false; sendStick();
+  const k=e.key.toLowerCase();
+  if(k==='w'||k==='s'||k==='a'||k==='d'||k==='q'||k==='e'){
+    keys[k]=false; sendStick();
   }
 });
-window.addEventListener('blur', ()=>{ resetEnterHold(); });
+window.addEventListener('blur', ()=>{
+  resetEnterHold();
+  for(const k of ['w','s','a','d','q','e']) keys[k]=false;
+  if(st.arm) sendStick();
+});
 window.addEventListener('beforeunload',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
 window.addEventListener('pagehide',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
 
@@ -575,7 +590,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
-        global cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, cmd_armed, arm_set_ts, active_cid, arm_epoch, cmd_seq, last_ui_ts
+        global cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_yaw_mr, cmd_alt_cm, cmd_hover, cmd_armed, arm_set_ts, active_cid, arm_epoch, cmd_seq, last_ui_ts
         path, qs = self._parse()
         if path == '/api/stop':
             is_unload = (qs.get('unload', ['0'])[0] == '1')
@@ -593,6 +608,8 @@ class Handler(BaseHTTPRequestHandler):
                 cmd_thr = 0
                 cmd_roll_mr = 0
                 cmd_pitch_mr = 0
+                cmd_yaw_mr = 0
+                cmd_alt_cm = 45
                 cmd_hover = 0
                 active_cid = None
                 latest_state['failsafe'] = ''
@@ -649,6 +666,8 @@ class Handler(BaseHTTPRequestHandler):
                 v = max(0, min(1000, int(qs.get('v', ['0'])[0])))
                 r_mr = max(-150, min(150, int(qs.get('r', ['0'])[0])))
                 p_mr = max(-150, min(150, int(qs.get('p', ['0'])[0])))
+                y_mr = max(-800, min(800, int(qs.get('y', ['0'])[0])))
+                a_cm = max(15, min(150, int(qs.get('a', ['45'])[0])))
                 hov = 1 if qs.get('h', ['0'])[0] == '1' else 0
                 with state_lock:
                     if cmd_armed and active_cid is not None and cid == active_cid:
@@ -656,10 +675,12 @@ class Handler(BaseHTTPRequestHandler):
                         cmd_thr = v
                         cmd_roll_mr = r_mr
                         cmd_pitch_mr = p_mr
+                        cmd_yaw_mr = y_mr
+                        cmd_alt_cm = a_cm
                         cmd_hover = hov
                     else:
-                        cmd_thr = 0; cmd_roll_mr = 0; cmd_pitch_mr = 0; cmd_hover = 0
-                self._send_json(200, {'ok': 1, 'thr': cmd_thr, 'r': cmd_roll_mr, 'p': cmd_pitch_mr, 'h': cmd_hover})
+                        cmd_thr = 0; cmd_roll_mr = 0; cmd_pitch_mr = 0; cmd_yaw_mr = 0; cmd_hover = 0
+                self._send_json(200, {'ok': 1, 'thr': cmd_thr, 'r': cmd_roll_mr, 'p': cmd_pitch_mr, 'y': cmd_yaw_mr, 'a': cmd_alt_cm, 'h': cmd_hover})
             except Exception:
                 self._send_json(400, {'ok': 0, 'err': 'bad_thr'})
         elif path in ('/api/mode', '/api/txpwr', '/api/resetstats'):

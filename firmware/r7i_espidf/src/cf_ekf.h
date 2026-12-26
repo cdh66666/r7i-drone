@@ -187,14 +187,37 @@ public:
     prev_gx_ = 0.0f; prev_gy_ = 0.0f;
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
+    hover_thr_est_ = 320.0f;
+    takeoff_ramp_ = 0.0f;
+    prev_pz_ = s.pz;
   }
 
-  // Cascaded Position -> Velocity -> Attitude -> Rate PID + X-quad mixer
-  // cmd_roll_rad / cmd_pitch_rad: pilot nudge from arrow keys; use_pos_hold: enable optical-flow position loop
+  float hover_thr_est_ = 320.0f;
+  float takeoff_ramp_ = 0.0f;
+  float prev_pz_ = 0.0f;
+
+  // Cascaded Position -> Velocity -> Attitude -> Rate PID + Adaptive Auto-Hover + X-quad mixer
   void computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt, int out[4],
-                    float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, bool use_pos_hold = false) {
+                    float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, bool use_pos_hold = false,
+                    float cmd_yaw_rps = 0.0f, float gz_rps = 0.0f, float alt_sp_m = 0.45f) {
+    // Adaptive continuous hover-throttle observer when auto-hover is active (Rule #9: no hard switches!)
+    float eff_thr_pm = base_thr_pm;
+    if (use_pos_hold) {
+      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * 1.1f, 0.0f, 1.0f);
+      float vz = clampf((s.pz - prev_pz_) / fmaxf(dt, 0.001f), -2.0f, 2.0f);
+      prev_pz_ = s.pz;
+      float alt_err = clampf(alt_sp_m - s.pz, -0.6f, 0.6f);
+      // Smoothly adapt hover throttle estimate to weight/CG/battery changes
+      hover_thr_est_ = clampf(hover_thr_est_ + 35.0f * alt_err * dt * takeoff_ramp_, 240.0f, 580.0f);
+      float alt_pd = 160.0f * alt_err - 45.0f * vz;
+      eff_thr_pm = clampf((hover_thr_est_ + alt_pd) * takeoff_ramp_, 0.0f, 750.0f);
+    } else {
+      takeoff_ramp_ = 0.0f;
+      prev_pz_ = s.pz;
+    }
+
     // Continuous authority weight (0..1) smoothly ramps attitude & integral authority with throttle (Rule #9: no hard jump!)
-    float auth = clampf((base_thr_pm - 40.0f) / 180.0f, 0.0f, 1.0f);
+    float auth = clampf((eff_thr_pm - 40.0f) / 180.0f, 0.0f, 1.0f);
 
     float pos_r = 0.0f, pos_p = 0.0f;
     if (use_pos_hold) {
@@ -239,10 +262,11 @@ public:
 
     float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
     float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
+    float uY = clampf(1.8f * (cmd_yaw_rps - gz_rps) * 57.2958f * auth, -140.0f, 140.0f);
 
-    float thr = base_thr_pm * vbat_comp_;
-    // M1=FL(+R,+P), M2=FR(-R,+P), M3=RL(+R,-P), M4=RR(-R,-P)
-    float m[4] = { thr + uR + uP, thr - uR + uP, thr + uR - uP, thr - uR - uP };
+    float thr = eff_thr_pm * vbat_comp_;
+    // M1=FL(+R,+P,+Y), M2=FR(-R,+P,-Y), M3=RL(+R,-P,-Y), M4=RR(-R,-P,+Y)
+    float m[4] = { thr + uR + uP + uY, thr - uR + uP - uY, thr + uR - uP - uY, thr - uR - uP + uY };
     for (int i = 0; i < 4; ++i) {
       if (m[i] < 0.0f) m[i] = 0.0f;
       if (m[i] > 980.0f) m[i] = 980.0f;

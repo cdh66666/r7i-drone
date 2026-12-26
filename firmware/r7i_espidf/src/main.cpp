@@ -36,6 +36,8 @@ static volatile bool g_armed = false;
 static volatile uint32_t g_thrCmd = 0;
 static volatile float g_rollCmd = 0.0f;
 static volatile float g_pitchCmd = 0.0f;
+static volatile float g_yawCmd = 0.0f;
+static volatile float g_altSpM = 0.45f;
 static volatile bool g_autoHover = false;
 static volatile uint32_t g_lastCmdMs = 0;
 static volatile uint32_t g_dtMaxUs = 0;
@@ -127,10 +129,11 @@ static void ctrl_task(void* arg) {
     int motors[4] = {0, 0, 0, 0};
     if (!g_armed) {
       g_ekf.resetIntegrators();
-    } else if (g_thrCmd > 0) {
+    } else if (g_autoHover || g_thrCmd > 0) {
       float base_thr = (float)g_thrCmd;
       if (base_thr > 750.0f) base_thr = 750.0f;
-      g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], dt_s, motors, g_rollCmd, g_pitchCmd, g_autoHover);
+      g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], dt_s, motors,
+                         g_rollCmd, g_pitchCmd, g_autoHover, g_yawCmd, g_rps[2], g_altSpM);
     } else {
       g_ekf.resetIntegrators();
     }
@@ -917,6 +920,8 @@ static void udp_fast_task(void* arg) {
         g_thrCmd = 0;
         g_rollCmd = 0.0f;
         g_pitchCmd = 0.0f;
+        g_yawCmd = 0.0f;
+        g_altSpM = 0.45f;
         g_autoHover = false;
         g_lastCmdMs = 0;
         if (rx[4] == '=') {
@@ -932,15 +937,22 @@ static void udp_fast_task(void* arg) {
           int r_mr = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 0;
           int p_mr = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 0;
           int hov  = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 0;
+          int y_mr = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 0;
+          int a_cm = (*p == ',') ? (int)strtol(p + 1, &p, 10) : 45;
           g_thrCmd = (uint32_t)(v < 0 ? 0 : (v > 1000 ? 1000 : v));
           g_rollCmd = (float)r_mr * 0.001f;
           g_pitchCmd = (float)p_mr * 0.001f;
+          g_yawCmd = (float)y_mr * 0.001f;
+          if (a_cm < 15) a_cm = 15;
+          if (a_cm > 150) a_cm = 150;
+          g_altSpM = (float)a_cm * 0.01f;
           g_autoHover = (hov != 0);
           g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
         } else {
           g_thrCmd = 0;
           g_rollCmd = 0.0f;
           g_pitchCmd = 0.0f;
+          g_yawCmd = 0.0f;
           g_autoHover = false;
         }
       }
