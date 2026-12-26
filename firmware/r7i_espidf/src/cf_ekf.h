@@ -190,31 +190,56 @@ public:
     hover_thr_est_ = 430.0f;
     takeoff_ramp_ = 0.0f;
     prev_pz_ = s.pz;
+    last_eff_thr_ = 0.0f;
+    land_active_ = false;
+    land_start_thr_ = 0.0f;
+    land_t_ = 0.0f;
   }
 
   float hover_thr_est_ = 430.0f;
   float takeoff_ramp_ = 0.0f;
   float prev_pz_ = 0.0f;
+  float last_eff_thr_ = 0.0f;
+  bool  land_active_ = false;
+  float land_start_thr_ = 0.0f;
+  float land_t_ = 0.0f;
 
-  // Cascaded Position -> Velocity -> Attitude -> Rate PID + Adaptive Auto-Hover + X-quad mixer
-  void computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt, int out[4],
-                    float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, bool use_pos_hold = false,
+  // Cascaded Position -> Velocity -> Attitude -> Rate PID + Adaptive Auto-Hover + 2s Soft-Land + X-quad mixer
+  // hover_mode: 0=manual, 1=auto-hover, 2=2s linear RPM soft-land (pure open-loop RPM ramp-down, returns true when finished)
+  bool computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt, int out[4],
+                    float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, int hover_mode = 0,
                     float cmd_yaw_rps = 0.0f, float gz_rps = 0.0f, float alt_sp_m = 0.45f) {
-    // Adaptive continuous hover-throttle observer when auto-hover is active (Rule #9: no hard switches!)
+    bool land_done = false;
+    bool use_pos_hold = (hover_mode == 1);
     float eff_thr_pm = base_thr_pm;
-    if (use_pos_hold) {
-      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * 1.1f, 0.0f, 1.0f);
-      float vz = clampf((s.pz - prev_pz_) / fmaxf(dt, 0.001f), -2.0f, 2.0f);
-      prev_pz_ = s.pz;
-      float alt_err = clampf(alt_sp_m - s.pz, -0.6f, 0.6f);
-      // Smoothly adapt hover throttle estimate to weight/CG/battery changes
-      hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * alt_err * dt * takeoff_ramp_, 260.0f, 680.0f);
-      float alt_pd = 240.0f * alt_err - 60.0f * vz;
-      eff_thr_pm = clampf((hover_thr_est_ + alt_pd) * takeoff_ramp_, 0.0f, 820.0f);
+    if (hover_mode == 2) {
+      if (!land_active_) {
+        land_active_ = true;
+        land_start_thr_ = (last_eff_thr_ > 60.0f) ? last_eff_thr_ : (base_thr_pm > 60.0f ? base_thr_pm : 450.0f);
+        land_t_ = 0.0f;
+      }
+      land_t_ += dt;
+      float scale = clampf(1.0f - land_t_ / 2.0f, 0.0f, 1.0f);
+      eff_thr_pm = land_start_thr_ * scale;
+      if (land_t_ >= 2.0f) land_done = true;
     } else {
-      takeoff_ramp_ = 0.0f;
-      prev_pz_ = s.pz;
+      land_active_ = false;
+      land_t_ = 0.0f;
+      if (use_pos_hold) {
+        takeoff_ramp_ = clampf(takeoff_ramp_ + dt * 1.1f, 0.0f, 1.0f);
+        float vz = clampf((s.pz - prev_pz_) / fmaxf(dt, 0.001f), -2.0f, 2.0f);
+        prev_pz_ = s.pz;
+        float alt_err = clampf(alt_sp_m - s.pz, -0.6f, 0.6f);
+        // Smoothly adapt hover throttle estimate to weight/CG/battery changes
+        hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * alt_err * dt * takeoff_ramp_, 260.0f, 680.0f);
+        float alt_pd = 240.0f * alt_err - 60.0f * vz;
+        eff_thr_pm = clampf((hover_thr_est_ + alt_pd) * takeoff_ramp_, 0.0f, 820.0f);
+      } else {
+        takeoff_ramp_ = 0.0f;
+        prev_pz_ = s.pz;
+      }
     }
+    last_eff_thr_ = eff_thr_pm;
 
     // Continuous authority weight (0..1) smoothly ramps attitude & integral authority with throttle (Rule #9: no hard jump!)
     float auth = clampf((eff_thr_pm - 40.0f) / 180.0f, 0.0f, 1.0f);
@@ -273,6 +298,7 @@ public:
       if (m[i] > 980.0f) m[i] = 980.0f;
       out[i] = (int)m[i];
     }
+    return land_done;
   }
 
 private:

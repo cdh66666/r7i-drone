@@ -39,7 +39,7 @@ static volatile float g_rollCmd = 0.0f;
 static volatile float g_pitchCmd = 0.0f;
 static volatile float g_yawCmd = 0.0f;
 static volatile float g_altSpM = 0.45f;
-static volatile bool g_autoHover = false;
+static volatile int g_hoverMode = 0; // 0=manual, 1=auto-hover, 2=2s soft-land
 static volatile uint32_t g_lastCmdMs = 0;
 static volatile uint32_t g_dtMaxUs = 0;
 static volatile uint32_t g_dtMinUs = 999999;
@@ -130,11 +130,17 @@ static void ctrl_task(void* arg) {
     int motors[4] = {0, 0, 0, 0};
     if (!g_armed) {
       g_ekf.resetIntegrators();
-    } else if (g_autoHover || g_thrCmd > 0) {
+    } else if (g_hoverMode > 0 || g_thrCmd > 0) {
       float base_thr = (float)g_thrCmd;
       if (base_thr > 750.0f) base_thr = 750.0f;
-      g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], dt_s, motors,
-                         g_rollCmd, g_pitchCmd, g_autoHover, g_yawCmd, g_rps[2], g_altSpM);
+      bool land_done = g_ekf.computeMixer(0.0f, 0.0f, base_thr, g_rps[0], g_rps[1], dt_s, motors,
+                                          g_rollCmd, g_pitchCmd, g_hoverMode, g_yawCmd, g_rps[2], g_altSpM);
+      if (land_done) {
+        g_armed = false;
+        g_thrCmd = 0;
+        g_hoverMode = 0;
+        for (int i = 0; i < 4; ++i) motors[i] = 0;
+      }
     } else {
       g_ekf.resetIntegrators();
     }
@@ -547,7 +553,7 @@ static esp_err_t stop_post_handler(httpd_req_t* req) {
   g_thrCmd = 0;
   g_rollCmd = 0.0f;
   g_pitchCmd = 0.0f;
-  g_autoHover = false;
+  g_hoverMode = 0;
   g_lastCmdMs = 0;
   if (seq > g_cmdSeq) g_cmdSeq = seq;
   else if (seq == 0) g_cmdSeq = g_cmdSeq + 1;
@@ -928,7 +934,7 @@ static void udp_fast_task(void* arg) {
         g_pitchCmd = 0.0f;
         g_yawCmd = 0.0f;
         g_altSpM = 0.45f;
-        g_autoHover = false;
+        g_hoverMode = 0;
         g_lastCmdMs = 0;
         if (rx[4] == '=') {
           uint32_t seq = (uint32_t)strtoul(rx + 5, nullptr, 10);
@@ -952,14 +958,14 @@ static void udp_fast_task(void* arg) {
           if (a_cm < 15) a_cm = 15;
           if (a_cm > 150) a_cm = 150;
           g_altSpM = (float)a_cm * 0.01f;
-          g_autoHover = (hov != 0);
+          g_hoverMode = (hov == 2) ? 2 : (hov != 0 ? 1 : 0);
           g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
         } else {
           g_thrCmd = 0;
           g_rollCmd = 0.0f;
           g_pitchCmd = 0.0f;
           g_yawCmd = 0.0f;
-          g_autoHover = false;
+          g_hoverMode = 0;
         }
       }
       int m = snprintf(tx, sizeof(tx),

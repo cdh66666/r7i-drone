@@ -283,7 +283,7 @@ canvas{width:100%;background:#050914;border-radius:8px;border:1px solid #1e293b;
         <div class="sdot" id="sFlow">FLOW</div>
         <div class="sdot" id="sTof">ToF</div>
       </div>
-      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>长按 Enter (0.8s)</b> 解锁 · <b>短按 Enter</b> 一键悬停 · <b>W/S/A/D</b> 前后左右 · <b>Q/E</b> 左转右转 · <b>↑/↓</b> 高度 · <b>Space</b> 急停</div>
+      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>长按 Enter (0.8s)</b> 解锁 · <b>短按 Enter</b> 一键悬停 · <b>L</b> 2秒缓降 · <b>W/S/A/D</b> 前后左右 · <b>Q/E</b> 偏航 · <b>↑/↓</b> 高度 · <b>Space</b> 急停</div>
     </div>
 
     <div class="card">
@@ -340,6 +340,7 @@ canvas{width:100%;background:#050914;border-radius:8px;border:1px solid #1e293b;
       <button class="arm" id="armBtn" onclick="if(st.arm) stopAll();" disabled>等待飞控上线...</button>
       <div style="height:6px;background:#1e293b;border-radius:4px;overflow:hidden;margin:4px 0 6px"><div id="holdBar" style="height:100%;width:0%;background:#22c55e;transition:width 30ms linear"></div></div>
       <button class="tbtn" id="hoverBtn" onclick="toggleHover()" style="width:100%;margin-top:2px;background:#0369a1;color:#fff;border-color:#38bdf8;padding:9px">🚁 一键悬停 (解锁后短按 Enter)</button>
+      <button class="tbtn" id="landBtn" onclick="triggerSoftLand()" style="width:100%;margin-top:6px;background:#0f766e;color:#fff;border-color:#2dd4bf;padding:9px">🛬 2秒缓降 (L 键 · 纯转速2s降到0)</button>
       <div style="margin:14px 0 8px">
         <div style="display:flex;justify-content:space-between;font-size:14px;font-weight:700;color:#f59e0b">
           <span>油门 Throttle</span><span id="tv">0%</span>
@@ -417,20 +418,26 @@ async function doArmDirect(){
     else showAlert('');
   }catch(e){ showAlert('⚠️ 解锁请求异常'); }
 }
-const keys={}; let hoverOn=false, altCm=45;
+const keys={}; let hoverMode=0, altCm=45;
 function sendStick(){
   if(!st.arm) return;
   const T=60, Y=400; // ~3.4 deg tilt, 0.4 rad/s yaw
   const r=(keys.d?T:0)-(keys.a?T:0);
   const p=(keys.w?T:0)-(keys.s?T:0);
   const y=(keys.e?Y:0)-(keys.q?Y:0);
-  fetch(`/api/thr?v=${Math.round(thr*10)}&r=${r}&p=${p}&h=${hoverOn?1:0}&y=${y}&a=${altCm}&cid=${CID}`,{method:'POST'});
+  fetch(`/api/thr?v=${Math.round(thr*10)}&r=${r}&p=${p}&h=${hoverMode}&y=${y}&a=${altCm}&cid=${CID}`,{method:'POST'});
 }
 function setThr(v){thr=Math.max(0,Math.min(100,+v));document.getElementById('ts').value=thr;document.getElementById('tv').textContent=thr+'%';sendStick();}
 function toggleHover(){
   if(!st.arm){showAlert('⚠️ 未解锁：请长按 Enter 0.8s 直接解锁电机');return;}
-  hoverOn=!hoverOn;
-  document.getElementById('hoverBtn').textContent=hoverOn?`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`:'🚁 一键悬停 (解锁后短按 Enter)';
+  hoverMode=(hoverMode===1)?0:1;
+  document.getElementById('hoverBtn').textContent=(hoverMode===1)?`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`:'🚁 一键悬停 (解锁后短按 Enter)';
+  sendStick();
+}
+function triggerSoftLand(){
+  if(!st.arm){showAlert('⚠️ 未解锁，无需缓降');return;}
+  hoverMode=2;
+  document.getElementById('hoverBtn').textContent='🛬 2秒缓降中... (Space 仍可随时急停)';
   sendStick();
 }
 async function setMode(m){
@@ -450,7 +457,7 @@ async function resetStats(){
   await fetch('/api/resetstats',{method:'POST'});
 }
 window.addEventListener('keydown',e=>{
-  if(e.code==='Space'){e.preventDefault();resetEnterHold();hoverOn=false;stopAll();return;}
+  if(e.code==='Space'){e.preventDefault();resetEnterHold();hoverMode=0;stopAll();return;}
   if(e.key==='Enter'){
     e.preventDefault();
     if(e.repeat) return;
@@ -473,11 +480,12 @@ window.addEventListener('keydown',e=>{
   }
   if(!st.arm) return;
   const k=e.key.toLowerCase();
+  if(k==='l'){ e.preventDefault(); triggerSoftLand(); return; }
   if(k==='w'||k==='s'||k==='a'||k==='d'||k==='q'||k==='e'){
     e.preventDefault(); if(!keys[k]){keys[k]=true; sendStick();} return;
   }
-  if(e.key==='ArrowUp'){e.preventDefault();altCm=Math.min(150,altCm+5);if(hoverOn)document.getElementById('hoverBtn').textContent=`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`;sendStick();return;}
-  if(e.key==='ArrowDown'){e.preventDefault();altCm=Math.max(15,altCm-5);if(hoverOn)document.getElementById('hoverBtn').textContent=`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`;sendStick();return;}
+  if(e.key==='ArrowUp'){e.preventDefault();altCm=Math.min(150,altCm+5);if(hoverMode===1)document.getElementById('hoverBtn').textContent=`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`;sendStick();return;}
+  if(e.key==='ArrowDown'){e.preventDefault();altCm=Math.max(15,altCm-5);if(hoverMode===1)document.getElementById('hoverBtn').textContent=`✅ 一键悬停中 ${altCm}cm (短按 Enter 退出)`;sendStick();return;}
 });
 window.addEventListener('keyup',e=>{
   if(e.key==='Enter'){ resetEnterHold(); return; }
@@ -699,7 +707,8 @@ class Handler(BaseHTTPRequestHandler):
                 p_mr = max(-150, min(150, int(qs.get('p', ['0'])[0])))
                 y_mr = max(-800, min(800, int(qs.get('y', ['0'])[0])))
                 a_cm = max(15, min(150, int(qs.get('a', ['45'])[0])))
-                hov = 1 if qs.get('h', ['0'])[0] == '1' else 0
+                hov = int(qs.get('h', ['0'])[0])
+                hov = 2 if hov == 2 else (1 if hov == 1 else 0)
                 with state_lock:
                     if cmd_armed and active_cid is not None and cid == active_cid:
                         last_ui_ts = time.monotonic()
