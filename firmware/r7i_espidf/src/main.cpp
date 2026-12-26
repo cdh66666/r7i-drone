@@ -969,10 +969,10 @@ static void udp_fast_task(void* arg) {
         }
       }
       int m = snprintf(tx, sizeof(tx),
-        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"arm\":%d,\"thr\":%lu,\"seq\":%lu,\"m\":[%d,%d,%d,%d]}",
+        "{\"imuHz\":%.1f,\"exMax\":%lu,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"vb\":%u,\"altEst\":%d,\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"arm\":%d,\"thr\":%lu,\"seq\":%lu,\"m\":[%d,%d,%d,%d]}",
         (double)g_imuHz, (unsigned long)g_execMaxUs,
         (double)(g_ekf.s.roll * 57.2958f), (double)(g_ekf.s.pitch * 57.2958f), (double)g_yawDeg,
-        (unsigned)(g_ekf.s.vbat_filt * 1000.0f), (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
+        (unsigned)(g_ekf.s.vbat_filt * 1000.0f), (int)(g_ekf.s.pz * 1000.0f), (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
         g_armed ? 1 : 0, (unsigned long)g_thrCmd, (unsigned long)g_cmdSeq,
         (int)g_lastMotors[0], (int)g_lastMotors[1], (int)g_lastMotors[2], (int)g_lastMotors[3]);
       sendto(s_rc, tx, m, 0, (struct sockaddr*)&peer, plen);
