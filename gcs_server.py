@@ -24,6 +24,7 @@ cmd_roll_mr = 0
 cmd_pitch_mr = 0
 cmd_hover = 0
 cmd_armed = False
+arm_set_ts = 0.0
 active_cid = None
 arm_epoch = 0
 cmd_seq = 0
@@ -68,7 +69,7 @@ def send_http_post(path, timeout=1.0):
         return False
 
 def trigger_failsafe_stop(reason):
-    global cmd_armed, cmd_thr, active_cid, arm_epoch, cmd_seq
+    global cmd_armed, cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, active_cid, arm_epoch, cmd_seq
     with state_lock:
         arm_epoch += 1
         cmd_seq += 1
@@ -185,9 +186,12 @@ def udp_rc_loop():
                 latest_state['online'] = True
                 latest_state['protoOk'] = has_proto
                 latest_state.update(d)
-                if has_proto and d['arm'] == 0 and cmd_armed:
+                if has_proto and d['arm'] == 0 and cmd_armed and (time.monotonic() - arm_set_ts) > 0.35:
                     cmd_armed = False
                     cmd_thr = 0
+                    cmd_roll_mr = 0
+                    cmd_pitch_mr = 0
+                    cmd_hover = 0
                     active_cid = None
         except Exception:
             if (time.monotonic() - last_drone_ts) > DRONE_TIMEOUT_S:
@@ -247,7 +251,7 @@ canvas{width:100%;background:#050914;border-radius:8px;border:1px solid #1e293b;
         <div class="sdot" id="sFlow">FLOW</div>
         <div class="sdot" id="sTof">ToF</div>
       </div>
-      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>Enter</b> 一键悬停 · <b>Space</b> 急停断桨 · <b>W / S</b> 油门±3% · <b>↑↓←→</b> 扶正</div>
+      <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">快捷键：<b>长按 Enter (0.8s)</b> 直接解锁 · <b>短按 Enter</b> 一键悬停 · <b>Space</b> 急停断桨 · <b>W / S</b> 油门±3% · <b>↑↓←→</b> 扶正</div>
     </div>
 
     <div class="card">
@@ -301,8 +305,9 @@ canvas{width:100%;background:#050914;border-radius:8px;border:1px solid #1e293b;
     <div class="card">
       <h3><span>飞行控制（安全联锁）</span><span id="seqTxt" style="font-family:Consolas;color:#64748b">seq=0</span></h3>
       <button class="stop" onclick="stopAll()">🛑 急停断桨 (Space)</button>
-      <button class="arm" id="armBtn" onclick="toggleArm()" disabled>等待飞控上线...</button>
-      <button class="tbtn" id="hoverBtn" onclick="toggleHover()" style="width:100%;margin-top:6px;background:#0369a1;color:#fff;border-color:#38bdf8;padding:9px">🚁 一键悬停 (Enter · 需先解锁)</button>
+      <button class="arm" id="armBtn" onclick="if(st.arm) stopAll();" disabled>等待飞控上线...</button>
+      <div style="height:6px;background:#1e293b;border-radius:4px;overflow:hidden;margin:4px 0 6px"><div id="holdBar" style="height:100%;width:0%;background:#22c55e;transition:width 30ms linear"></div></div>
+      <button class="tbtn" id="hoverBtn" onclick="toggleHover()" style="width:100%;margin-top:2px;background:#0369a1;color:#fff;border-color:#38bdf8;padding:9px">🚁 一键悬停 (解锁后短按 Enter)</button>
       <div style="margin:14px 0 8px">
         <div style="display:flex;justify-content:space-between;font-size:14px;font-weight:700;color:#f59e0b">
           <span>油门 Throttle</span><span id="tv">0%</span>
@@ -360,19 +365,25 @@ async function stopAll(){
     else showAlert('');
   }catch(e){ showAlert('⚠️ 本地地面站通信异常，请立即物理断电！'); }
 }
-async function toggleArm(){
-  if(st.arm){await stopAll();return;}
+const ENTER_HOLD_MS = 800;
+let enterDownTs = 0, enterTimer = null, enterArmedThisPress = false;
+function resetEnterHold(){
+  enterDownTs = 0;
+  if(enterTimer){ clearInterval(enterTimer); enterTimer = null; }
+  const bar = document.getElementById('holdBar');
+  if(bar) bar.style.width = '0%';
+}
+async function doArmDirect(){
+  if(st.arm) return;
   if(!st.online){showAlert('⚠️ 飞控离线，禁止解锁！');return;}
   if(!st.protoOk){showAlert('⚠️ 飞控固件协议过旧（缺少 arm/thr 字段），禁止解锁！');return;}
-  if(confirm('确认周围安全、手远离桨叶并解锁电机？')){
-    thr=0;document.getElementById('ts').value=0;document.getElementById('tv').textContent='0%';
-    try{
-      const r=await fetch('/api/arm?on=1&cid='+CID,{method:'POST'});
-      const j=await r.json();
-      if(!r.ok||!j.ok) showAlert('⚠️ 解锁失败：'+(j.err||'飞控未响应'));
-      else showAlert('');
-    }catch(e){ showAlert('⚠️ 解锁请求异常'); }
-  }
+  thr=0;document.getElementById('ts').value=0;document.getElementById('tv').textContent='0%';
+  try{
+    const r=await fetch('/api/arm?on=1&cid='+CID,{method:'POST'});
+    const j=await r.json();
+    if(!r.ok||!j.ok) showAlert('⚠️ 解锁失败：'+(j.err||'飞控未响应'));
+    else showAlert('');
+  }catch(e){ showAlert('⚠️ 解锁请求异常'); }
 }
 const keys={}; let hoverOn=false;
 function sendStick(){
@@ -383,9 +394,9 @@ function sendStick(){
 }
 function setThr(v){thr=Math.max(0,Math.min(100,+v));document.getElementById('ts').value=thr;document.getElementById('tv').textContent=thr+'%';sendStick();}
 function toggleHover(){
-  if(!st.arm){showAlert('⚠️ 请先解锁电机，再按 Enter 启动一键悬停');return;}
+  if(!st.arm){showAlert('⚠️ 未解锁：请长按 Enter 0.8s 直接解锁电机');return;}
   hoverOn=!hoverOn;
-  document.getElementById('hoverBtn').textContent=hoverOn?'✅ 一键悬停中 (Enter 退出)':'🚁 一键悬停 (Enter · 需先解锁)';
+  document.getElementById('hoverBtn').textContent=hoverOn?'✅ 一键悬停中 (短按 Enter 退出)':'🚁 一键悬停 (解锁后短按 Enter)';
   if(hoverOn && thr<28) setThr(32); else sendStick();
 }
 async function setMode(m){
@@ -405,8 +416,27 @@ async function resetStats(){
   await fetch('/api/resetstats',{method:'POST'});
 }
 window.addEventListener('keydown',e=>{
-  if(e.code==='Space'){e.preventDefault();hoverOn=false;stopAll();return;}
-  if(e.key==='Enter'){e.preventDefault();toggleHover();return;}
+  if(e.code==='Space'){e.preventDefault();resetEnterHold();hoverOn=false;stopAll();return;}
+  if(e.key==='Enter'){
+    e.preventDefault();
+    if(e.repeat) return;
+    if(st.arm){ toggleHover(); return; }
+    if(!st.online || !st.protoOk){ showAlert('⚠️ 飞控离线或协议未就绪，禁止解锁'); return; }
+    enterArmedThisPress = false;
+    enterDownTs = performance.now();
+    if(enterTimer) clearInterval(enterTimer);
+    enterTimer = setInterval(()=>{
+      const pct = Math.min(100, ((performance.now() - enterDownTs) / ENTER_HOLD_MS) * 100);
+      const bar = document.getElementById('holdBar');
+      if(bar) bar.style.width = pct + '%';
+      if(pct >= 100 && !enterArmedThisPress){
+        enterArmedThisPress = true;
+        resetEnterHold();
+        doArmDirect();
+      }
+    }, 30);
+    return;
+  }
   if(e.key==='w'||e.key==='W'){hoverOn=false;setThr(thr+3);return;}
   if(e.key==='s'||e.key==='S'){hoverOn=false;setThr(thr-3);return;}
   if(e.key==='ArrowUp'||e.key==='ArrowDown'||e.key==='ArrowLeft'||e.key==='ArrowRight'){
@@ -414,10 +444,12 @@ window.addEventListener('keydown',e=>{
   }
 });
 window.addEventListener('keyup',e=>{
+  if(e.key==='Enter'){ resetEnterHold(); return; }
   if(e.key==='ArrowUp'||e.key==='ArrowDown'||e.key==='ArrowLeft'||e.key==='ArrowRight'){
     keys[e.key]=false; sendStick();
   }
 });
+window.addEventListener('blur', ()=>{ resetEnterHold(); });
 window.addEventListener('beforeunload',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
 window.addEventListener('pagehide',()=>{ try{navigator.sendBeacon('/api/stop?unload=1&cid='+CID);}catch(e){} });
 
@@ -478,7 +510,7 @@ async function poll(){
     for(let i=0;i<3;i++) document.getElementById('m'+i).className='mbtn'+(d.visMode===i?' on':'');
     const ab=document.getElementById('armBtn');
     ab.disabled=(!d.online || !d.protoOk) && !d.arm;
-    ab.textContent=!d.online?'飞控离线（禁止解锁）':(!d.protoOk?'旧固件（禁止解锁）':(d.arm?'✅ 机端已解锁（点此上锁）':'解锁电机（二次确认）'));
+    ab.textContent=!d.online?'飞控离线（禁止解锁）':(!d.protoOk?'旧固件（禁止解锁）':(d.arm?'✅ 机端已解锁（点此或按 Space 上锁）':'长按 Enter (0.8s) 直接解锁'));
     ab.className='arm'+(d.arm?' on':'');
     if(!d.arm && thr>0){thr=0;document.getElementById('ts').value=0;document.getElementById('tv').textContent='0%';}
     if(d.online){
@@ -543,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
-        global cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, cmd_armed, active_cid, arm_epoch, cmd_seq, last_ui_ts
+        global cmd_thr, cmd_roll_mr, cmd_pitch_mr, cmd_hover, cmd_armed, arm_set_ts, active_cid, arm_epoch, cmd_seq, last_ui_ts
         path, qs = self._parse()
         if path == '/api/stop':
             is_unload = (qs.get('unload', ['0'])[0] == '1')
@@ -593,7 +625,9 @@ class Handler(BaseHTTPRequestHandler):
                     cmd_armed = want_arm
                     active_cid = cid if want_arm else None
                     if want_arm:
-                        last_ui_ts = time.monotonic()
+                        now_m = time.monotonic()
+                        arm_set_ts = now_m
+                        last_ui_ts = now_m
                     preempted = False
                 else:
                     cmd_armed = False
