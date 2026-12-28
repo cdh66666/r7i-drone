@@ -49,6 +49,7 @@ static volatile uint32_t g_lateCnt = 0;
 static volatile uint32_t g_imuCnt = 0, g_flowCnt = 0, g_tofCnt = 0, g_mavCnt = 0;
 static volatile float g_imuHz = 0, g_flowHz = 0, g_tofHz = 0, g_mavHz = 0;
 static volatile float g_yawDeg = 0.0f;
+static volatile float g_lastGx = 0.0f, g_lastGy = 0.0f;
 static volatile uint8_t g_visMode = 0; // 0=Hover, 1=ObstacleAvoid, 2=TargetTrack
 static volatile int8_t g_txPwrQ = 56;  // quarter-dBm (56=14.0dBm empirical sweet spot)
 static volatile uint8_t g_apCh = 6;
@@ -113,6 +114,8 @@ static void ctrl_task(void* arg) {
     float a_g[3] = {0, 0, 1}, g_rps[3] = {0, 0, 0};
     if (g_hw.readImu(a_g, g_rps)) {
       g_imuCnt = g_imuCnt + 1u;
+      g_lastGx = g_rps[0];
+      g_lastGy = g_rps[1];
       g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g_rps[0], g_rps[1], g_rps[2], dt_s);
       g_yawDeg = g_ekf.s.yaw * 57.2958f;
     }
@@ -204,7 +207,8 @@ static void sensor_task(void* arg) {
       int64_t now_us = esp_timer_get_time();
       float dt_flow = (float)(now_us - last_flow_us) * 1e-6f;
       last_flow_us = now_us;
-      g_ekf.updateFlow(dx, dy, dt_flow, 0.0f, 0.0f, (float)squal / 120.0f);
+      // Align PMW3901 hardware axes (dx=roll-right, dy=pitch-fwd per navigation12.h) to EKF (vx=pitch, vy=-roll) + live gyro derotation
+      g_ekf.updateFlow(dy, -dx, dt_flow, g_lastGx, g_lastGy, (float)squal / 120.0f);
     }
     if ((tick % 2) == 0) {
       float z_m = 0;
@@ -942,6 +946,13 @@ static void udp_fast_task(void* arg) {
         } else {
           g_cmdSeq = g_cmdSeq + 1;
         }
+      } else if (strncmp(rx, "ARM=", 4) == 0) {
+        bool want = (rx[4] == '1');
+        g_armed = want;
+        if (!want) { g_thrCmd = 0; g_hoverMode = 0; }
+        g_lastCmdMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
+      } else if (strncmp(rx, "REBOOT", 6) == 0 && !g_armed) {
+        esp_restart();
       } else if (strncmp(rx, "THR=", 4) == 0) {
         if (g_armed) {
           char* p = rx + 4;
