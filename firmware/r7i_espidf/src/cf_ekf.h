@@ -24,10 +24,10 @@ public:
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // Crazyflie Cascaded PID defaults (controller_pid.c)
-  float kp_pos = 2.0f;
-  float kp_vel = 25.0f * (3.14159265f / 180.0f); // rad per (m/s)
-  float ki_vel = 1.0f  * (3.14159265f / 180.0f);
+  // Overdamped indoor hover gains (matched to 173g R7i: crisp, zero overshoot, fast CG trim)
+  float kp_pos = 0.90f;
+  float kp_vel = 16.0f * (3.14159265f / 180.0f); // rad per (m/s)
+  float ki_vel = 2.5f  * (3.14159265f / 180.0f); // fast CG/trim adaptation
   float kp_att = 6.0f;                           // rad/s per rad
   float kp_rate = 0.42f, ki_rate = 0.20f, kd_rate = 0.013f;
 
@@ -145,19 +145,9 @@ public:
     s.vy += k_gain * dvy;
   }
 
-  // Continuous soft-weighted VIO position fusion (no hard switches!)
+  // Front-camera VIO disabled from pulling downward-flow px/py to prevent cross-sensor conflict during hover
   void updateVio(float vis_dx_px, float vis_dy_px, float vis_conf_pct) {
-    float w_conf = clampf(vis_conf_pct * 0.01f, 0.0f, 1.0f);
-    float w = 0.15f * w_conf * w_conf; // Quadratic soft confidence weight
-    float z_eff = fmaxf(s.pz, 0.15f);
-    constexpr float PX_TO_RAD = 0.0065f; // 160x120 OV2640 ~60 deg FOV
-    float meas_dx = vis_dx_px * PX_TO_RAD * z_eff;
-    float meas_dy = vis_dy_px * PX_TO_RAD * z_eff;
-    // Continuous Huber weight against outlier jumps
-    float norm = sqrtf(meas_dx * meas_dx + meas_dy * meas_dy);
-    float huber = 1.0f / (1.0f + norm / 0.15f);
-    s.px += w * huber * (meas_dx - s.px);
-    s.py += w * huber * (meas_dy - s.py);
+    (void)vis_dx_px; (void)vis_dy_px; (void)vis_conf_pct;
   }
 
   // Crazyflie zranger2.c ToF update with R33 tilt projection
@@ -262,16 +252,19 @@ public:
     // Continuous authority weight (0..1) smoothly ramps attitude & integral authority with throttle (Rule #9: no hard jump!)
     float auth = clampf((eff_thr_pm - 40.0f) / 180.0f, 0.0f, 1.0f);
 
+    // Continuous altitude weight w_pos in [0, 1] (Rule #9): dead-level vertical liftoff on ground, smooth flow lock in air
+    float w_pos = clampf((s.pz - 0.03f) / 0.08f, 0.0f, 1.0f);
     float pos_r = 0.0f, pos_p = 0.0f;
     if (use_pos_hold) {
-      float sp_vx = kp_pos * (sp_px - s.px);
-      float sp_vy = kp_pos * (sp_py - s.py);
+      float sp_vx = clampf(kp_pos * (sp_px - s.px), -0.6f, 0.6f);
+      float sp_vy = clampf(kp_pos * (sp_py - s.py), -0.6f, 0.6f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
-      ivx_ = clampf(ivx_ * (1.0f - (1.0f - auth) * 4.0f * dt) + ki_vel * evx * dt * auth, -0.15f, 0.15f);
-      ivy_ = clampf(ivy_ * (1.0f - (1.0f - auth) * 4.0f * dt) + ki_vel * evy * dt * auth, -0.15f, 0.15f);
-      pos_p = -kp_vel * evx - ivx_ + s.dob_p;
-      pos_r =  kp_vel * evy + ivy_ + s.dob_r;
+      float w_i = auth * w_pos;
+      ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.10f, 0.10f);
+      ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.10f, 0.10f);
+      pos_p = clampf((-kp_vel * evx - ivx_ + s.dob_p) * w_pos, -0.16f, 0.16f);
+      pos_r = clampf(( kp_vel * evy + ivy_ + s.dob_r) * w_pos, -0.16f, 0.16f);
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);
