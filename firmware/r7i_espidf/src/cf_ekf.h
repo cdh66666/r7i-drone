@@ -110,8 +110,9 @@ public:
     // World-frame horizontal acceleration prediction (tilt projection)
     // Continuous altitude weight w_air in [0, 1] (no hard switch!): smoothly damps ground drift when pz ~ 0
     float w_air = clampf((s.pz - 0.03f) / 0.08f, 0.0f, 1.0f);
-    float ax_w =  G * fast_sinf(s.pitch) * w_air;
-    float ay_w = -G * fast_sinf(s.roll)  * w_air;
+    // Physical R7i axes: pitch+ = nose UP (-x backward), roll+ = right wing DOWN (+y right)
+    float ax_w = -G * fast_sinf(s.pitch) * w_air;
+    float ay_w =  G * fast_sinf(s.roll)  * w_air;
     float damp = 1.0f - (1.0f - w_air) * 4.0f * dt;
     s.vx = (s.vx + ax_w * dt) * damp;
     s.vy = (s.vy + ay_w * dt) * damp;
@@ -269,8 +270,8 @@ public:
       float evy = sp_vy - s.vy;
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - auth) * 4.0f * dt) + ki_vel * evx * dt * auth, -0.15f, 0.15f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - auth) * 4.0f * dt) + ki_vel * evy * dt * auth, -0.15f, 0.15f);
-      pos_p = kp_vel * evx + ivx_ + s.dob_p;
-      pos_r = -kp_vel * evy - ivy_ + s.dob_r;
+      pos_p = -kp_vel * evx - ivx_ + s.dob_p;
+      pos_r =  kp_vel * evy + ivy_ + s.dob_r;
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);

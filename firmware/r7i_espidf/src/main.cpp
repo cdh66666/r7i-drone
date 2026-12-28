@@ -207,8 +207,8 @@ static void sensor_task(void* arg) {
       int64_t now_us = esp_timer_get_time();
       float dt_flow = (float)(now_us - last_flow_us) * 1e-6f;
       last_flow_us = now_us;
-      // Align PMW3901 hardware axes (dx=roll-right, dy=pitch-fwd per navigation12.h) to EKF (vx=pitch, vy=-roll) + live gyro derotation
-      g_ekf.updateFlow(dy, -dx, dt_flow, g_lastGx, g_lastGy, (float)squal / 120.0f);
+      // Align PMW3901 hardware axes (dx=roll-right=+y, dy=pitch-fwd=+x) with physical R7i EKF + live gyro derotation
+      g_ekf.updateFlow(dy, dx, dt_flow, g_lastGx, g_lastGy, (float)squal / 120.0f);
     }
     if ((tick % 2) == 0) {
       float z_m = 0;
