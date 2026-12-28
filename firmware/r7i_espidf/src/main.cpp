@@ -470,7 +470,7 @@ static esp_err_t state_get_handler(httpd_req_t* req) {
     "\"camOk\":%d,\"camErr\":%d,\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"obsSteer\":%.2f,\"tgtX\":%.2f,\"tgtY\":%.2f,\"visMode\":%u,"
     "\"apCh\":%u,\"chScore\":%d,\"txPwr\":%d,\"staIp\":\"%s\","
     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,\"vb\":%u,\"arm\":%d,\"thr\":%lu,"
-    "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"rpm\":[0,0,0,0]}",
+    "\"altEst\":%d,\"px\":%.2f,\"py\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f,\"fdx\":%d,\"fdy\":%d,\"fq\":%u,\"rpm\":[0,0,0,0]}",
     g_hw.imu_is_spi ? 1000 : 448, g_hw.imu_is_spi ? 1 : 0, (unsigned)g_hw.spi_who_dbg,
     (unsigned)g_hw.spi_diag[0], (unsigned)g_hw.spi_diag[1], (unsigned)g_hw.spi_diag[2], (unsigned)g_hw.spi_diag[3], (unsigned long)g_drdyIrqCnt,
     (unsigned long)(g_dtMinUs == 999999 ? 0 : g_dtMinUs), (unsigned long)g_dtMaxUs,
@@ -481,7 +481,8 @@ static esp_err_t state_get_handler(httpd_req_t* req) {
     g_hw.imu_ok ? 1 : 0, g_hw.flow_ok ? 1 : 0, g_hw.tof_ok ? 1 : 0,
     (unsigned)(g_ekf.s.vbat_filt * 1000.0f), g_armed ? 1 : 0, (unsigned long)g_thrCmd,
     (int)(g_ekf.s.pz * 1000.0f), (double)g_ekf.s.px, (double)g_ekf.s.py,
-    (double)(g_ekf.s.roll * 57.2958f), (double)(g_ekf.s.pitch * 57.2958f), (double)g_yawDeg);
+    (double)(g_ekf.s.roll * 57.2958f), (double)(g_ekf.s.pitch * 57.2958f), (double)g_yawDeg,
+    (int)g_hw.last_flow_dx, (int)g_hw.last_flow_dy, (unsigned)g_hw.last_flow_q);
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, buf, n);
 }

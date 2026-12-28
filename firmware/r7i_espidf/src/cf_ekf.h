@@ -128,16 +128,19 @@ public:
     float z_eff = fmaxf(s.pz, 0.08f);
 
     float scale = (dt_flow * NPIX) / THETAPIX;
-    float pred_nx = scale * ((s.vx * r33) / z_eff - OMEGA_FACTOR * (gy_rps - s.gy_bias));
-    float pred_ny = scale * ((s.vy * r33) / z_eff + OMEGA_FACTOR * (gx_rps - s.gx_bias));
+    // Verified against navigation12.h on R7i hardware: pitch+ (gy>0, nose UP) shifts floor like +vx; roll+ (gx>0, right) shifts floor like -vy
+    float pred_nx = scale * ((s.vx * r33) / z_eff + OMEGA_FACTOR * (gy_rps - s.gy_bias));
+    float pred_ny = scale * ((s.vy * r33) / z_eff - OMEGA_FACTOR * (gx_rps - s.gx_bias));
 
     float innov_x = (float)dpixel_x - pred_nx;
     float innov_y = (float)dpixel_y - pred_ny;
 
-    // Continuous Huber weight (no hard switch!)
+    // Continuous quality weight (0 when squal==0 so zero-quality frames NEVER inject phantom gyro velocity!)
+    float q_w = clampf(quality_0_1, 0.0f, 1.0f);
+    float q_soft = (q_w * q_w) / (q_w * q_w + 0.04f); // smooth 0 at q=0, 0.5 at q=0.2, ~0.96 at q=1.0
     float norm = sqrtf(innov_x * innov_x + innov_y * innov_y);
     float huber = 1.0f / (1.0f + norm / 12.0f);
-    float k_gain = 0.35f * fmaxf(0.05f, fminf(1.0f, quality_0_1)) * huber;
+    float k_gain = 0.35f * q_soft * huber;
 
     float dvx = (innov_x / scale) * (z_eff / r33);
     float dvy = (innov_y / scale) * (z_eff / r33);

@@ -95,19 +95,34 @@ public:
     return true;
   }
 
+  int16_t last_flow_dx = 0, last_flow_dy = 0;
+  uint8_t last_flow_q = 0;
+
+  uint8_t flowReadReg(uint8_t reg) {
+    uint8_t w[2] = {(uint8_t)(reg & 0x7F), 0x00}, r[2] = {};
+    spi_transaction_t rt = {};
+    rt.length = 16; rt.tx_buffer = w; rt.rx_buffer = r;
+    spi_device_polling_transmit(flow_dev_, &rt);
+    esp_rom_delay_us(50);
+    return r[1];
+  }
+
   bool readFlow(int16_t& dx, int16_t& dy, uint8_t& squal) {
     if (!flow_ok) return false;
-    uint8_t tx[13] = {0x16}; // Motion_Burst
-    uint8_t rx[13] = {};
-    spi_transaction_t t = {};
-    t.length = 13 * 8;
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
-    if (spi_device_polling_transmit(flow_dev_, &t) != ESP_OK) return false;
-    if ((rx[1] & 0x80) == 0) { dx = 0; dy = 0; squal = rx[7]; return true; }
-    dx = (int16_t)((uint16_t)rx[4] << 8 | rx[3]);
-    dy = (int16_t)((uint16_t)rx[6] << 8 | rx[5]);
-    squal = rx[7];
+    // Exact Bitcraze_PMW3901::readMotionCount() register sequence with 50us spacing (fixes 0x16 burst t_SRAD bug!)
+    uint8_t motion = flowReadReg(0x02);
+    uint8_t xl = flowReadReg(0x03);
+    uint8_t xh = flowReadReg(0x04);
+    uint8_t yl = flowReadReg(0x05);
+    uint8_t yh = flowReadReg(0x06);
+    squal = flowReadReg(0x07);
+    if (motion & 0x80) {
+      dx = (int16_t)(((uint16_t)xh << 8) | xl);
+      dy = (int16_t)(((uint16_t)yh << 8) | yl);
+    } else {
+      dx = 0; dy = 0;
+    }
+    last_flow_dx = dx; last_flow_dy = dy; last_flow_q = squal;
     return true;
   }
 
