@@ -30,8 +30,8 @@ class CfEkfController {
 
   // Retain the hover and attitude gains from the ESP-IDF handoff.
   float kp_pos = 0.90f;
-  float kp_vel = 16.0f * (3.14159265f / 180.0f);  // rad per (m/s)
-  float ki_vel = 2.5f * (3.14159265f / 180.0f);   // fast CG/trim adaptation
+  float kp_vel = 15.5f * (3.14159265f / 180.0f);  // 配合降噪后的光流速度环，兼顾抗扰与平滑
+  float ki_vel = 4.5f * (3.14159265f / 180.0f);   // 加快横向重心/装配静差配平收敛
   float kp_att = 6.0f;                            // rad/s per rad
   float kp_rate = 0.42f, ki_rate = 0.20f, kd_rate = 0.013f;
 
@@ -233,7 +233,7 @@ class CfEkfController {
     float q_soft = (q_w * q_w) / (q_w * q_w + 0.04f);  // smooth 0 at q=0, 0.5 at q=0.2, ~0.96 at q=1.0
     float norm = sqrtf(dvx * dvx + dvy * dvy) * scale * r33 / z_eff;
     float huber = 1.0f / (1.0f + norm / 12.0f);
-    float k_gain = 0.35f * q_soft * huber * liftConfidence;
+    float k_gain = 0.24f * q_soft * huber * liftConfidence;
     flow_target_ = q_soft * huber * liftConfidence;
     s.vx += k_gain * dvx;
     s.vy += k_gain * dvy;
@@ -532,9 +532,9 @@ class CfEkfController {
 
     // Continuous altitude weight w_pos in [0, 1] (Rule #9): dead-level vertical liftoff on ground, smooth
     // flow lock in air
-    const float air = clampf((s.pz - .030f) / .080f, 0, 1);
+    const float air = clampf((s.pz - .030f) / .120f, 0, 1);
     const float near = clampf((s.pz - .015f) / .010f, 0, 1);
-    // Near the pad, use early velocity braking only. The trust term fades
+    // Near the pad, use light velocity braking only. The trust term fades
     // stale frames. Never let the near-field path learn a position trim.
     float w_pos = (air + 0.32f * near * (1.0f - air)) * flow_trust_;
     float pos_r = 0.0f, pos_p = 0.0f;
@@ -550,8 +550,8 @@ class CfEkfController {
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air * (1.0f - pilot);
-      ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.10f, 0.10f);
-      ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.10f, 0.10f);
+      ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
+      ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
       const float tilt_x = kp_vel * evx + ivx_, tilt_y = kp_vel * evy + ivy_;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
@@ -613,8 +613,9 @@ class CfEkfController {
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
     float yaw_rate_cmd = cmd_yaw_rps;
     if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(2.0f * yaw_err, -1.5f, 1.5f);
+    // 适度收敛偏航速率增益（1.8 -> 1.2），抑制高频桨振放大为对角电机抖动，同时保持零滞后阻尼
     float uY =
-        clampf(1.8f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -140.0f, 140.0f);
+        clampf(1.2f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -140.0f, 140.0f);
 
     float thr = eff_thr_pm * vbat_comp_;
     if (!isfinite(thr) || !isfinite(uR) || !isfinite(uP) || !isfinite(uY)) return true;

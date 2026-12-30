@@ -28,6 +28,7 @@ let notice = "",
   live = [],
   hold = null,
   cam = false,
+  camUserChoice = false,
   busyRec = false;
 const turn = new TurnInput();
 let originYaw = null;
@@ -204,6 +205,9 @@ async function command() {
   }
   const id = serial,
     seq = session;
+  const rx = direction("d", "a"),
+    py = direction("s", "w");
+  const stickAmp = rx && py ? 67 : 95;
   const q = new URLSearchParams({
     cid,
     seq,
@@ -212,8 +216,8 @@ async function command() {
     v: 0,
     h: land ? 2 : 1,
     a: goal,
-    r: !flying() ? 0 : 60 * direction("d", "a"),
-    p: !flying() ? 0 : 60 * direction("s", "w"),
+    r: !flying() ? 0 : stickAmp * rx,
+    p: !flying() ? 0 : stickAmp * py,
     y: turn.tick(
       st.yaw,
       clock(),
@@ -352,16 +356,22 @@ function showCam(yes) {
   $("hud").hidden = yes;
   $("video").hidden = !yes;
   $("noVideo").hidden = true;
-  if (yes && !st.simulated) $("video").src = "/mjpeg";
+  if (yes && !st.simulated) $("video").src = "/mjpeg?t=" + Date.now();
   else $("video").removeAttribute("src");
 }
-$("camera").onclick = () => showCam(true);
-$("attitude").onclick = () => showCam(false);
+$("camera").onclick = () => {
+  camUserChoice = true;
+  showCam(true);
+};
+$("attitude").onclick = () => {
+  camUserChoice = true;
+  showCam(false);
+};
 $("video").onerror = () => {
   if (cam)
     setTimeout(() => {
-      if (cam && !st.simulated) $("video").src = "/mjpeg";
-    }, 2000);
+      if (cam && !st.simulated) $("video").src = "/mjpeg?t=" + Date.now();
+    }, 800);
 };
 function select(next) {
   if (arming || session || (flow.active && next !== "test") || (st.arm && next === "history")) return;
@@ -595,6 +605,7 @@ function render() {
   const rows = replay ? historyData.filter((d) => d.ms <= t) : ok ? live : [];
   const d = replay ? rows.at(-1) || {} : ok ? st : {};
   const sim = st.simulated === true;
+  if (!replay && !sim && ok && st.camOk === 1 && !cam && !camUserChoice) showCam(true);
   $("evidenceLinks").hidden = !!session || arming || !!flow.active || !!st.arm || !!st.busy;
   const driftRisk = ok && !sim && !replay && !st.arm && st.ver === "r7i-hover-v2.3-vbat";
   $("realBench").hidden = !ok || !!st.arm || !!session || arming || flow.active || replay;
@@ -605,8 +616,10 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v2.5-link"
-            ? "实机 · V2.5"
+          ? st.ver === "r7i-hover-v2.6-smooth"
+            ? "实机 · V2.6-smooth"
+            : st.ver === "r7i-hover-v2.5-link"
+              ? "实机 · V2.5"
             : st.ver === "r7i-hover-v2.4-frame"
               ? "实机 · V2.4"
               : st.ver === "r7i-hover-v2.3-vbat"

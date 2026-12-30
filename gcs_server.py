@@ -1133,7 +1133,7 @@ def background_http_allowed(station):
     # during its flight. Other versions still need the existing HTTP feed.
     with station.cv:
         return not (
-            station.extra.get("ver") == "r7i-hover-v2.5-link"
+            station.extra.get("ver") in {"r7i-hover-v2.5-link", "r7i-hover-v2.6-smooth"}
             and (station.controller or station.raw.get("arm") == 1)
         )
 
@@ -1143,6 +1143,7 @@ def video_loop(station):
     import numpy as np
 
     peer = (DRONE_IP, 14552)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
     while True:
         with station.video:
             station.video.wait_for(lambda: station.viewers > 0)
@@ -1164,8 +1165,13 @@ def video_loop(station):
                     gray = np.empty(64 * 44, dtype=np.uint8)
                     gray[0::2] = (pixels >> 4) * 17
                     gray[1::2] = (pixels & 15) * 17
-                    frame = cv2.resize(gray.reshape(44, 64), (480, 330), interpolation=cv2.INTER_CUBIC)
-                    ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    img = gray.reshape(44, 64)
+                    # 地面端自适应对比度增强 + 轻微锐化（零机载开销），提升室内低分辨率图传辨识度
+                    enhanced = clahe.apply(img)
+                    frame = cv2.resize(enhanced, (480, 330), interpolation=cv2.INTER_CUBIC)
+                    blur = cv2.GaussianBlur(frame, (0, 0), 1.2)
+                    frame = cv2.addWeighted(frame, 1.35, blur, -0.35, 0)
+                    ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
                     if ok:
                         with station.video:
                             station.jpg = jpg.tobytes()
