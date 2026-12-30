@@ -566,8 +566,9 @@ class SensorsHw {
     auto flowRead = [&](uint8_t reg) { return flowReadReg(reg); };
 
     // Power-up reset + mandatory PixArt/Bitcraze PMW3901 initRegisters() sequence
+    // 软复位后等待 50 ms（按 PixArt 规范），避免 OTA 软重启不拔电池时 PMW3901 卡在 fq=0
     flowWrite(0x3A, 0x5A);
-    vTaskDelay(pdMS_TO_TICKS(5));
+    vTaskDelay(pdMS_TO_TICKS(50));
     uint8_t prod = flowRead(0x00);
     if (prod == 0x49) {
       for (uint8_t r = 0x02; r <= 0x06; r++) (void)flowRead(r);

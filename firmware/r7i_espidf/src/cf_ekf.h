@@ -574,11 +574,15 @@ class CfEkfController {
 
     float er = sp_gr - (gx_rps - s.gx_bias + trim_gx_);
     float ep = sp_gp - (gy_rps - s.gy_bias + trim_gy_);
-    // Smoothly bleed integrators at low throttle and ramp in continuously with auth
-    float bleed = 1.0f - (1.0f - auth) * 6.0f * dt;
+    // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
+    // 贴地未离地（pad_frac_ > 0.5，离地 ~2 cm 内）抑制角速度积分 ir_/ip_ 顶着地板饱和，根治离地瞬间猛低头弹射漂移；
+    // 一旦离开地板超过 ~2 cm 即恢复全额内环积分。
+    const float ground_lock = clampf((pad_frac_ - 0.5f) * 2.0f, 0.0f, 1.0f);
+    const float auth_i = auth * (1.0f - ground_lock);
+    float bleed = 1.0f - (1.0f - auth_i) * 6.0f * dt;
     if (bleed < 0.0f) bleed = 0.0f;
-    ir_ = clampf(ir_ * bleed + ki_rate * er * dt * 57.2958f * auth, -120.0f, 120.0f);
-    ip_ = clampf(ip_ * bleed + ki_rate * ep * dt * 57.2958f * auth, -120.0f, 120.0f);
+    ir_ = clampf(ir_ * bleed + ki_rate * er * dt * 57.2958f * auth_i, -120.0f, 120.0f);
+    ip_ = clampf(ip_ * bleed + ki_rate * ep * dt * 57.2958f * auth_i, -120.0f, 120.0f);
 
     // 90 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz, -86% 220Hz prop vibration, ~3ms lag)
     constexpr float B0 = 0.06839f, B1 = 0.13678f, B2 = 0.06839f;
@@ -613,7 +617,7 @@ class CfEkfController {
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
     float yaw_rate_cmd = cmd_yaw_rps;
     if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(2.0f * yaw_err, -1.5f, 1.5f);
-    // 适度收敛偏航速率增益（1.8 -> 1.2），抑制高频桨振放大为对角电机抖动，同时保持零滞后阻尼
+    // 收敛偏航速率增益（1.8 -> 1.2），压低对角电机高频振动，同时保持零滞后阻尼与抗扰
     float uY =
         clampf(1.2f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -140.0f, 140.0f);
 
