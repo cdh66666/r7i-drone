@@ -52,6 +52,18 @@ class YawBenchTest(unittest.TestCase):
             with (Path(self.folder.name) / self.b.file).open(encoding="utf-8-sig") as f:
                 self.assertEqual(len(list(csv.DictReader(f))), 540)
 
+    def test_shifted_zero_does_not_reverse_turn(self):
+        with patch.object(b.time, "monotonic", return_value=10):
+            self.b.feed(frame(0), 10)
+            self.b.start()
+        for i in range(540):
+            target = (-0.4, 20.0, 20.1, -14, -14.1, -33.8, -33.8, -14.5, -14.5)[i // 60]
+            self.b.feed(frame(target), 10 + i * 0.05)
+        self.b.close()
+        self.assertIn("左 +20.5° / 右 -19.7°", self.b.msg)
+        self.assertIn("手动右转读数为负", self.b.msg)
+        self.assertIn("-13.7°、-0.4°", self.b.msg)
+
     def test_no_recording_on_link_gap(self):
         with patch.object(b.time, "monotonic", return_value=6):
             self.b.feed(frame(0), 6)

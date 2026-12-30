@@ -33,7 +33,8 @@ Result run(int lag_ms, int heading_deg, int axis, int drop, bool specific_force,
   const float cy = cosf(yaw), sy = sinf(yaw);
   // Relative heading since arm. Simulate a 1 s turn before starting hover.
   // Yaw is then fixed externally, isolating the horizontal control loop.
-  for (int i = 0; i < hz; ++i) f.predictImu(0, 0, 1, 0, 0, yaw, dt);
+  // Same physical pre-turn. Native Z is positive for a left turn.
+  for (int i = 0; i < hz; ++i) f.predictImu(0, 0, 1, 0, 0, -yaw, dt);
   f.updateFlow(0, 0, 1, 0, 0, 0);  // discard pre-turn IMU integration
   const float ux = axis == 0 ? 1.f : axis == 1 ? 0.f : .8f;
   const float uy = axis == 0 ? 0.f : axis == 1 ? 1.f : -.6f;

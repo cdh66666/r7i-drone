@@ -33,7 +33,6 @@ int main() {
     CHECK(!controller.computeMixer(0, 0, 0, 0, 0, dt, m, 0, 0, 1));
   }
   int rows = 0, moving = 0;
-  int orientation = 0;
   bool stopped = false;
   while (true) {
     int fields = scanf("%63s %d %d %127s", name, &expected, &mode, wire);
@@ -65,11 +64,8 @@ int main() {
     const int delta = m[0] - m[1] - m[2] + m[3];
     if (expected) {
       CHECK(m[0] == m[3] && m[1] == m[2] && delta != 0);
-      // Either diagonal may correspond to a right turn. Do not infer actual
-      // prop directions from simulated commands or assume a physical yaw sign.
-      const int relative = expected * (delta > 0 ? 1 : -1);
-      if (!orientation) orientation = relative;
-      CHECK(relative == orientation);
+      // As in the R7i v12 logs, E requests M2/M3 and Q requests M1/M4.
+      CHECK(expected * delta < 0);
       ++moving;
     }
     if (!strcmp(name, "q-tap") || !strcmp(name, "e-tap")) {

@@ -77,7 +77,7 @@
           <div>
             <div id="angle">—</div>
             <div id="caption">当前航向读数</div>
-            <p>零位取自开始时的机头方向</p>
+            <p>开始时设零。新版向左为负、向右为正。</p>
           </div>
         </div>
         <div id="msg">正在等待连接</div>
@@ -90,7 +90,11 @@
         <p id="output"></p>
       </section>
       <p>全程约 27 秒。按提示向左转、回中、向右转、回中。这里测量陀螺仪方向，无法验证螺旋桨反扭矩。</p>
-      <p><a href="http://127.0.0.1:8107/">返回模拟飞行台</a></p>
+      <p>
+        <a href="http://127.0.0.1:8090/">返回实机飞行台</a>　·　<a href="http://127.0.0.1:8107/"
+          >模拟飞行台</a
+        >
+      </p>
     </main>
     <script>
       const $ = (k) => document.getElementById(k);
@@ -122,6 +126,7 @@
             : "—";
           $("start").disabled = d.active || !d.ready || !d.data?.imuHz;
           $("end").disabled = !d.active;
+          if (d.ready && d.data.ver) $("env").textContent = d.data.ver + " · 只读";
           const a = d.active ? d.delta : d.data?.yaw;
           $("caption").textContent = d.active ? "相对转角" : "当前航向读数";
           $("angle").textContent = Number.isFinite(a) ? a.toFixed(1) + "°" : "—";

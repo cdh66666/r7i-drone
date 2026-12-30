@@ -193,7 +193,7 @@ void pilotAndYaw() {
   CHECK(abs(r.pitch()) <= 4);  // Inner integral may retain a small trim.
   r.f.resetFlight();
   r.hover();
-  for (int i = 0; i < 1000; i++) r.f.predictImu(0, 0, 1, 0, 0, 1.57079633f, dt);
+  for (int i = 0; i < 1000; i++) r.f.predictImu(0, 0, 1, 0, 0, -1.57079633f, dt);
   for (int i = 0; i < 400; i++) {
     r.f.predictImu(0, 0, 1, 0, 0, r.f.s.gz_bias, dt);
     if (i % 10 == 9) r.f.updateFlow(2, 0, .01f, 0, 0, 1);
@@ -300,7 +300,22 @@ void bankedTurn() {
     }
     CHECK(fabsf(f.s.roll - r) < .003f);
     CHECK(fabsf(f.s.pitch - p) < .003f);
-    CHECK(fabsf(f.s.yaw - 2 * speed) < .003f);
+    CHECK(fabsf(f.s.yaw + 2 * speed) < .003f);
+  }
+}
+// Test the real measured signs, including damping when no yaw is requested.
+void installedYaw() {
+  for (int sign : {-1, 1}) {
+    Rig r;
+    r.hover();
+    auto diagonal = [&] { return -r.m[0] + r.m[1] + r.m[2] - r.m[3]; };
+    r.f.s.gz_bias = .015f;
+    CHECK(!r.f.computeMixer(0, 0, 0, 0, 0, dt, r.m, 0, 0, 1, 0, .015f + sign * .3f, .45f));
+    CHECK(diagonal() * sign > 0);  // left-positive disturbance, right-positive counter torque
+    CHECK(!r.f.computeMixer(0, 0, 0, 0, 0, dt, r.m, 0, 0, 1, sign * .4f, .015f + sign * .4f, .45f));
+    CHECK(diagonal() * sign > 0);
+    CHECK(!r.f.computeMixer(0, 0, 0, 0, 0, dt, r.m, 0, 0, 1, sign * .4f, .015f - sign * .4f, .45f));
+    CHECK(abs(diagonal()) <= 2);  // measured rate equals requested rate
   }
 }
 int main() {
@@ -318,5 +333,6 @@ int main() {
   irregularExposures();
   altitudeReference();
   bankedTurn();
-  puts("PASS: 14 synthetic controller suites (no hardware)");
+  installedYaw();
+  puts("PASS: 15 synthetic controller suites (no hardware)");
 }

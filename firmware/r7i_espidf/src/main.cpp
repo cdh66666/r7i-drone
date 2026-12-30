@@ -46,6 +46,8 @@ struct Sensors {
   uint32_t flowSeq = 0, tofSeq = 0, flowUs = 0, tofUs = 0, batUs = 0;
   int16_t dx = 0, dy = 0;
   uint8_t fq = 0, status = 255;
+  uint32_t tofEvents = 0, tofDup = 0, tofErr = 0;
+  int tofCounter = -1, rawMm = 0, tofPin = 255;
   float z = 0, battery = 0;
 };
 struct Snapshot {
@@ -274,7 +276,7 @@ static void ctrl_task(void* arg) {
     t.ref = g_ekf.alt_ref_m_;
     // Authority-adjusted yaw demand and measured body rate, both mrad/s.
     t.yawIn = enabled ? cmd.yaw : 0;
-    t.yawRate = (int)lrintf((rates[2] - g_ekf.s.gz_bias) * 1000.0f);
+    t.yawRate = (int)lrintf(CfEkfController::yawRight(rates[2] - g_ekf.s.gz_bias) * 1000.0f);
     memcpy(t.m, motors, sizeof(motors));
     {
       Lock l;
@@ -356,8 +358,7 @@ static void ctrl_task(void* arg) {
   }
 }
 
-// Core 0 (PRO_CPU): Exact 100.0 Hz Hardware SPI3 Flow + 50.0 Hz I2C0 ToF + 10.0 Hz ADC VBAT (xTaskDelayUntil
-// locked!)
+// Core 0: 100 Hz flow and range-ready polling, independent range cadence, 10 Hz ADC.
 static void sensor_task(void* arg) {
   Sensors f;
   TickType_t wake = xTaskGetTickCount();
@@ -373,7 +374,7 @@ static void sensor_task(void* arg) {
       Lock l;
       incoming = f;
     }
-    if (tick % 2 == 0) {
+    {
       float z = 0;
       if (g_hw.readTof(z)) {
         f.z = z;
@@ -381,6 +382,12 @@ static void sensor_task(void* arg) {
         g_tofCnt = ++f.tofSeq;
       }
       f.status = g_hw.rangeStatus;
+      f.tofEvents = g_hw.rangeEvents;
+      f.tofErr = g_hw.rangeErrors;
+      f.tofCounter = g_hw.lastTofStream;
+      f.rawMm = g_hw.rawRange;
+      f.tofPin = g_hw.tofGpio;
+      f.tofDup = g_hw.rangeDuplicates;
     }
     if (tick % 10 == 0) {
       float vb = g_hw.readVbat();
@@ -623,17 +630,21 @@ static int telemetry(char* b, size_t len, bool full) {
   if (n <= 0 || (size_t)n + 2 > len) return -1;
   if (full) {
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v2\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v2.2-yaw-tof\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
                      "\"apCh\":%d,\"chScore\":%d,\"txPwr\":%d,\"staIp\":\"%s\","
-                     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d",
+                     "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,"
+                     "\"tofEvents\":%lu,\"tofDup\":%lu,\"tofErr\":%lu,\"tofCounter\":%d,"
+                     "\"rangeMm\":%d,\"tofPin\":%d,\"tofPll\":%u",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
                      (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
                      (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount, g_visMode,
-                     g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok);
+                     g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
+                     (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
+                     f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll);
     if (k <= 0 || (size_t)(n + k) + 2 > len) return -1;
     n += k;
   }

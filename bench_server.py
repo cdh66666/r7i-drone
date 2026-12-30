@@ -46,7 +46,12 @@ def read_live():
             return None
         if not all(isinstance(d.get(k), (float, int)) and math.isfinite(d[k]) for k in FIELDS):
             return None
-        return {k: d[k] for k in FIELDS}
+        return {
+            **{k: d[k] for k in FIELDS},
+            "ver": d.get("ver", ""),
+            "boot": d.get("boot"),
+            "ms": d.get("ms"),
+        }
     finally:
         conn.close()
 
@@ -72,7 +77,8 @@ class Bench:
         self.f = (self.folder / name).open("x", encoding="utf-8-sig", newline="")
         self.file = name
         self.writer = csv.writer(self.f)
-        self.writer.writerow(["elapsed_ms", "stage", "relativeYaw", *FIELDS])
+        self.writer.writerow(["elapsed_ms", "stage", "relativeYaw", *FIELDS, "ver", "boot", "ms"])
+        self.source_boot = self.sample.get("boot")
         self.rows = []
         self.begin = time.monotonic()
         self.original = self.sample["yaw"]
@@ -93,24 +99,31 @@ class Bench:
             a = [v for i, v in self.rows if i == k]
             return median(a) if len(a) >= 15 else None
 
-        left, right, middle, end = (hold(i) for i in (2, 6, 4, 8))
-        if None in (left, right, middle, end):
+        start, left, middle, right, end = (hold(i) for i in (0, 2, 4, 6, 8))
+        if None in (start, left, middle, right, end):
             self.msg = "已保存 · 定向保持样本不足"
             return
-        status = (
-            "手动右转读数为正"
-            if left < -12 and right > 12
-            else "手动右转读数为负"
-            if left > 12 and right < -12
-            else "动作幅度或顺序不足"
-        )
-        if max(abs(middle), abs(end)) > 10:
-            status = "回中误差较大，方向待复核"
-        self.msg = f"已保存 · 左 {left:+.1f}° / 右 {right:+.1f}° · {status}"
+
+        def diff(a, b):
+            return (a - b + 180) % 360 - 180
+
+        # Each motion has its own stationary reference. Unequal hand returns
+        # must not be mistaken for a sensor polarity error.
+        dl = diff(left, start)
+        dr = diff(right, middle)
+        c1 = diff(middle, start)
+        c2 = diff(end, middle)
+        if dl < -12 and dr > 12:
+            status = "手动右转读数为正"
+        elif dl > 12 and dr < -12:
+            status = "手动右转读数为负"
+        else:
+            status = "动作幅度或顺序不足"
+        self.msg = f"已保存 · 左 {dl:+.1f}° / 右 {dr:+.1f}° · {status} · 两次回中偏差 {c1:+.1f}°、{c2:+.1f}°"
 
     def feed(self, d, now):
         self.sample = d
-        if self.f and (not d or now - self.at > 0.55):
+        if self.f and (not d or now - self.at > 0.55 or d.get("boot") != self.source_boot):
             self.close("采集中断，已保留现有数据。请检查连接和锁定状态")
         self.at = now
         if not self.f:
@@ -123,7 +136,15 @@ class Bench:
         self.delta = (d["yaw"] - self.original + 180) % 360 - 180
         self.rows.append((step, self.delta))
         self.writer.writerow(
-            [round(self.elapsed * 1000), step, round(self.delta, 3), *[d[k] for k in FIELDS]]
+            [
+                round(self.elapsed * 1000),
+                step,
+                round(self.delta, 3),
+                *[d[k] for k in FIELDS],
+                d.get("ver"),
+                d.get("boot"),
+                d.get("ms"),
+            ]
         )
         self.f.flush()
 

@@ -98,7 +98,9 @@ Trial run(float hover, float lag, float power, int hzRange, bool dropout) {
     gz += k * (.005f * (m[0] + m[3] - m[1] - m[2]) - gz);
     roll += gx * dt;
     pitch += gy * dt;
-    yaw += gz * dt;
+    // The simulated motor-to-IMU response is unchanged. Body Z is
+    // left-positive, the heading used for the world transform is right-positive.
+    yaw -= gz * dt;
     vx += (cy * ax - sy * ay) * dt;
     vy += (sy * ax + cy * ay) * dt;
     x += vy * dt;

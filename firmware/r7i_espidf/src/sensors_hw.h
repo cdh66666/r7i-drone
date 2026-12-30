@@ -159,26 +159,63 @@ class SensorsHw {
   }
 
   int lastTofStream = -1;
-  uint8_t rangeStatus = 0xff;
-  bool readTof(float& range_m) {
-    // Read range status, stream counter and distance in a single transaction.
-    uint8_t reg[] = {0x00, 0x89}, buf[15] = {}, clr[] = {0x00, 0x86, 0x01};
+  uint8_t rangeStatus = 0xff, tofGpio = 0xff;
+  uint16_t rawRange = 0, tofPll = 0;
+  uint32_t rangeErrors = 0, rangeEvents = 0, rangeDuplicates = 0;
+  bool tofRearmed = true;
+
+  bool rangeRead(uint8_t address, uint8_t* result, size_t n) {
+    uint8_t reg[] = {0, address};
 #if R7I_USE_I2C_NG
-    if (!tof_ok || !tof_dev_) return false;
-    if (i2c_master_transmit_receive(tof_dev_, reg, 2, buf, sizeof(buf), 10) != ESP_OK) return false;
-    if (i2c_master_transmit(tof_dev_, clr, 3, 5) != ESP_OK) return false;
+    bool ok = tof_dev_ && i2c_master_transmit_receive(tof_dev_, reg, 2, result, n, 10) == ESP_OK;
 #else
-    if (!tof_ok) return false;
-    if (i2c_master_write_read_device(I2C_NUM_0, 0x29, reg, 2, buf, sizeof(buf), pdMS_TO_TICKS(10)) != ESP_OK)
-      return false;
-    if (i2c_master_write_to_device(I2C_NUM_0, 0x29, clr, 3, pdMS_TO_TICKS(5)) != ESP_OK) return false;
+    bool ok = i2c_master_write_read_device(I2C_NUM_0, 0x29, reg, 2, result, n, pdMS_TO_TICKS(10)) == ESP_OK;
 #endif
-    if (buf[2] == lastTofStream) return false;
+    if (!ok) ++rangeErrors;
+    return ok;
+  }
+  bool rangeAck() {
+    uint8_t clear[] = {0, 0x86, 1};
+#if R7I_USE_I2C_NG
+    bool ok = i2c_master_transmit(tof_dev_, clear, sizeof(clear), 5) == ESP_OK;
+#else
+    bool ok = i2c_master_write_to_device(I2C_NUM_0, 0x29, clear, sizeof(clear), pdMS_TO_TICKS(5)) == ESP_OK;
+#endif
+    if (!ok) ++rangeErrors;
+    return ok;
+  }
+  bool checkRangeReady(bool& ready) {
+    // VL53L1X ULD: read the programmed polarity and the pin status together.
+    uint8_t pins[2] = {};
+    if (!rangeRead(0x30, pins, 2)) return false;
+    tofGpio = pins[1];
+    ready = (pins[1] & 1u) == ((pins[0] & 0x10u) ? 0u : 1u);
+    return true;
+  }
+  bool readTof(float& range_m) {
+    bool ready = false;
+    if (!tof_ok || !checkRangeReady(ready)) return false;
+    if (!ready) {
+      tofRearmed = true;
+      return false;
+    }
+    uint8_t buf[15] = {};
+    if (!rangeRead(0x89, buf, sizeof(buf))) return false;
+    const bool fresh = tofRearmed || lastTofStream != buf[2];
+    if (!rangeAck()) return false;
+    tofRearmed = false;
+    // Require a new ready edge OR a changed stream count. Never time-stamp a poll.
+    if (checkRangeReady(ready) && !ready) tofRearmed = true;
+    if (!fresh) {
+      ++rangeDuplicates;
+      return false;
+    }
+    ++rangeEvents;
     lastTofStream = buf[2];
     rangeStatus = buf[0] & 0x1f;
-    const uint16_t mm = ((uint16_t)buf[13] << 8) | buf[14];
-    if (mm > 4000 || (rangeStatus != 9 && !(rangeStatus == 8 && mm < 40))) return false;
-    range_m = mm * 0.001f;
+    rawRange = ((uint16_t)buf[13] << 8) | buf[14];
+    if (rawRange > 4000 || (rangeStatus != 9 && !(rangeStatus == 8 && rawRange < 40))) return false;
+    range_m = rawRange * .001f;
     return true;
   }
 
@@ -578,23 +615,38 @@ class SensorsHw {
     dcfg.device_address = 0x29;
     dcfg.scl_speed_hz = 400000;
     if (i2c_master_bus_add_device(tof_i2c_bus_, &dcfg, &tof_dev_) == ESP_OK) {
-      if (i2c_master_transmit(tof_dev_, vl53_cfg, sizeof(vl53_cfg), 50) == ESP_OK) {
-        // Complete ST ULD VL53L1X SensorInit: start -> wait -> clear -> stop -> set VHV loop -> start
-        // continuous
-        uint8_t start_r[3] = {0x00, 0x87, 0x40};
-        uint8_t clr_r[3] = {0x00, 0x86, 0x01};
-        uint8_t stop_r[3] = {0x00, 0x87, 0x00};
-        uint8_t vhv1[3] = {0x00, 0x08, 0x09};
-        uint8_t vhv2[3] = {0x00, 0x0B, 0x00};
-        i2c_master_transmit(tof_dev_, start_r, 3, 20);
-        vTaskDelay(pdMS_TO_TICKS(60));
-        i2c_master_transmit(tof_dev_, clr_r, 3, 20);
-        i2c_master_transmit(tof_dev_, stop_r, 3, 20);
-        i2c_master_transmit(tof_dev_, vhv1, 3, 20);
-        i2c_master_transmit(tof_dev_, vhv2, 3, 20);
-        i2c_master_transmit(tof_dev_, start_r, 3, 20);
-        tof_ok = true;
+      auto writeReg = [&](uint8_t reg, uint8_t value) {
+        uint8_t data[] = {0, reg, value};
+        return i2c_master_transmit(tof_dev_, data, sizeof(data), 20) == ESP_OK;
+      };
+      // OTA restarts the MCU without cycling the rangefinder power.
+      if (!writeReg(0x87, 0)) return;
+      vTaskDelay(pdMS_TO_TICKS(5));
+      uint8_t config[sizeof(vl53_cfg)];
+      memcpy(config, vl53_cfg, sizeof(config));
+      auto at = [&](int reg) -> uint8_t& { return config[2 + reg - 0x2d]; };
+      at(0x87) = 0;
+      // Long distance mode; 33 ms budget, 40 ms period scaled by the device PLL.
+      at(0x5e) = 0;
+      at(0x5f) = 0x60;
+      at(0x61) = 0;
+      at(0x62) = 0x6e;
+      uint8_t cal[2] = {};
+      if (!rangeRead(0xde, cal, 2)) return;
+      tofPll = (((uint16_t)cal[0] << 8) | cal[1]) & 0x3ff;
+      if (!tofPll) return;
+      uint32_t interval = 43u * tofPll;
+      for (int i = 0; i < 4; ++i) at(0x6c + i) = uint8_t(interval >> (24 - 8 * i));
+      if (i2c_master_transmit(tof_dev_, config, sizeof(config), 50) != ESP_OK) return;
+      if (!rangeAck() || !writeReg(0x87, 0x40)) return;
+      bool ready = false;
+      for (int i = 0; i < 60 && !ready; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        if (!checkRangeReady(ready)) return;
       }
+      if (!ready || !rangeAck() || !writeReg(0x87, 0)) return;
+      if (!writeReg(0x08, 0x09) || !writeReg(0x0b, 0x00) || !writeReg(0x87, 0x40)) return;
+      tof_ok = true;
     }
 #else
     i2c_config_t tcfg = {};

@@ -35,6 +35,10 @@ class CfEkfController {
 
   CfState s;
 
+  // The mounted IMU's internal Z is left-positive (hand test, 2026-12-30).
+  // Navigation, pilot input and published heading use clockwise/right positive.
+  static constexpr float yawRight(float nativeRate) { return -nativeRate; }
+
   void reset() { *this = CfEkfController{}; }
 
   // Only the flight task owns this state. Capture a new local frame on an arm
@@ -100,11 +104,11 @@ class CfEkfController {
     const float yaw_dot = (sr * gy + cr * gz) / cp;
     s.roll += (gx + sp * yaw_dot) * dt;
     s.pitch += (gy * cr - gz * sr) * dt;
-    s.yaw += yaw_dot * dt;
+    s.yaw += yawRight(yaw_dot) * dt;
 
     // Integrate the same bias-corrected yaw as the attitude state. The
     // small-angle rotation is renormalized every IMU tick (no sin/cos here).
-    const float turn = yaw_dot * dt;
+    const float turn = yawRight(yaw_dot) * dt;
     const float c = 1.0f - 0.5f * turn * turn;
     const float sn = turn * (1.0f - turn * turn / 6.0f);
     const float hx = c * heading_x_ - sn * heading_y_;
@@ -539,13 +543,16 @@ class CfEkfController {
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
     float yaw_rate_cmd = cmd_yaw_rps;
     if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(2.0f * yaw_err, -1.5f, 1.5f);
-    float uY = clampf(1.8f * (yaw_rate_cmd - (gz_rps - s.gz_bias)) * 57.2958f * auth, -140.0f, 140.0f);
+    float uY =
+        clampf(1.8f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -140.0f, 140.0f);
 
     float thr = eff_thr_pm * vbat_comp_;
     if (!isfinite(thr) || !isfinite(uR) || !isfinite(uP) || !isfinite(uY)) return true;
     // Mathematically solved from Flight 1 (M1>>M4 => -R,-P) & Flight 2 (M2>>M3 => -R,+P):
-    // M1=IO7(-R,-P,+Y), M2=IO6(-R,+P,-Y), M3=IO5(+R,-P,-Y), M4=IO4(+R,+P,+Y)
-    float delta[4] = {-uR - uP + uY, -uR + uP - uY, uR - uP - uY, uR + uP + uY};
+    // The right-positive diagonal matches the archived v12 mixer. Reversing
+    // feedback and allocation together preserves zero-command yaw damping.
+    // M1=IO7(-R,-P,-Y), M2=IO6(-R,+P,+Y), M3=IO5(+R,-P,+Y), M4=IO4(+R,+P,-Y)
+    float delta[4] = {-uR - uP - uY, -uR + uP + uY, uR - uP + uY, uR + uP - uY};
     // A negative motor command clamped independently adds unintended
     // collective during ramp-down. Retain the differential signs and ratios
     // but fit them to the available lower headroom on landing.
