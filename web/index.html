@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>R7i · 飞行台</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <svg class="mark" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="2.3">
+          <g>
+            <circle cx="10" cy="10" r="8" />
+            <circle cx="34" cy="10" r="8" />
+            <circle cx="10" cy="34" r="8" />
+            <circle cx="34" cy="34" r="8" />
+          </g>
+          <path d="M10 10L34 34M34 10L10 34" stroke-width="4" />
+          <path fill="currentColor" d="M22 12l7 13-7 7-7-7z" />
+        </svg>
+        <h1>R7i <span>飞行台</span></h1>
+        <b id="env">等待连接</b>
+        <div class="spacer"></div>
+        <span id="link">—</span><span id="volts">— V</span>
+        <button id="stop"><i></i>急停 <kbd>Space</kbd></button>
+      </div>
+    </header>
+    <main>
+      <div class="tabs">
+        <nav>
+          <button data-tab="flight" class="selected">飞行</button
+          ><button data-tab="test">手持测试</button><button data-tab="history">实飞回放</button>
+        </nav>
+        <span id="state">等待飞控</span>
+      </div>
+      <div role="status" id="notice" hidden></div>
+      <div id="history" hidden>
+        <div class="row">
+          <select id="source" aria-label="选择回放记录"></select
+          ><label class="file">导入 CSV<input id="import" type="file" accept=".csv" hidden /></label>
+        </div>
+        <div class="row">
+          <button id="play">播放</button
+          ><input id="seek" type="range" min="0" max="16081" value="0" aria-label="回放进度" /><output
+            id="elapsed"
+            >0.0 s</output
+          >
+        </div>
+        <p id="sourceNote">读取历史数据中</p>
+      </div>
+      <div id="layout">
+        <section class="panel" id="instruments">
+          <div class="head">
+            <h2 id="instrumentTitle">姿态仪</h2>
+            <div class="seg">
+              <button id="attitude" class="on">姿态</button><button id="camera">图传</button>
+            </div>
+          </div>
+          <div id="view">
+            <canvas id="hud" aria-label="姿态地平仪"></canvas>
+            <img hidden id="video" alt="前视图传" />
+            <span id="noVideo" hidden>等待相机画面</span>
+          </div>
+          <div class="values">
+            <div><span id="zLabel">实测高度</span><strong id="z">—</strong></div>
+            <div>横滚<strong id="roll">—</strong></div>
+            <div>俯仰<strong id="pitch">—</strong></div>
+            <div>航向<strong id="yaw">—</strong></div>
+          </div>
+        </section>
+        <section id="flight" class="panel side">
+          <div class="head">
+            <h2>飞行控制</h2>
+            <span id="mode">未连接</span>
+          </div>
+          <div class="row target">
+            <span>目标高度</span>
+            <div class="stepper">
+              <button id="down" aria-label="降低五厘米">−</button><strong id="goal">45 cm</strong
+              ><button id="up" aria-label="升高五厘米">＋</button>
+            </div>
+          </div>
+          <button id="launch" disabled><span id="launchText">长按 1.2 秒悬停</span></button>
+          <button id="land" disabled>降落 <kbd>L</kbd></button>
+          <p id="check">正在检查飞控</p>
+          <div id="pad" aria-label="方向控制">
+            <button data-key="q">↶ 左转 <kbd>Q</kbd></button
+            ><button data-key="w">↑ 前 <kbd>W</kbd></button
+            ><button data-key="e">右转 ↷ <kbd>E</kbd></button>
+            <button data-key="a">← 左 <kbd>A</kbd></button
+            ><button data-key="s">↓ 后 <kbd>S</kbd></button
+            ><button data-key="d">右 → <kbd>D</kbd></button>
+          </div>
+          <p class="tip">按住移动，松开定点。↑ ↓ 每次调高或调低 5 cm。</p>
+        </section>
+        <section class="panel side" id="test" hidden>
+          <div class="head">
+            <h2>低空光流测试</h2>
+            <b id="recordStatus">待记录</b>
+          </div>
+          <p>实机请断电拆桨后再通电。保持机头方向，在有纹理的地面上方移动。</p>
+          <h3 id="guide">准备好后开始</h3>
+          <progress id="progress" max="30" value="0"></progress>
+          <div class="row"><span id="count">0 条</span><span id="seconds">0.0 s</span></div>
+          <div class="row btns">
+            <button id="start" disabled>开始记录</button><button id="end" disabled>结束并保存</button>
+          </div>
+          <p id="saveInfo">每步 3 秒，按提示移动。记录期间禁止解锁。</p>
+        </section>
+        <section class="panel" id="track">
+          <div class="head">
+            <h2>水平轨迹</h2>
+            <span id="scale">机载估计</span>
+          </div>
+          <canvas id="xy"></canvas>
+          <div class="row coords"><b id="x">X —</b><b id="y">Y —</b></div>
+        </section>
+        <section class="panel" id="chart">
+          <div class="head">
+            <h2>高度变化</h2>
+            <span id="legend">实测 · cm</span>
+          </div>
+          <canvas id="graph"></canvas>
+          <div class="row coords"><span id="src">等待位置帧</span><span id="quality">质量 —</span></div>
+        </section>
+      </div>
+      <details id="detail">
+        <summary>传感器与飞行记录 <span id="summary"></span></summary>
+        <div id="stats"></div>
+        <div class="row actions">
+          <button id="download">下载黑匣子 CSV</button><button id="reset">重置耗时统计</button
+          ><button id="scan">扫描并切换信道</button>
+        </div>
+        <p id="feedback">实机飞行日志按架次保存。电机数值为指令，未测量实际转速。</p>
+      </details>
+    </main>
+  </body>
+</html>

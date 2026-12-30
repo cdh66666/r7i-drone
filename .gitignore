@@ -1,0 +1,12 @@
+.host/
+__pycache__/
+*.pyc
+*.err
+*.log
+/records/
+/logs/
+/gcs_flight_log*.csv
+/firmware/r7i_espidf/managed_components/
+*.exe
+*.obj
+.pytest_cache/

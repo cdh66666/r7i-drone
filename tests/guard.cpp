@@ -1,0 +1,73 @@
+#include "../firmware/r7i_espidf/src/flight_guard.h"
+#define CHECK(x)                                     \
+  do {                                               \
+    if (!(x)) {                                      \
+      fprintf(stderr, "failed line %d\n", __LINE__); \
+      return 1;                                      \
+    }                                                \
+  } while (0)
+#include <stdio.h>
+using namespace flight;
+int main() {
+  Health h = {1, 35, 12, 0, 0, 0.01f, 3.74f, true};
+  Guard g;
+  g.boot = 900;
+  Input a;
+  const char* invalid[] = {"1",
+                           "0,0,0,1,0,45,1,2",
+                           "0,0,0,1,0,45,1,2,900x",
+                           "0,0,0,1,0,45,1,2,2147483648",
+                           "0,-151,0,1,0,45,1,2,900",
+                           "0,0,0,1,0,45,1,2,0"};
+  for (auto packet : invalid) CHECK(!decode(packet, a));
+  CHECK(!g.arm(899, 1, 4000, h));
+  CHECK(!g.arm(900, 1, 1000, h));
+  CHECK(g.arm(900, 1, 4000, h));
+  CHECK(decode("0,0,0,2,0,45,1,2,900", a));
+  CHECK(!g.accept(a, 4020) && !g.armed);
+  CHECK(g.arm(900, 3, 4100, h));
+  CHECK(!g.accept(a, 4110));
+  CHECK(decode("0,60,-60,1,100,45,3,1,900", a));
+  CHECK(g.accept(a, 4120));
+  CHECK(!g.accept(a, 4130));
+  a.frame++;
+  a.mode = 0;
+  CHECK(!g.accept(a, 4140));
+  h.tofAge = 181;
+  g.check(4150, h);
+  CHECK(g.cmd.mode == 2 && g.fault == RANGE);
+  a.frame++;
+  a.mode = 1;
+  CHECK(g.accept(a, 4160) && g.cmd.mode == 2);
+  g.check(4690, h);
+  CHECK(g.armed && g.fault == RANGE && g.cmd.yaw == 0 && g.cmd.mode == 2);
+  g.check(15000, h);
+  CHECK(!g.armed && g.fault == LINK && g.cmd.mode == 0);
+  g.stop(6);
+  h.tofAge = 30;
+  CHECK(!g.arm(900, 5, 4800, h));
+  CHECK(g.arm(900, 7, 4810, h));
+  CHECK(g.cmd.mode == 0 && !g.cmd.thrust);
+  h.imuAge = 30;
+  g.check(4830, h);
+  CHECK(!g.armed && g.fault == IMU);
+  g.stop(9);
+  h.imuAge = 1;
+  CHECK(g.arm(900, 10, 19000, h));
+  a.seq = 10;
+  a.mode = 1;
+  a.frame = 1;
+  CHECK(g.accept(a, 19020));
+  h.height = 0.45f;
+  g.check(19521, h);
+  CHECK(g.armed && g.cmd.mode == 2 && !g.cmd.pitch && g.fault == LINK);
+  a.frame = 2;
+  CHECK(!g.accept(a, 19522));
+  g.stop(11);
+  CHECK(!g.armed && !g.cmd.mode);
+  h.height = 0.01f;
+  CHECK(g.arm(900, 12, 20000, h));
+  g.check(20501, h);
+  CHECK(!g.armed);
+  puts("PASS command framing, arm, idle landing, stale commands, loss, lockout");
+}

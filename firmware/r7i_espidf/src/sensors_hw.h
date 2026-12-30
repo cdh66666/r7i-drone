@@ -22,7 +22,7 @@
 // - VL53L1X ToF:  Hardware I2C0 (400 kHz)
 // - VBAT:         Hardware ADC1_CH1 (GPIO2)
 class SensorsHw {
-public:
+ public:
   bool imu_ok = false;
   bool imu_is_spi = false;
   uint8_t spi_who_dbg = 0;
@@ -36,7 +36,8 @@ public:
   uint8_t imu_rx_buf_[12] = {};
   uint8_t imu_reg_tx_ = 0x35;
 
-  static bool IRAM_ATTR on_i2c_done_cb(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* edata, void* user_ctx) {
+  static bool IRAM_ATTR on_i2c_done_cb(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* edata,
+                                       void* user_ctx) {
     SensorsHw* self = (SensorsHw*)user_ctx;
     self->imu_async_busy = false;
     self->imu_async_ready = true;
@@ -63,15 +64,32 @@ public:
     int16_t gx = (int16_t)((uint16_t)b[7] << 8 | b[6]);
     int16_t gy = (int16_t)((uint16_t)b[9] << 8 | b[8]);
     int16_t gz = (int16_t)((uint16_t)b[11] << 8 | b[10]);
-    a_g[0] = ax / 4096.0f; a_g[1] = ay / 4096.0f; a_g[2] = az / 4096.0f;
+    a_g[0] = ax / 4096.0f;
+    a_g[1] = ay / 4096.0f;
+    a_g[2] = az / 4096.0f;
     constexpr float G2R = 0.0174532925f / 64.0f;
-    g_rps[0] = gx * G2R; g_rps[1] = gy * G2R; g_rps[2] = gz * G2R;
+    g_rps[0] = gx * G2R;
+    g_rps[1] = gy * G2R;
+    g_rps[2] = gz * G2R;
     return true;
   }
 
-  bool initImuOnly() { initImu(); return imu_ok; }
-  void initRest() { initFlow(); initTof(); initVbat(); }
-  bool initAll() { initImu(); initFlow(); initTof(); initVbat(); return imu_ok; }
+  bool initImuOnly() {
+    initImu();
+    return imu_ok;
+  }
+  void initRest() {
+    initFlow();
+    initTof();
+    initVbat();
+  }
+  bool initAll() {
+    initImu();
+    initFlow();
+    initTof();
+    initVbat();
+    return imu_ok;
+  }
 
   bool readImu(float a_g[3], float g_rps[3]) {
     if (!imu_ok) return false;
@@ -86,11 +104,11 @@ public:
 
     // R7i bottom-mount sign convention
     a_g[0] = -(float)ax / 4096.0f;
-    a_g[1] =  (float)ay / 4096.0f;
+    a_g[1] = (float)ay / 4096.0f;
     a_g[2] = -(float)az / 4096.0f;
     constexpr float DPS_TO_RPS = 3.14159265f / 180.0f;
     g_rps[0] = (-(float)gx / 64.0f) * DPS_TO_RPS;
-    g_rps[1] = ( (float)gy / 64.0f) * DPS_TO_RPS;
+    g_rps[1] = ((float)gy / 64.0f) * DPS_TO_RPS;
     g_rps[2] = (-(float)gz / 64.0f) * DPS_TO_RPS;
     return true;
   }
@@ -98,65 +116,81 @@ public:
   int16_t last_flow_dx = 0, last_flow_dy = 0;
   uint8_t last_flow_q = 0;
 
+  // Device is the sole SPI3 client. Keep CS asserted through the address/data gap.
+  bool flowIoOk_ = true;
   uint8_t flowReadReg(uint8_t reg) {
-    uint8_t w[2] = {(uint8_t)(reg & 0x7F), 0x00}, r[2] = {};
-    spi_transaction_t rt = {};
-    rt.length = 16; rt.tx_buffer = w; rt.rx_buffer = r;
-    spi_device_polling_transmit(flow_dev_, &rt);
+    spi_transaction_t t = {};
+    t.flags = SPI_TRANS_USE_TXDATA | SPI_TRANS_USE_RXDATA;
+    t.length = 8;
+    t.tx_data[0] = reg & 0x7f;
+    const auto cs = (gpio_num_t)r7i::PIN_FLOW_CS;
+    gpio_set_level(cs, 0);
     esp_rom_delay_us(50);
-    return r[1];
+    if (spi_device_polling_transmit(flow_dev_, &t) != ESP_OK) flowIoOk_ = false;
+    esp_rom_delay_us(50);
+    t.tx_data[0] = 0;
+    if (spi_device_polling_transmit(flow_dev_, &t) != ESP_OK) flowIoOk_ = false;
+    esp_rom_delay_us(100);
+    gpio_set_level(cs, 1);
+    return t.rx_data[0];
   }
 
   bool readFlow(int16_t& dx, int16_t& dy, uint8_t& squal) {
     if (!flow_ok) return false;
-    // Exact Bitcraze_PMW3901::readMotionCount() register sequence with 50us spacing (fixes 0x16 burst t_SRAD bug!)
+    flowIoOk_ = true;
     uint8_t motion = flowReadReg(0x02);
     uint8_t xl = flowReadReg(0x03);
     uint8_t xh = flowReadReg(0x04);
     uint8_t yl = flowReadReg(0x05);
     uint8_t yh = flowReadReg(0x06);
     squal = flowReadReg(0x07);
+    if (!flowIoOk_ || motion == 0xff) return false;
     if (motion & 0x80) {
       dx = (int16_t)(((uint16_t)xh << 8) | xl);
       dy = (int16_t)(((uint16_t)yh << 8) | yl);
     } else {
-      dx = 0; dy = 0;
+      dx = 0;
+      dy = 0;
     }
-    last_flow_dx = dx; last_flow_dy = dy; last_flow_q = squal;
+    last_flow_dx = dx;
+    last_flow_dy = dy;
+    last_flow_q = squal;
     return true;
   }
 
+  int lastTofStream = -1;
+  uint8_t rangeStatus = 0xff;
   bool readTof(float& range_m) {
+    // Read range status, stream counter and distance in a single transaction.
+    uint8_t reg[] = {0x00, 0x89}, buf[15] = {}, clr[] = {0x00, 0x86, 0x01};
 #if R7I_USE_I2C_NG
     if (!tof_ok || !tof_dev_) return false;
-    uint8_t reg[2] = {0x00, 0x96};
-    uint8_t buf[2] = {};
-    if (i2c_master_transmit_receive(tof_dev_, reg, 2, buf, 2, 10) != ESP_OK) return false;
-    uint8_t clr[3] = {0x00, 0x86, 0x01};
-    i2c_master_transmit(tof_dev_, clr, 3, 5);
+    if (i2c_master_transmit_receive(tof_dev_, reg, 2, buf, sizeof(buf), 10) != ESP_OK) return false;
+    if (i2c_master_transmit(tof_dev_, clr, 3, 5) != ESP_OK) return false;
 #else
     if (!tof_ok) return false;
-    uint8_t reg[2] = {0x00, 0x96};
-    uint8_t buf[2] = {};
-    if (i2c_master_write_read_device(I2C_NUM_0, 0x29, reg, 2, buf, 2, pdMS_TO_TICKS(10)) != ESP_OK) return false;
-    uint8_t clr[3] = {0x00, 0x86, 0x01};
-    i2c_master_write_to_device(I2C_NUM_0, 0x29, clr, 3, pdMS_TO_TICKS(5));
+    if (i2c_master_write_read_device(I2C_NUM_0, 0x29, reg, 2, buf, sizeof(buf), pdMS_TO_TICKS(10)) != ESP_OK)
+      return false;
+    if (i2c_master_write_to_device(I2C_NUM_0, 0x29, clr, 3, pdMS_TO_TICKS(5)) != ESP_OK) return false;
 #endif
-    uint16_t mm = (uint16_t)((uint16_t)buf[0] << 8 | buf[1]);
-    if (mm > 4000) return false;
+    if (buf[2] == lastTofStream) return false;
+    lastTofStream = buf[2];
+    rangeStatus = buf[0] & 0x1f;
+    const uint16_t mm = ((uint16_t)buf[13] << 8) | buf[14];
+    if (mm > 4000 || (rangeStatus != 9 && !(rangeStatus == 8 && mm < 40))) return false;
     range_m = mm * 0.001f;
     return true;
   }
 
   float readVbat() {
-    if (!adc_) return 3.7f;
+    if (!adc_) return 0;
     int raw = 0;
-    if (adc_oneshot_read(adc_, ADC_CHANNEL_1, &raw) != ESP_OK) return 3.7f;
+    if (adc_oneshot_read(adc_, ADC_CHANNEL_1, &raw) != ESP_OK) return 0;
     // Approximate 12-bit 3.1V full-scale * 2.015 divider
     return ((float)raw / 4095.0f) * 3.10f * 2.015f;
   }
 
-private:
+ private:
   spi_device_handle_t imu_spi_dev_ = nullptr;
 #if R7I_USE_I2C_NG
   i2c_master_bus_handle_t imu_i2c_bus_ = nullptr;
@@ -197,7 +231,8 @@ private:
 #if R7I_USE_I2C_NG
     return i2c_master_transmit_receive(imu_i2c_dev_, &reg, 1, out, len, 5) == ESP_OK;
 #else
-    return i2c_master_write_read_device(I2C_NUM_1, imu_i2c_addr_, &reg, 1, out, len, pdMS_TO_TICKS(5)) == ESP_OK;
+    return i2c_master_write_read_device(I2C_NUM_1, imu_i2c_addr_, &reg, 1, out, len, pdMS_TO_TICKS(5)) ==
+           ESP_OK;
 #endif
   }
 
@@ -283,7 +318,7 @@ private:
         spi_device_interface_config_t sdev = {};
         sdev.command_bits = 8;
         sdev.mode = modes[m];
-        sdev.clock_speed_hz = 400000; // 400 kHz safe handshake first
+        sdev.clock_speed_hz = 400000;  // 400 kHz safe handshake first
         sdev.spics_io_num = r7i::PIN_IMU_CS;
         sdev.cs_ena_pretrans = 2;
         sdev.cs_ena_posttrans = 2;
@@ -291,16 +326,16 @@ private:
         sdev.queue_size = 2;
         if (spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_) == ESP_OK) {
           for (int k = 0; k < 5; ++k) {
-            imuWriteReg(0x02, 0xC0); // SIM=1 (3-wire SPI) + ADDR_AI=1
+            imuWriteReg(0x02, 0xC0);  // SIM=1 (3-wire SPI) + ADDR_AI=1
             uint8_t who = 0;
             imuReadRegs(0x00, &who, 1);
             spi_who_dbg = (bb_who == 0x05) ? 0x55 : who;
             if (who == 0x05) {
-              imuWriteReg(0x02, 0xD0); // Enable INT2 DRDY on GPIO46!
-              imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
-              imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
-              imuWriteReg(0x06, 0x11); // LPF
-              imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
+              imuWriteReg(0x02, 0xD0);  // Enable INT2 DRDY on GPIO46!
+              imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
+              imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
+              imuWriteReg(0x06, 0x11);  // LPF
+              imuWriteReg(0x08, 0x03);  // Enable Accel + Gyro
               // Upgrade SPI2 clock to 8 MHz now that handshake succeeded!
               spi_bus_remove_device(imu_spi_dev_);
               sdev.clock_speed_hz = 8000000;
@@ -333,8 +368,10 @@ private:
         const uint8_t addrs[2] = {0x6B, 0x6A};
         for (int k = 0; k < 2; ++k) {
           uint8_t reg0 = 0x00, who = 0;
-          if (i2c_master_write_read_device(I2C_NUM_1, addrs[k], &reg0, 1, &who, 1, pdMS_TO_TICKS(10)) == ESP_OK && who == 0x05) {
-            uint8_t tx[2] = {0x02, 0xC0}; // SIM=1 (3-wire SPI) + ADDR_AI=1
+          if (i2c_master_write_read_device(I2C_NUM_1, addrs[k], &reg0, 1, &who, 1, pdMS_TO_TICKS(10)) ==
+                  ESP_OK &&
+              who == 0x05) {
+            uint8_t tx[2] = {0x02, 0xC0};  // SIM=1 (3-wire SPI) + ADDR_AI=1
             i2c_master_write_to_device(I2C_NUM_1, addrs[k], tx, 2, pdMS_TO_TICKS(10));
             break;
           }
@@ -368,11 +405,11 @@ private:
             imuReadRegs(0x00, &who, 1);
             if (bb_who != 0x05) spi_who_dbg = who;
             if (who == 0x05) {
-              imuWriteReg(0x02, 0xD0); // SIM=1 + ADDR_AI=1 + INT2_EN=1
-              imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
-              imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
-              imuWriteReg(0x06, 0x11); // LPF
-              imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
+              imuWriteReg(0x02, 0xD0);  // SIM=1 + ADDR_AI=1 + INT2_EN=1
+              imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
+              imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
+              imuWriteReg(0x06, 0x11);  // LPF
+              imuWriteReg(0x08, 0x03);  // Enable Accel + Gyro
               spi_bus_remove_device(imu_spi_dev_);
               sdev.clock_speed_hz = 8000000;
               spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_);
@@ -405,7 +442,7 @@ private:
     bcfg.scl_io_num = (gpio_num_t)r7i::PIN_IMU_SCK;
     bcfg.clk_source = I2C_CLK_SRC_DEFAULT;
     bcfg.glitch_ignore_cnt = 7;
-    bcfg.trans_queue_depth = 0; // Synchronous 1 MHz I2C1 hardware FIFO
+    bcfg.trans_queue_depth = 0;  // Synchronous 1 MHz I2C1 hardware FIFO
     bcfg.flags.enable_internal_pullup = true;
     if (i2c_new_master_bus(&bcfg, &imu_i2c_bus_) != ESP_OK) return;
 
@@ -414,15 +451,15 @@ private:
       i2c_device_config_t dcfg = {};
       dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
       dcfg.device_address = addrs[k];
-      dcfg.scl_speed_hz = 1000000; // 1 MHz Fast-Mode Plus for 1000 Hz ODR!
+      dcfg.scl_speed_hz = 1000000;  // 1 MHz Fast-Mode Plus for 1000 Hz ODR!
       if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
         uint8_t who = 0;
         if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
-          imuWriteReg(0x02, 0x50); // ADDR_AI=1 (bit6) + INT2_EN=1 (bit4 -> GPIO46 hardware DRDY!)
-          imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
-          imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
-          imuWriteReg(0x06, 0x11); // LPF
-          imuWriteReg(0x08, 0x03); // Enable Accel + Gyro
+          imuWriteReg(0x02, 0x50);  // ADDR_AI=1 (bit6) + INT2_EN=1 (bit4 -> GPIO46 hardware DRDY!)
+          imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
+          imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
+          imuWriteReg(0x06, 0x11);  // LPF
+          imuWriteReg(0x08, 0x03);  // Enable Accel + Gyro
           imu_ok = true;
           return;
         }
@@ -437,7 +474,7 @@ private:
     icfg.scl_io_num = (gpio_num_t)r7i::PIN_IMU_SCK;
     icfg.sda_pullup_en = GPIO_PULLUP_ENABLE;
     icfg.scl_pullup_en = GPIO_PULLUP_ENABLE;
-    icfg.master.clk_speed = 1000000; // 1 MHz Fast-Mode Plus for 1000 Hz ODR!
+    icfg.master.clk_speed = 1000000;  // 1 MHz Fast-Mode Plus for 1000 Hz ODR!
     i2c_param_config(I2C_NUM_1, &icfg);
     i2c_driver_install(I2C_NUM_1, I2C_MODE_MASTER, 0, 0, 0);
     const uint8_t addrs[2] = {0x6B, 0x6A};
@@ -445,9 +482,9 @@ private:
       imu_i2c_addr_ = addrs[k];
       uint8_t who = 0;
       if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
-        imuWriteReg(0x02, 0x50); // ADDR_AI=1 + INT2_EN=1 (GPIO46 1000Hz DRDY)
-        imuWriteReg(0x03, 0x23); // Accel 1000 Hz ODR, ±8g
-        imuWriteReg(0x04, 0x53); // Gyro 1000 Hz ODR, ±512 dps
+        imuWriteReg(0x02, 0x50);  // ADDR_AI=1 + INT2_EN=1 (GPIO46 1000Hz DRDY)
+        imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
+        imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
         imuWriteReg(0x06, 0x11);
         imuWriteReg(0x08, 0x03);
         imu_ok = true;
@@ -469,25 +506,27 @@ private:
     spi_device_interface_config_t dev = {};
     dev.mode = 3;
     dev.clock_speed_hz = 2000000;
-    dev.spics_io_num = r7i::PIN_FLOW_CS;
+    const auto cs = (gpio_num_t)r7i::PIN_FLOW_CS;
+    gpio_reset_pin(cs);
+    gpio_set_direction(cs, GPIO_MODE_OUTPUT);
+    gpio_set_level(cs, 1);
+    dev.spics_io_num = -1;
     dev.queue_size = 2;
     if (spi_bus_add_device(SPI3_HOST, &dev, &flow_dev_) != ESP_OK) return;
 
     auto flowWrite = [&](uint8_t reg, uint8_t val) {
       uint8_t w[2] = {(uint8_t)(reg | 0x80), val};
       spi_transaction_t wt = {};
-      wt.length = 16; wt.tx_buffer = w;
-      spi_device_polling_transmit(flow_dev_, &wt);
+      wt.length = 16;
+      wt.tx_buffer = w;
+      gpio_set_level(cs, 0);
       esp_rom_delay_us(50);
-    };
-    auto flowRead = [&](uint8_t reg) -> uint8_t {
-      uint8_t w[2] = {(uint8_t)(reg & 0x7F), 0x00}, r[2] = {};
-      spi_transaction_t rt = {};
-      rt.length = 16; rt.tx_buffer = w; rt.rx_buffer = r;
-      spi_device_polling_transmit(flow_dev_, &rt);
+      if (spi_device_polling_transmit(flow_dev_, &wt) != ESP_OK) flowIoOk_ = false;
       esp_rom_delay_us(50);
-      return r[1];
+      gpio_set_level(cs, 1);
+      esp_rom_delay_us(200);
     };
+    auto flowRead = [&](uint8_t reg) { return flowReadReg(reg); };
 
     // Power-up reset + mandatory PixArt/Bitcraze PMW3901 initRegisters() sequence
     flowWrite(0x3A, 0x5A);
@@ -496,41 +535,33 @@ private:
     if (prod == 0x49) {
       for (uint8_t r = 0x02; r <= 0x06; r++) (void)flowRead(r);
       static const uint8_t pmw_init[][2] = {
-        {0x7F,0x00},{0x61,0xAD},{0x7F,0x03},{0x40,0x00},{0x7F,0x05},
-        {0x41,0xB3},{0x43,0xF1},{0x45,0x14},{0x5B,0x32},{0x5F,0x34},
-        {0x7B,0x08},{0x7F,0x06},{0x44,0x1B},{0x40,0xBF},{0x4E,0x3F},
-        {0x7F,0x08},{0x65,0x20},{0x6A,0x18},{0x7F,0x09},{0x4F,0xAF},
-        {0x5F,0x40},{0x48,0x80},{0x49,0x80},{0x57,0x77},{0x60,0x78},
-        {0x61,0x78},{0x62,0x08},{0x63,0x50},{0x7F,0x0A},{0x45,0x60},
-        {0x7F,0x00},{0x4D,0x11},{0x55,0x80},{0x74,0x1F},{0x75,0x1F},
-        {0x4A,0x78},{0x4B,0x78},{0x44,0x08},{0x45,0x50},{0x64,0xFF},
-        {0x65,0x1F},{0x7F,0x14},{0x65,0x60},{0x66,0x08},{0x63,0x78},
-        {0x7F,0x15},{0x48,0x58},{0x7F,0x07},{0x41,0x0D},{0x43,0x14},
-        {0x4B,0x0E},{0x45,0x0F},{0x44,0x42},{0x4C,0x80},{0x7F,0x10},
-        {0x5B,0x02},{0x7F,0x07},{0x40,0x41},{0x70,0x00}
-      };
+          {0x7F, 0x00}, {0x61, 0xAD}, {0x7F, 0x03}, {0x40, 0x00}, {0x7F, 0x05}, {0x41, 0xB3}, {0x43, 0xF1},
+          {0x45, 0x14}, {0x5B, 0x32}, {0x5F, 0x34}, {0x7B, 0x08}, {0x7F, 0x06}, {0x44, 0x1B}, {0x40, 0xBF},
+          {0x4E, 0x3F}, {0x7F, 0x08}, {0x65, 0x20}, {0x6A, 0x18}, {0x7F, 0x09}, {0x4F, 0xAF}, {0x5F, 0x40},
+          {0x48, 0x80}, {0x49, 0x80}, {0x57, 0x77}, {0x60, 0x78}, {0x61, 0x78}, {0x62, 0x08}, {0x63, 0x50},
+          {0x7F, 0x0A}, {0x45, 0x60}, {0x7F, 0x00}, {0x4D, 0x11}, {0x55, 0x80}, {0x74, 0x1F}, {0x75, 0x1F},
+          {0x4A, 0x78}, {0x4B, 0x78}, {0x44, 0x08}, {0x45, 0x50}, {0x64, 0xFF}, {0x65, 0x1F}, {0x7F, 0x14},
+          {0x65, 0x60}, {0x66, 0x08}, {0x63, 0x78}, {0x7F, 0x15}, {0x48, 0x58}, {0x7F, 0x07}, {0x41, 0x0D},
+          {0x43, 0x14}, {0x4B, 0x0E}, {0x45, 0x0F}, {0x44, 0x42}, {0x4C, 0x80}, {0x7F, 0x10}, {0x5B, 0x02},
+          {0x7F, 0x07}, {0x40, 0x41}, {0x70, 0x00}};
       for (const auto& kv : pmw_init) flowWrite(kv[0], kv[1]);
       vTaskDelay(pdMS_TO_TICKS(10));
       static const uint8_t pmw_post[][2] = {
-        {0x32,0x44},{0x7F,0x07},{0x40,0x40},{0x7F,0x06},{0x62,0xF0},
-        {0x63,0x00},{0x7F,0x0D},{0x48,0xC0},{0x6F,0xD5},{0x7F,0x00},
-        {0x5B,0xA0},{0x4E,0xA8},{0x5A,0x50},{0x40,0x80}
-      };
+          {0x32, 0x44}, {0x7F, 0x07}, {0x40, 0x40}, {0x7F, 0x06}, {0x62, 0xF0}, {0x63, 0x00}, {0x7F, 0x0D},
+          {0x48, 0xC0}, {0x6F, 0xD5}, {0x7F, 0x00}, {0x5B, 0xA0}, {0x4E, 0xA8}, {0x5A, 0x50}, {0x40, 0x80}};
       for (const auto& kv : pmw_post) flowWrite(kv[0], kv[1]);
-      flow_ok = true;
+      flow_ok = (flowRead(0x00) == 0x49 && flowIoOk_);
     }
   }
 
   void initTof() {
     static const uint8_t vl53_cfg[93] = {
-      0x00, 0x2D,
-      0x00,0x00,0x00,0x01,0x02,0x00,0x02,0x08,0x00,0x08,0x10,0x01,0x01,0x00,0x00,0x00,
-      0x00,0xff,0x00,0x0F,0x00,0x00,0x00,0x00,0x00,0x20,0x0b,0x00,0x00,0x02,0x0a,0x21,
-      0x00,0x00,0x05,0x00,0x00,0x00,0x00,0xc8,0x00,0x00,0x38,0xff,0x01,0x00,0x08,0x00,
-      0x00,0x01,0xcc,0x0f,0x01,0xf1,0x0d,0x01,0x68,0x00,0x80,0x08,0xb8,0x00,0x00,0x00,
-      0x00,0x0f,0x89,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x0f,0x0d,0x0e,0x0e,0x00,
-      0x00,0x02,0xc7,0xff,0x9B,0x00,0x00,0x00,0x01,0x00,0x40
-    };
+        0x00, 0x2D, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x02, 0x08, 0x00, 0x08, 0x10, 0x01, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0xff, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x0b, 0x00, 0x00, 0x02,
+        0x0a, 0x21, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x38, 0xff, 0x01, 0x00,
+        0x08, 0x00, 0x00, 0x01, 0xcc, 0x0f, 0x01, 0xf1, 0x0d, 0x01, 0x68, 0x00, 0x80, 0x08, 0xb8, 0x00,
+        0x00, 0x00, 0x00, 0x0f, 0x89, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x0d, 0x0e,
+        0x0e, 0x00, 0x00, 0x02, 0xc7, 0xff, 0x9B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x40};
 #if R7I_USE_I2C_NG
     if (i2c_master_get_bus_handle(I2C_NUM_0, &tof_i2c_bus_) != ESP_OK) {
       i2c_master_bus_config_t bcfg = {};
@@ -548,12 +579,13 @@ private:
     dcfg.scl_speed_hz = 400000;
     if (i2c_master_bus_add_device(tof_i2c_bus_, &dcfg, &tof_dev_) == ESP_OK) {
       if (i2c_master_transmit(tof_dev_, vl53_cfg, sizeof(vl53_cfg), 50) == ESP_OK) {
-        // Complete ST ULD VL53L1X SensorInit: start -> wait -> clear -> stop -> set VHV loop -> start continuous
+        // Complete ST ULD VL53L1X SensorInit: start -> wait -> clear -> stop -> set VHV loop -> start
+        // continuous
         uint8_t start_r[3] = {0x00, 0x87, 0x40};
-        uint8_t clr_r[3]   = {0x00, 0x86, 0x01};
-        uint8_t stop_r[3]  = {0x00, 0x87, 0x00};
-        uint8_t vhv1[3]    = {0x00, 0x08, 0x09};
-        uint8_t vhv2[3]    = {0x00, 0x0B, 0x00};
+        uint8_t clr_r[3] = {0x00, 0x86, 0x01};
+        uint8_t stop_r[3] = {0x00, 0x87, 0x00};
+        uint8_t vhv1[3] = {0x00, 0x08, 0x09};
+        uint8_t vhv2[3] = {0x00, 0x0B, 0x00};
         i2c_master_transmit(tof_dev_, start_r, 3, 20);
         vTaskDelay(pdMS_TO_TICKS(60));
         i2c_master_transmit(tof_dev_, clr_r, 3, 20);
@@ -574,7 +606,8 @@ private:
     tcfg.master.clk_speed = 400000;
     i2c_param_config(I2C_NUM_0, &tcfg);
     i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0);
-    if (i2c_master_write_to_device(I2C_NUM_0, 0x29, vl53_cfg, sizeof(vl53_cfg), pdMS_TO_TICKS(20)) == ESP_OK) {
+    if (i2c_master_write_to_device(I2C_NUM_0, 0x29, vl53_cfg, sizeof(vl53_cfg), pdMS_TO_TICKS(20)) ==
+        ESP_OK) {
       tof_ok = true;
     }
 #endif

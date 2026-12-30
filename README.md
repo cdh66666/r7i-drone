@@ -1,6 +1,10 @@
 # 星猫无人机 R7i · R6 无护架实装版
 
-**2026-12-20 当前实机 · `rc12-nav6a-bench`**　已烧录并读回，含定高失联等待、水平位移和悬停控制更新、紧凑遥测与压缩首页。新版飞行台已验证，外接供电锁生效，未解锁试飞。摔后检查与拆桨台架验证仍待完成。[飞控与通信实测](docs/validation/rc12-nav6.md) · [单轴悬停仿真](docs/validation/hover6-comparison.png)
+**2026-12-30 · 悬停 V2 候选版**　[飞行台与验证记录](docs/HOVER_V2.md) · [原始悬停数据对照](docs/validation/hover_baseline.md)
+
+本分支从交接提交 `a72012b` 继续开发。新版可在隔离模拟台体验。机载固件已通过编译，尚未在这台飞机上验证。以下为旧版本的历史记录。
+
+**2026-12-20 当时实机 · `rc12-nav6a-bench`**　已烧录并读回，含定高失联等待、水平位移和悬停控制更新、紧凑遥测与压缩首页。新版飞行台已验证，外接供电锁生效，未解锁试飞。摔后检查与拆桨台架验证仍待完成。[飞控与通信实测](docs/validation/rc12-nav6.md) · [单轴悬停仿真](docs/validation/hover6-comparison.png)
 
 **2026-12-20 超级仿真验收**　已建立 500 Hz、142.9 g、光流延迟/偏置/掉帧、IMU 偏差、电机延迟和扰动注入环境。超级候选降低了平均偏移，却降低了联合验收通过数量，未刷入实机。[问题地图和逐场结果](docs/validation/super-hover.md) · [可视化](docs/validation/super-hover-dashboard.png)
 

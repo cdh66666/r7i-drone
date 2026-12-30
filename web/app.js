@@ -1,0 +1,883 @@
+"use strict";
+const $ = (id) => document.getElementById(id),
+  all = (s) => [...document.querySelectorAll(s)];
+const cid = crypto.randomUUID(),
+  clock = () => performance.now(),
+  fmt = (v, n = 1, u = "") => (Number.isFinite(v) ? v.toFixed(n) + u : "—");
+const text = (id, value) => {
+  const e = $(id);
+  if (e.textContent !== value) e.textContent = value;
+};
+const setActive = (id, on) => $(id).classList.toggle("on", on);
+let st = {},
+  flow = {},
+  tab = "flight",
+  seen = 0,
+  session = null,
+  arming = false,
+  serial = 0,
+  frame = 0,
+  goal = 45,
+  land = false;
+let notice = "",
+  until = 0,
+  historyData = [],
+  play = false,
+  playAt = 0,
+  live = [],
+  hold = null,
+  cam = false,
+  busyRec = false;
+const keys = new Set(),
+  stats = [
+    "IMU · Hz",
+    "测距 · Hz",
+    "光流 · Hz",
+    "光流 ΔX / ΔY",
+    "位置帧龄 · ms",
+    "光流权重",
+    "指令 / 千分比",
+    "无线信道",
+    "往返 · ms",
+    "控制耗时 · µs",
+    "测距状态码",
+    "飞控故障码",
+  ];
+$("stats").innerHTML = stats
+  .map((s, i) => "<div>" + s + '<strong id="v' + i + '">—</strong></div>')
+  .join("");
+const faultText = [
+  "",
+  "控制链路超时",
+  "倾斜保护",
+  "惯导超时",
+  "测距或离地异常",
+  "驱动异常",
+  "估计状态异常",
+  "光流超时",
+];
+const alive = () => st.online && clock() - seen < 360 && st.udpAgeMs < 350;
+const mine = () => session !== null && alive() && st.owner && st.arm === 1 && session === st.armSeq;
+const flying = () => mine() && st.hov === 1 && !land;
+const mayLaunch = () =>
+  !document.hidden &&
+  tab === "flight" &&
+  alive() &&
+  st.canArm &&
+  !flow.active &&
+  !arming &&
+  !session &&
+  !busyRec;
+function warn(s, ms = 4500) {
+  notice = s;
+  until = clock() + ms;
+  render();
+}
+async function request(url, post = false, timeout = 1500) {
+  const r = await fetch(url, {
+    cache: "no-store",
+    method: post ? "POST" : "GET",
+    headers: post ? { "X-R7i": "1" } : {},
+    signal: AbortSignal.timeout(timeout),
+  });
+  const d = await r.json();
+  if (!r.ok || d.ok === 0) throw Error(d.err || "操作未确认");
+  return d;
+}
+function resetLocal() {
+  ++serial;
+  session = null;
+  arming = false;
+  keys.clear();
+  goal = 45;
+  land = false;
+  cancelHold();
+}
+async function emergency() {
+  resetLocal();
+  warn("已请求急停，等待机端回读", 3000);
+  try {
+    const r = await request("/api/stop", true, 1800);
+    warn(r.confirmed ? "机端已回报锁定、四路指令归零" : "尚未确认停机");
+  } catch (e) {
+    warn("急停未确认 · " + e.message, 12000);
+  }
+}
+$("stop").onclick = emergency;
+function cancelHold() {
+  hold = null;
+  $("launch").style.removeProperty("--hold");
+}
+function startHold() {
+  if (!mayLaunch() || hold !== null) return;
+  hold = clock();
+  const token = st.armToken;
+  function tick() {
+    if (hold === null) return;
+    if (!mayLaunch() || st.armToken !== token || document.hidden) return cancelHold();
+    const t = (clock() - hold) / 1200;
+    $("launch").style.setProperty("--hold", Math.min(1, t));
+    if (t < 1) requestAnimationFrame(tick);
+    else {
+      cancelHold();
+      takeOff(token);
+    }
+  }
+  requestAnimationFrame(tick);
+}
+async function takeOff(token) {
+  if (!mayLaunch()) return;
+  const id = ++serial;
+  arming = true;
+  goal = 45;
+  land = false;
+  render();
+  try {
+    const ack = await request("/api/arm?on=1&cid=" + cid + "&token=" + encodeURIComponent(token), true);
+    if (serial !== id) return;
+    const confirm = await request("/api/state?cid=" + cid, false, 300);
+    if (serial !== id) return;
+    if (
+      document.hidden ||
+      !confirm.canHover ||
+      !confirm.owner ||
+      confirm.arm !== 1 ||
+      confirm.armSeq !== ack.armSeq ||
+      confirm.boot !== st.boot
+    )
+      throw Error(confirm.hoverBlock || "未通过起飞复核");
+    session = ack.armSeq;
+    st = confirm;
+    seen = clock();
+    arming = false;
+    live = [];
+    await command();
+  } catch (e) {
+    if (serial !== id) return;
+    resetLocal();
+    navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
+    warn("本次起飞已取消 · " + e.message);
+  }
+}
+const direction = (positive, negative) => Number(keys.has(positive)) - Number(keys.has(negative));
+async function command() {
+  if (!mine()) return;
+  const id = serial,
+    seq = session;
+  const q = new URLSearchParams({
+    cid,
+    seq,
+    frame: ++frame,
+    v: 0,
+    h: land ? 2 : 1,
+    a: goal,
+    r: land ? 0 : 60 * direction("d", "a"),
+    p: land ? 0 : 60 * direction("s", "w"),
+    y: land ? 0 : 400 * direction("e", "q"),
+  });
+  try {
+    await request("/api/thr?" + q, true, 300);
+  } catch (e) {
+    if (id === serial) warn("指令未确认 · " + e.message, 1800);
+  }
+}
+function descend() {
+  if (mine() && !land) {
+    land = true;
+    keys.clear();
+    command();
+    render();
+  }
+}
+function adjust(d) {
+  if (flying() && st.altEst >= 110) {
+    goal = Math.max(15, Math.min(150, goal + d));
+    command();
+    render();
+  }
+}
+function key(k, down) {
+  if (down && !flying()) return;
+  if (down === keys.has(k)) return;
+  if (down) keys.add(k);
+  else keys.delete(k);
+  command();
+  render();
+}
+$("land").onclick = descend;
+$("up").onclick = () => adjust(5);
+$("down").onclick = () => adjust(-5);
+function bindPress(el, down, up) {
+  el.onpointerdown = (e) => {
+    if (e.button !== 0 || el.disabled) return;
+    e.preventDefault();
+    el.setPointerCapture(e.pointerId);
+    down();
+  };
+  el.onlostpointercapture = el.onpointercancel = el.onpointerup = up;
+  el.oncontextmenu = (e) => e.preventDefault();
+}
+bindPress($("launch"), startHold, cancelHold);
+$("launch").onpointermove = (e) => {
+  if (
+    hold !== null &&
+    document.elementFromPoint(e.clientX, e.clientY)?.closest("button") !== $("launch")
+  )
+    cancelHold();
+};
+for (const el of all("[data-key]"))
+  bindPress(
+    el,
+    () => key(el.dataset.key, true),
+    () => key(el.dataset.key, false),
+  );
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space") {
+    e.preventDefault();
+    if (!e.repeat) emergency();
+    return;
+  }
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || tab !== "flight") return;
+  const k = e.key.toLowerCase();
+  if ("wasdqe".split("").includes(k)) key(k, true);
+  if (k === "l") descend();
+  if (k === "arrowup" || k === "arrowdown") {
+    e.preventDefault();
+    adjust(k === "arrowup" ? 5 : -5);
+  }
+  if (k === "enter" && e.target === $("launch")) {
+    e.preventDefault();
+    startHold();
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "Enter") cancelHold();
+  key(e.key.toLowerCase(), false);
+});
+function neutral() {
+  cancelHold();
+  keys.clear();
+  if (mine()) command();
+}
+window.addEventListener("blur", neutral);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) neutral();
+});
+window.addEventListener("pagehide", () => {
+  if (session || arming) {
+    resetLocal();
+    navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
+  }
+});
+function showCam(yes) {
+  cam = yes;
+  setActive("attitude", !yes);
+  setActive("camera", yes);
+  $("hud").hidden = yes;
+  $("video").hidden = !yes;
+  $("noVideo").hidden = true;
+  if (yes && !st.simulated) $("video").src = "/mjpeg";
+  else $("video").removeAttribute("src");
+}
+$("camera").onclick = () => showCam(true);
+$("attitude").onclick = () => showCam(false);
+$("video").onerror = () => {
+  if (cam)
+    setTimeout(() => {
+      if (cam && !st.simulated) $("video").src = "/mjpeg";
+    }, 2000);
+};
+function select(next) {
+  if (arming || session || (flow.active && next !== "test") || (st.arm && next === "history")) return;
+  cancelHold();
+  play = false;
+  tab = next;
+  for (const k of ["test", "flight", "history"]) $(k).hidden = k !== tab;
+  for (const el of all("[data-tab]")) el.classList.toggle("selected", el.dataset.tab === tab);
+  document.body.classList.toggle("replay", tab === "history");
+  $("detail").hidden = tab === "history";
+  $("camera").disabled = tab === "history";
+  if (tab === "history") showCam(false);
+  render();
+}
+for (const el of all("[data-tab]")) el.onclick = () => select(el.dataset.tab);
+const player = [];
+function addFlight(data) {
+  if (!Array.isArray(data.frames) || !data.frames.length) return;
+  player.push(data);
+  $("source").add(new Option(data.source, String(player.length - 1)));
+}
+function loadFlight(i) {
+  const record = player[i];
+  if (!record) return;
+  play = false;
+  historyData = record.frames;
+  $("source").value = String(i);
+  $("seek").max = historyData.at(-1).ms;
+  $("seek").value = 0;
+  text("sourceNote", record.note);
+  render();
+}
+$("source").onchange = (e) => loadFlight(Number(e.target.value));
+Promise.all([request("/baseline.json", false, 5000), request("/evidence.json", false, 5000)])
+  .then(([base, more]) => {
+    addFlight({
+      ...base,
+      source: "RC10 · 连续松杆 16.081 秒",
+      note: "历史实飞，平均高度 49.84 cm。轨迹采用旧版位置轴，未用外部定位标定。",
+    });
+    for (const d of more) addFlight(d);
+    loadFlight(0);
+  })
+  .catch(() => warn("历史数据未加载"));
+$("import").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    if (file.size > 12000000) throw Error("文件大于 12 MB，请先按架次拆分");
+    const lines = (await file.text())
+      .replace(/^\uFEFF/, "")
+      .trim()
+      .split(/\r?\n/);
+    const names = lines.shift().split(",");
+    const timeKey = ["elapsed_ms", "ms", "unix_ms"].find((k) => names.includes(k));
+    if (!timeKey || !["altEst", "roll", "pitch"].every((k) => names.includes(k)))
+      throw Error("请选择新版黑匣子、地面站或手持 CSV");
+    let origin,
+      prev = -1,
+      boot,
+      lastSample,
+      simulated = false;
+    const rows = [];
+    for (const line of lines) {
+      const values = line.split(","),
+        get = (k) => values[names.indexOf(k)],
+        num = (k) => (get(k)?.trim() ? Number(get(k)) : NaN);
+      if (names.includes("event") && get("event") !== "TEL") continue;
+      if (
+        get("positionSource") === "simulated" ||
+        num("simulated") === 1 ||
+        get("simulated") === "True"
+      )
+        simulated = true;
+      const ts = num(timeKey);
+      if (!Number.isFinite(ts)) continue;
+      if (boot !== undefined && boot !== get("boot")) throw Error("检测到多次开机，请按架次拆分文件");
+      boot = get("boot");
+      origin ??= ts;
+      const ms = ts - origin;
+      if (ms < prev) throw Error("时间戳倒退，无法连续回放");
+      if (ms === prev) continue;
+      const d = { ms, at: ms };
+      for (const k of ["roll", "pitch", "yaw", "altEst", "fq", "fdx", "fdy", "vb", "altCm", "hov"]) {
+        const n = num(k);
+        if (Number.isFinite(n)) d[k] = n;
+      }
+      if (![d.roll, d.pitch, d.altEst].every(Number.isFinite)) continue;
+      const sample = get("positionSampleNs");
+      if ((!sample || sample !== lastSample) && !(num("positionAgeMs") > 350)) {
+        d.px = names.includes("pxMm") ? num("pxMm") / 1000 : num("px");
+        d.py = names.includes("pyMm") ? num("pyMm") / 1000 : num("py");
+        lastSample = sample;
+      }
+      prev = ms;
+      rows.push(d);
+    }
+    if (rows.length < 2 || !prev) throw Error("有效帧不足");
+    const q = rows.filter((x) => Number.isFinite(x.fq));
+    const qText = q.length
+      ? "，光流质量归零 " + q.filter((x) => !x.fq).length + " / " + q.length + " 帧"
+      : "";
+    const top = rows.reduce((z, x) => Math.max(z, x.altEst), 0);
+    addFlight({
+      source: (simulated ? "模拟 · " : "本机 · ") + file.name,
+      frames: rows,
+      note:
+        rows.length +
+        " 帧，时长 " +
+        (prev / 1000).toFixed(2) +
+        " 秒，最高 " +
+        (top / 10).toFixed(1) +
+        " cm" +
+        qText +
+        "。文件仅在浏览器中读取。",
+    });
+    loadFlight(player.length - 1);
+  } catch (err) {
+    warn(err.message);
+  }
+  e.target.value = "";
+};
+$("play").onclick = () => {
+  if (!historyData.length) return;
+  if (+$("seek").value >= +$("seek").max) $("seek").value = 0;
+  playAt = clock() - Number($("seek").value);
+  play = !play;
+};
+$("seek").oninput = () => {
+  play = false;
+  render();
+};
+async function record(start) {
+  if (busyRec) return;
+  busyRec = true;
+  render();
+  try {
+    await request("/flow/" + (start ? "start" : "end"), true, 5000);
+    flow = await request("/flow");
+  } catch (e) {
+    warn("记录操作未确认 · " + e.message);
+  } finally {
+    busyRec = false;
+    render();
+  }
+}
+$("start").onclick = () => record(true);
+$("end").onclick = () => record(false);
+$("download").onclick = async () => {
+  try {
+    const r = await fetch("/api/bb");
+    if (!r.ok) throw Error("没有可下载的已冻结记录");
+    const url = URL.createObjectURL(await r.blob()),
+      a = document.createElement("a");
+    a.href = url;
+    a.download = (st.simulated ? "sim_" : "r7i_") + Date.now() + ".csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (e) {
+    warn(e.message);
+  }
+};
+for (const id of ["reset", "scan"])
+  $(id).onclick = async () => {
+    if (id === "scan" && !confirm("扫描时将暂时中断图传，并可能切换无人机信道。继续吗？")) return;
+    try {
+      await request(id === "scan" ? "/api/scan" : "/api/resetstats", true, 6500);
+      warn(st.simulated ? "模拟操作完成" : "机端已完成操作");
+    } catch (e) {
+      warn(e.message);
+    }
+  };
+async function poll() {
+  const ticket = serial,
+    wasArming = arming;
+  try {
+    const d = await request("/api/state" + (session || arming ? "?cid=" + cid : ""), false, 320);
+    if (ticket === serial && !(wasArming && !arming)) {
+      if (st.boot !== d.boot || !d.online || d.ms < st.ms) live = [];
+      if (d.arm === 1 && tab === "history") select("flight");
+      st = d;
+      seen = clock();
+      if (session !== null && !mine()) {
+        resetLocal();
+        navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
+      }
+      if (mine() && st.hov === 2) {
+        land = true;
+        keys.clear();
+      }
+      if (d.online && Number.isFinite(d.altEst)) {
+        live.push({ ...d, at: seen });
+        while (live.length && live[0].at < seen - 16000) live.shift();
+      }
+    }
+  } catch {
+    if (clock() - seen > 360) {
+      if (session || arming) navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
+      resetLocal();
+      st.online = false;
+      live = [];
+    }
+  }
+  setTimeout(poll, 70);
+}
+async function flowPoll() {
+  try {
+    flow = await request("/flow", false, 800);
+    if (flow.active && tab !== "test" && !session) select("test");
+  } catch {
+    flow.ready = false;
+    flow.block = "等待记录服务";
+  }
+  setTimeout(flowPoll, 300);
+}
+function render() {
+  const replay = tab === "history",
+    ok = alive(),
+    on = mine();
+  if (replay && play) {
+    $("seek").value = Math.floor(clock() - playAt);
+    if (+$("seek").value >= +$("seek").max) play = false;
+  }
+  const t = +$("seek").value;
+  const rows = replay ? historyData.filter((d) => d.ms <= t) : ok ? live : [];
+  const d = replay ? rows.at(-1) || {} : ok ? st : {};
+  const sim = st.simulated === true;
+  document.body.classList.toggle("sim", sim);
+  text("env", sim ? "模拟 · 不连实机" : ok ? (st.protoOk ? "实机 · V2" : "实机 · 旧版") : "未连接");
+  text("link", replay ? "记录电压" : ok ? fmt(st.rttMs, 1, " ms") : "链路中断");
+  text("volts", replay ? fmt(d.vb / 1000, 2, " V") : ok ? fmt(st.vb / 1000, 2, " V") : "— V");
+  const status = !ok
+    ? "状态未知"
+    : st.hov === 2
+      ? "降落中"
+      : st.hov === 1
+        ? "悬停模式"
+        : st.arm
+          ? "已解锁"
+          : st.arm === 0
+            ? "已锁定"
+            : "等待回读";
+  text("state", replay ? "只读回放" : status);
+  $("state").classList.toggle("good", ok && st.arm === 0);
+  const msg =
+    (clock() < until ? notice : "") ||
+    st.logError ||
+    (ok && st.fault ? faultText[st.fault] : "") ||
+    st.failsafe ||
+    (st.stopConfirmed === false ? "急停尚未确认" : "");
+  $("notice").hidden = !msg;
+  text("notice", msg || "");
+  for (const el of all("[data-tab]"))
+    el.disabled = !!(
+      session ||
+      arming ||
+      (flow.active && el.dataset.tab !== "test") ||
+      (st.arm && el.dataset.tab === "history")
+    );
+  text(
+    "mode",
+    on
+      ? "本页控制"
+      : st.busy
+        ? "控制占用"
+        : ok
+          ? st.canArm
+            ? "检查通过"
+            : st.protoOk
+              ? "待检查"
+              : "只读"
+          : "未连接",
+  );
+  text("goal", goal + " cm");
+  $("launch").disabled = !mayLaunch();
+  $("land").disabled = !on || land;
+  text(
+    "launchText",
+    arming
+      ? "正在复核解锁状态"
+      : land
+        ? "降落中"
+        : on
+          ? st.hov === 1
+            ? "悬停控制中"
+            : "等待机端确认"
+          : "长按 1.2 秒悬停",
+  );
+  text(
+    "check",
+    !ok
+      ? "等待新鲜遥测，已禁止起飞"
+      : land
+        ? "正在降落，仅保留急停"
+        : on
+          ? "目标 " + goal + " cm · 机端 " + fmt(st.altCm, 0, " cm")
+          : st.armBlock || "请确认场地净空，再长按起飞。起飞目标 45 cm。",
+  );
+  $("down").disabled = !flying() || st.altEst < 110 || goal <= 15;
+  $("up").disabled = !flying() || st.altEst < 110 || goal >= 150;
+  for (const el of all("[data-key]")) {
+    el.disabled = !flying();
+    el.classList.toggle("pressed", keys.has(el.dataset.key));
+  }
+  text("play", play ? "暂停" : "播放");
+  text("elapsed", fmt(t / 1000, 1, " s"));
+  text(
+    "instrumentTitle",
+    replay ? "历史姿态" : cam ? "前视图传 · " + fmt(d.vidFps, 0, " fps") : "姿态仪",
+  );
+  if (cam) {
+    text("noVideo", sim ? "模拟台没有实机图传" : "等待相机画面");
+    $("noVideo").hidden = !!(ok && st.vidFps > 0);
+    $("video").hidden = !$("noVideo").hidden;
+  }
+  text("z", fmt(d.altEst / 10, 1, " cm"));
+  text("zLabel", replay ? "回放高度" : sim ? "模拟高度" : "实测高度");
+  text(
+    "feedback",
+    sim
+      ? "模拟记录与实机分开保存。模拟器不会连接飞控。"
+      : "实机飞行日志按架次保存。电机数值为指令，未测量实际转速。",
+  );
+
+  for (const k of ["roll", "pitch", "yaw"]) text(k, fmt(d[k], 1, "°"));
+  for (const k of ["x", "y"])
+    text(k, k.toUpperCase() + " " + (d["p" + k] == null ? "—" : fmt(d["p" + k] * 100, 1, " cm")));
+  text(
+    "src",
+    replay
+      ? "回放 · " + rows.length + " 帧"
+      : ok && d.positionSource
+        ? (sim ? "模拟" : d.positionSource.toUpperCase()) +
+          " · 位置帧龄 " +
+          fmt(d.positionAgeMs, 0, " ms")
+        : "等待位置帧",
+  );
+  text("quality", "光流质量 " + fmt(d.fq, 0));
+  text(
+    "legend",
+    (replay ? "回放" : sim ? "模拟" : "实测") + (!replay && d.hov === 1 ? " / 目标" : "") + " · cm",
+  );
+  $("start").disabled = !ok || !flow.ready || busyRec || flow.active;
+  $("end").disabled = !flow.active || busyRec;
+  text("recordStatus", flow.msg || "待记录");
+  text("seconds", fmt(flow.seconds || 0, 1, " s"));
+  text("count", (flow.n || 0) + " 条 · 零质量 " + (flow.zeroQuality || 0) + " 条");
+  text(
+    "guide",
+    flow.active
+      ? flow.guide + (flow.step < 10 ? " · " + flow.left + " 秒" : "")
+      : flow.file
+        ? "记录已结束"
+        : "准备好后开始",
+  );
+  $("progress").value = flow.seconds || 0;
+  text(
+    "saveInfo",
+    flow.active
+      ? "按提示移动，最后点击结束并保存。"
+      : (flow.block || "") + " " + (flow.file || "每步 3 秒。记录期间禁止解锁。"),
+  );
+  text("summary", ok ? "IMU " + fmt(st.imuHz, 0) + " Hz · 光流 " + fmt(st.flowHz, 0) + " Hz" : "");
+  const items = [
+    d.imuHz,
+    d.tofHz,
+    d.flowHz,
+    fmt(d.fdx, 0) + " / " + fmt(d.fdy, 0),
+    d.positionAgeMs,
+    fmt(d.trust, 2),
+    d.m?.join(" / "),
+    d.apCh,
+    d.rttMs,
+    d.execUs,
+    d.rangeStatus,
+    d.fault,
+  ];
+  items.forEach((v, i) => text("v" + i, String(v ?? "—")));
+  $("download").disabled = !ok || st.arm !== 0 || !!st.busy;
+  $("reset").disabled = $("scan").disabled = $("download").disabled || !st.protoOk || flow.active;
+  if (!cam) drawHUD(d);
+  drawPath(rows, d);
+  drawHeight(rows);
+}
+
+function canvas(id) {
+  const el = $(id),
+    w = el.clientWidth,
+    h = el.clientHeight,
+    k = Math.min(devicePixelRatio, 2);
+  if (el.width !== Math.round(w * k) || el.height !== Math.round(h * k)) {
+    el.width = Math.round(w * k);
+    el.height = Math.round(h * k);
+  }
+  const c = el.getContext("2d");
+  c.setTransform(k, 0, 0, k, 0, 0);
+  c.clearRect(0, 0, w, h);
+  c.font = "12px Consolas,monospace";
+  c.textBaseline = "middle";
+  c.textAlign = "center";
+  return [c, w, h];
+}
+function line(c, x, y, x2, y2, color, width = 1) {
+  c.beginPath();
+  c.moveTo(x, y);
+  c.lineTo(x2, y2);
+  c.strokeStyle = color;
+  c.lineWidth = width;
+  c.stroke();
+}
+function drawHUD(d) {
+  const [c, w, h] = canvas("hud"),
+    a = w / 2,
+    b = h / 2;
+  const valid = Number.isFinite(d.roll) && Number.isFinite(d.pitch);
+  c.save();
+  c.translate(a, b);
+  c.rotate((-(d.roll || 0) * Math.PI) / 180);
+  const dy = Math.max(-h, Math.min(h, ((d.pitch || 0) * h) / 45));
+  c.translate(0, dy);
+  const g = c.createLinearGradient(0, -b, 0, b);
+  g.addColorStop(0, valid ? "#13395a" : "#192c40");
+  g.addColorStop(0.499, valid ? "#3482a3" : "#2c4153");
+  g.addColorStop(0.5, valid ? "#524536" : "#343539");
+  g.addColorStop(1, "#211f20");
+  c.fillStyle = g;
+  c.fillRect(-w * 2, -h * 4, w * 4, h * 8);
+  line(c, -w, 0, w, 0, "#c2dfea", 1.5);
+  c.fillStyle = "#e5eff8";
+  for (let j = -9; j <= 9; j++)
+    if (j) {
+      const y = (j * h) / 9,
+        v = j % 2 ? 17 : 36;
+      if (Math.abs(y + dy) > b - 35) continue;
+      if (j > 0) c.setLineDash([5, 4]);
+      line(c, -v, y, v, y, "#d6e5eea8");
+      c.setLineDash([]);
+      if (!(j % 2)) {
+        c.fillText(-j * 5, -v - 20, y);
+        c.fillText(-j * 5, v + 20, y);
+      }
+    }
+  c.restore();
+  const radius = Math.min(b * 0.87, w * 0.33);
+  c.save();
+  c.translate(a, b);
+  for (let i = -60; i <= 60; i += 10) {
+    c.save();
+    c.rotate((i * Math.PI) / 180);
+    line(c, 0, -radius, 0, -radius + (i % 30 === 0 ? 10 : 5), "#ffffffd0", 1.5);
+    c.restore();
+  }
+  c.fillStyle = "#ffc469";
+  c.beginPath();
+  c.moveTo(0, -radius + 4);
+  c.lineTo(-5, -radius - 5);
+  c.lineTo(5, -radius - 5);
+  c.fill();
+  c.strokeStyle = "#ffc25d";
+  c.lineWidth = 3;
+  c.lineJoin = "round";
+  c.beginPath();
+  c.moveTo(-73, 0);
+  c.lineTo(-24, 0);
+  c.lineTo(-14, 9);
+  c.lineTo(0, 0);
+  c.lineTo(14, 9);
+  c.lineTo(24, 0);
+  c.lineTo(73, 0);
+  c.stroke();
+  c.restore();
+  c.fillStyle = "#ffffffbc";
+  c.textAlign = "left";
+  c.fillText("横滚", 14, 18);
+  c.textAlign = "right";
+  c.fillText("俯仰", w - 14, 18);
+  c.textAlign = "center";
+  c.fillStyle = "#f5faff";
+  c.fillText(valid ? "航向  " + fmt(((d.yaw % 360) + 360) % 360, 1, "°") : "等待姿态数据", a, h - 16);
+}
+function drawPath(rows, d) {
+  const [c, w, h] = canvas("xy"),
+    a = w / 2,
+    b = h / 2;
+  let ext = tab === "history" ? 0.1 : 0.3;
+  const good = (p) => Number.isFinite(p.px) && Number.isFinite(p.py);
+  for (const p of rows) if (good(p)) ext = Math.max(ext, Math.abs(p.px), Math.abs(p.py));
+  ext = Math.ceil(ext * 10) / 10;
+  text(
+    "scale",
+    rows.length && !rows.some(good) ? "位置无有效来源" : "半径 " + Math.round(ext * 100) + " cm",
+  );
+  const ratio = (b - 12) / ext;
+  for (let i = 1; i <= 3; i++) {
+    c.beginPath();
+    c.arc(a, b, (ext * ratio * i) / 3, 0, Math.PI * 2);
+    c.strokeStyle = "#354656";
+    c.stroke();
+  }
+  line(c, 12, b, w - 12, b, "#344654");
+  line(c, a, 0, a, h, "#344654");
+  c.fillStyle = "#93b4c7";
+  c.fillText("+X", a + 16, 9);
+  c.fillText("+Y", w - 24, b - 12);
+  c.lineJoin = "round";
+  c.beginPath();
+  let prev = null;
+  for (const p of rows) {
+    if (!good(p)) {
+      prev = null;
+      continue;
+    }
+    const x = a + p.py * ratio,
+      y = b - p.px * ratio;
+    if (!prev || p.at - prev.at > 350) c.moveTo(x, y);
+    else c.lineTo(x, y);
+    prev = p;
+  }
+  c.strokeStyle = "#78e4cf";
+  c.lineWidth = 2;
+  c.stroke();
+  if (good(d)) {
+    c.fillStyle = "#ffc369";
+    c.beginPath();
+    c.arc(a + d.py * ratio, b - d.px * ratio, 4, 0, Math.PI * 2);
+    c.fill();
+  }
+}
+function drawHeight(rows) {
+  const [c, w, h] = canvas("graph"),
+    left = 41,
+    right = w - 14,
+    top = 10,
+    bottom = h - 20;
+  const replay = tab === "history",
+    duration = replay ? Math.max(1, Number($("seek").max)) : 16000;
+  const last = rows.at(-1)?.at || clock();
+  let ymax = 60;
+  for (const p of rows)
+    ymax = Math.max(ymax, Math.ceil(Math.max(p.altEst / 10, p.altCm || 0) / 30) * 30);
+  const y = (v) => bottom - (v / ymax) * (bottom - top),
+    x = (p) => left + ((right - left) * (replay ? p.ms : duration - last + p.at)) / duration;
+  c.fillStyle = "#92aabc";
+  for (let j = 0; j <= 3; j++) {
+    const v = (ymax * j) / 3;
+    line(c, left, y(v), right, y(v), "#2a3947");
+    c.fillText(Math.round(v), 20, y(v));
+  }
+  for (let i = 0; i <= 4; i++) {
+    const u = left + ((right - left) * i) / 4;
+    line(c, u, top, u, bottom, "#243542");
+    c.fillText(
+      (replay ? ((duration * i) / 4000).toFixed(duration < 8000 ? 1 : 0) : i * 4 - 16) + "s",
+      u,
+      h - 7,
+    );
+  }
+  if (!rows.length) return;
+  c.beginPath();
+  let prev = null;
+  for (const p of rows) {
+    const a = x(p),
+      b = y(p.altEst / 10);
+    if (!prev || p.at - prev.at > 350) c.moveTo(a, b);
+    else c.lineTo(a, b);
+    prev = p;
+  }
+  c.strokeStyle = "#64ddca";
+  c.lineWidth = 2;
+  c.stroke();
+  if (!replay && prev.hov === 1) {
+    c.setLineDash([6, 5]);
+    c.beginPath();
+    let drawing = false;
+    for (const p of rows) {
+      if (p.hov !== 1 || !Number.isFinite(p.altCm)) {
+        drawing = false;
+        continue;
+      }
+      if (drawing) c.lineTo(x(p), y(p.altCm));
+      else c.moveTo(x(p), y(p.altCm));
+      drawing = true;
+    }
+    c.strokeStyle = "#ffbd58";
+    c.lineWidth = 1.5;
+    c.stroke();
+    c.setLineDash([]);
+  }
+}
+poll();
+flowPoll();
+setInterval(render, 85);
+setInterval(() => {
+  if (mine()) command();
+}, 100);
