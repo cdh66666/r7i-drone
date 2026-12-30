@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TMP = ROOT / ".host"
 sys.path.insert(0, str(ROOT))
-from tools.prediction_data import HEADER, parse  # noqa: E402
+from tools.prediction_data import HEADER, HEADER_V25, parse  # noqa: E402
 
 
 def run(*args, capture=False):
@@ -54,8 +54,10 @@ def main():
     run(sys.executable, "-B", "-X", "utf8", "-m", "unittest", "discover", "-s", "tests")
     run(sys.executable, "-B", "-X", "utf8", "docs/validation/hover_baseline.py")
     run(sys.executable, "-B", "-X", "utf8", "tools/hover_review.py")
+    run(sys.executable, "-B", "-X", "utf8", "tools/flight_v24_review.py")
     run("node", "--check", "web/app.js")
     run("node", "--check", "web/turn.js")
+    run("node", "--check", "web/review-24.js")
     run(sys.executable, "-B", "-X", "utf8", "tests/yaw_chain.py")
     zig = TMP / "ziglang/zig.exe"
     compiler = [str(zig), "c++"] if zig.is_file() else [shutil.which("c++") or "clang++"]
@@ -69,6 +71,7 @@ def main():
         "vertical_extra",
         "mission",
         "mount_check",
+        "landing_replay",
     ):
         exe = TMP / ("verify_" + name + ".exe")
         run(*compiler, "-std=c++17", "-Wall", "-Wextra", "-O1", f"tests/{name}.cpp", "-o", str(exe))
@@ -79,10 +82,14 @@ def main():
             if len(missions) != 72 or any(row["ok"] != "1" for row in missions):
                 raise ValueError("mission transitions failed")
         elif name == "log_schema":
-            header, sample = list(csv.reader(io.StringIO(output)))
-            row, error = parse(sample)
+            header, empty, sample = list(csv.reader(io.StringIO(output)))
+            row, error = parse(sample[: len(HEADER)])
             if (
-                header != HEADER
+                header != HEADER_V25
+                or len(sample) != len(header)
+                or empty != sample[:-6] + [""] * 6
+                or sample[len(HEADER) :]
+                != ["70", "501", "3400", "-3.2", "1.8", "138", "5", "4160", "-1.07", "2.36", "95.9", "850"]
                 or error
                 or row["gxMdps"] != -1234
                 or row["m3"] != 516

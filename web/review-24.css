@@ -1,0 +1,269 @@
+:root {
+  --shock: #ffa0a3;
+  --link-fault: #ffcf7c;
+  --mono: Consolas, ui-monospace, monospace;
+}
+.bar,
+main {
+  max-width: 1100px;
+}
+a {
+  color: var(--sea);
+  text-underline-offset: 4px;
+}
+a:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 4px;
+}
+h2 {
+  font-size: clamp(20px, 3vw, 27px);
+  line-height: 1.4;
+  margin: 6px 0;
+}
+h3 {
+  margin: 0;
+  font-size: 16px;
+}
+p,
+small {
+  line-height: 1.75;
+  color: var(--sub);
+}
+p {
+  font-size: 14px;
+  margin: 6px 0;
+}
+small {
+  display: block;
+  font-size: 12px;
+}
+.intro {
+  margin: 22px 0 16px;
+}
+.intro time,
+.intro p {
+  color: #bfd0df;
+}
+.strip,
+.playbar,
+footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.replay {
+  padding: 16px 20px;
+  scroll-margin-top: 74px;
+}
+.replay > .strip {
+  margin-bottom: 16px;
+}
+#phase {
+  color: var(--link-fault);
+  font-size: 13px;
+  font-weight: 600;
+}
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 285px;
+  gap: 20px;
+}
+.readings {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  color: var(--sub);
+  font-size: 13px;
+}
+.readings strong {
+  display: block;
+  font: 600 clamp(18px, 2.1vw, 24px) / 1.5 var(--mono);
+  color: var(--sea);
+}
+#motors {
+  color: var(--amber);
+}
+#impact {
+  color: var(--shock);
+}
+aside {
+  border-left: 1px solid var(--line);
+  padding-left: 20px;
+  min-width: 0;
+}
+#curves {
+  height: 251px;
+  cursor: crosshair;
+  touch-action: none;
+}
+#track {
+  height: 230px;
+}
+#coordinates {
+  display: block;
+  min-height: 28px;
+  color: var(--sea);
+  font-size: 14px;
+  text-align: center;
+  margin-top: 4px;
+}
+.playbar {
+  margin: 4px 0 8px;
+}
+#scrub {
+  flex: 1;
+  min-width: 30px;
+  height: 30px;
+  margin: 0;
+}
+#at {
+  color: var(--sea);
+  font: 600 17px var(--mono);
+  white-space: nowrap;
+}
+#replayButton {
+  min-width: 68px;
+}
+#events {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 7px;
+  margin: 16px 0 12px;
+}
+#events button {
+  text-align: left;
+  padding: 7px 10px;
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 500;
+}
+#events button strong {
+  display: block;
+  color: var(--text);
+  font: 600 15px/1.45 var(--mono);
+}
+#events [aria-pressed="true"] {
+  color: #f7d7a1;
+  border-color: var(--amber);
+  background: #3a3024;
+}
+#context {
+  border-left: 3px solid var(--amber);
+  padding-left: 12px;
+  color: var(--text);
+}
+.notes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 26px;
+  margin: 24px 0 18px;
+}
+.notes b {
+  color: var(--text);
+}
+.camera {
+  padding: 16px 20px;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  margin: 8px 0;
+  white-space: nowrap;
+  border-collapse: collapse;
+}
+th,
+td {
+  text-align: right;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+}
+th {
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 500;
+}
+td {
+  font: 15px var(--mono);
+}
+td button {
+  color: var(--sea);
+  font: inherit;
+}
+th:first-child,
+td:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 18px 0 32px;
+  font-size: 13px;
+  color: var(--sub);
+}
+@media (max-width: 850px) {
+  .replay {
+    display: flex;
+    flex-direction: column;
+  }
+  .workbench {
+    display: contents;
+  }
+  aside {
+    order: 1;
+    border: 0;
+    border-top: 1px solid var(--line);
+    padding: 12px 0 0;
+    margin-top: 8px;
+  }
+  aside small {
+    text-align: center;
+  }
+  #events {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .replay,
+  .camera {
+    padding: 12px;
+  }
+  .intro {
+    margin: 16px 0;
+  }
+  .notes {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .readings {
+    font-size: 12px;
+  }
+  .strip {
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  #events button {
+    padding: 6px;
+  }
+  #curves {
+    height: 232px;
+  }
+  #at {
+    font-size: 15px;
+  }
+}
+@media (max-width: 380px) {
+  .readings strong {
+    font-size: 15px;
+  }
+  .replay > .strip small {
+    display: none;
+  }
+  .bar a {
+    font-size: 12px;
+  }
+  #events button {
+    font-size: 12px;
+  }
+}

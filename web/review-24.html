@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; object-src 'none'; form-action 'none'; base-uri 'none'"
+    />
+    <title>R7i V2.4 · 低空下降复盘</title>
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./review-24.css" />
+    <script src="./review-24.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <h1>R7i <span>实飞复盘</span></h1>
+        <b id="env">V2.4 · 只读</b>
+        <span class="spacer"></span>
+        <a href="./review.html">查看 V2.3 记录</a>
+      </div>
+    </header>
+    <main>
+      <div class="intro">
+        <time datetime="2026-12-30T15:52:58+08:00">2026 年 12 月 30 日　15:52:58</time>
+        <h2>最高升至 13.9 cm，控制指令超时后进入保护降落</h2>
+        <p>
+          目标高度为 45 cm。飞控报告链路故障后，四路电机指令再经过 0.86
+          秒才全部归零。记录中有两次冲击迹象，前摄缺少空中画面，无法确认触地过程。
+        </p>
+      </div>
+      <p id="loading" role="status">正在核对机载与地面站记录…</p>
+      <div id="report" hidden>
+        <section class="panel replay" aria-labelledby="boardTitle">
+          <div class="strip">
+            <h3 id="boardTitle">机载黑匣子</h3>
+            <span id="phase"></span>
+            <span class="spacer"></span>
+            <small>215 帧 · 4.280 秒</small>
+          </div>
+          <div class="workbench">
+            <div class="plots">
+              <div class="readings">
+                <span>估计高度<strong id="height"></strong></span>
+                <span>四路指令均值<strong id="motors"></strong></span>
+                <span>Z 轴加速度<strong id="impact"></strong></span>
+              </div>
+              <canvas
+                id="curves"
+                role="img"
+                aria-label="机载高度、四路电机指令均值和 Z 轴加速度。可在下方用滑块逐帧查看。"
+              ></canvas>
+              <div class="playbar">
+                <button id="replayButton" type="button">播放</button>
+                <input
+                  id="scrub"
+                  type="range"
+                  min="0"
+                  step="1"
+                  aria-label="机载时间轴，左右方向键逐帧查看"
+                />
+                <output id="at" for="scrub"></output>
+              </div>
+              <small
+                >时间从黑匣子首帧算起。点选或拖动曲线可定位。电机指令以千分比表示，未测实际转速。</small
+              >
+            </div>
+            <aside>
+              <div class="strip">
+                <h3>水平位置估计</h3>
+                <span class="spacer"></span>
+                <small>每格 5 cm</small>
+              </div>
+              <canvas
+                id="track"
+                role="img"
+                aria-label="水平位置俯视图，以解锁时机头为前方。机载估计逐渐偏向前左。"
+              ></canvas>
+              <strong id="coordinates"></strong>
+              <small
+                >距解锁原点最远约 26.7
+                cm。锁定时坐标清零，图中仅绘制锁定前轨迹。没有外部定位真值。</small
+              >
+            </aside>
+          </div>
+          <div id="events" role="group" aria-label="点击定位关键机载事件"></div>
+          <p id="context" aria-live="polite"></p>
+        </section>
+        <section class="notes">
+          <div>
+            <h3>控制指令在哪里中断</h3>
+            <p>
+              <b>电脑端</b>　记录开始后 2.328 秒，地面站撤销控制权。当时已发到第 70 帧，界面使用的是 424
+              ms 前的遥测，只看到第 59 帧。
+            </p>
+            <p>
+              <b>飞控端</b>　机载相对时间 2.431 秒的状态已回读到第 70 帧。509 ms 后首次记录 LINK。两者与
+              500 ms 指令超时保护相符。
+            </p>
+            <p>
+              两套时钟的起点不同。最大相邻遥测记录间隔为 422
+              ms，无法仅凭日志确定是页面退出、请求超时还是无线链路异常。
+            </p>
+          </div>
+          <div>
+            <h3>下视光流仍有读数</h3>
+            <p>
+              保护降落前，估高至少 8 cm 的 33 帧中，光流质量为
+              155–190。位置估计指向前左。地面站记录中的三个方向指令均为零。
+            </p>
+            <p>2.927 秒时，机端已请求向右横滚 2.89°、抬头 3.95°。纠偏没有在进入保护前完成。</p>
+            <p>
+              V2.4 调整了机体坐标。V2.3 与本次从起转到估高 8 cm 分别耗时约 2.10 和 2.12
+              秒。两版的横滚、俯仰和 XY 符号不能直接对比。
+            </p>
+          </div>
+        </section>
+        <section class="panel camera">
+          <h3>前摄仅留下两条贴地观测</h3>
+          <p>
+            点击快照时间可定位到最近的机载帧。第二条观测比首次估高 8 cm 早 1.163
+            秒。缺少后续记录，无法判断摄像头是否停机。
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>快照时间</th>
+                  <th>前摄计数</th>
+                  <th>画面位移 X / Y（px）</th>
+                  <th>置信读数</th>
+                  <th>边缘数</th>
+                  <th>配对时差</th>
+                </tr>
+              </thead>
+              <tbody id="observations"></tbody>
+            </table>
+          </div>
+          <small
+            >时间采用机端状态快照相对黑匣子首帧的偏移。配对时差指快照与地面站采用的机端状态时间差。日志没有保存曝光时刻或原始视频。</small
+          >
+        </section>
+        <footer>
+          <span>开机编号 1380305173　解锁序号 1</span>
+          <a href="./flight-24.json" download>下载两端记录 JSON</a>
+        </footer>
+      </div>
+    </main>
+  </body>
+</html>

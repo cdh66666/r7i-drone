@@ -37,9 +37,16 @@ class LagTest(unittest.TestCase):
         self.sock = FakeDatagrams()
         self.radio = g.Radio(self.s, self.sock)
 
-    def arm(self):
-        self.s.receive_udp(packet())
+    def warmup(self, end_ms=3000):
+        end = self.now
+        for i in range(60, -1, -1):
+            self.now = end - i * .020
+            self.sock.rx.append(packet(ms=end_ms - i * 20))
+            self.radio.drain()
+        self.assertTrue(self.s.snapshot()["canArm"])
 
+    def arm(self):
+        self.warmup()
         def airborne(path, timeout):
             return self.s.receive_udp(packet(arm=1, seq=101, ms=3001))
 
@@ -130,9 +137,7 @@ class LagTest(unittest.TestCase):
         self.assertGreaterEqual(d["udpAgeMs"], 101)
 
     def test_ping_is_not_timed_and_old_position_does_not_rearm(self):
-        self.sock.rx.append(packet())
-        self.radio.step()
-        self.assertTrue(self.s.snapshot()["canArm"])
+        self.warmup()
         self.sock.rx.append(packet(ms=3020))
         self.advance(430)
         view = self.s.snapshot()
@@ -142,7 +147,9 @@ class LagTest(unittest.TestCase):
         self.assertIsNone(view["rttMs"])
         self.sock.rx.append(packet(ms=3440))
         self.advance(10)
-        self.assertTrue(self.s.snapshot()["canArm"])
+        self.assertFalse(self.s.snapshot()["canArm"])
+        self.now += 1.22
+        self.warmup(4660)
 
     def test_reboot_and_device_wrap(self):
         self.sock.rx.append(packet(ms=0xFFFFFFF0))

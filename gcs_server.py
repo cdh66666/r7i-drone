@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +31,7 @@ WEB = ROOT / "web"
 GCS_PORT = int(os.getenv("R7I_GCS_PORT", "8090"))
 DRONE_IP = str(ipaddress.IPv4Address(os.getenv("R7I_DRONE_IP", "192.168.4.1")))
 UI_TIMEOUT_S, DRONE_TIMEOUT_S, STICK_TIMEOUT_S = 0.5, 1.0, 0.35
+LINK_WINDOW_S, LINK_FRESH_S, LINK_GAP_S = 1.0, 0.10, 0.12
 START_ABOVE_MV, START_MAX_MV = 3000, 4230
 UINT32 = 2**32 - 1
 INT32_MAX = 2**31 - 1  # flight_guard.h uses strtol on the ESP32
@@ -58,7 +60,9 @@ LOG_KEYS = (
     "fq trust flowSeq tofSeq imuAge flowAge tofAge rangeStatus fault drive bbOk vb imuHz flowHz tofHz "
     "udpAgeMs positionSource positionAgeMs positionSampleNs rttMs m0 m1 m2 m3 failsafe "
     "frameLag ackDelayMs droppedUdp rollSp pitchSp imuReadUs controllerUs outputUs "
-    "cameraStateMs camFrames visDx visDy visConf visEdges"
+    "cameraStateMs camFrames visDx visDy visConf visEdges "
+    "linkState linkStableMs linkDropPct controlPaused requiresNeutral recoveryId resumeAfterFrame "
+    "feedbackOnly uiAgeMs releaseReason"
 ).split()
 
 
@@ -112,6 +116,44 @@ def same_site(headers, port, require_action=True):
     return not require_action or headers.get("X-R7i") == "1"
 
 
+class LinkWindow:
+    """Preflight evidence from the radio only. The simulator has no UDP receiver."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=128)
+        self.boot = None
+
+    def add(self, d, now, sample_at, dropped):
+        boot = d.get("boot")
+        if self.boot != boot or d.get("proto") != 2:
+            self.samples.clear()
+            self.boot = boot
+        if not boot or d.get("proto") != 2 or now - sample_at > LINK_FRESH_S:
+            self.samples.clear()
+            return
+        if self.samples:
+            last, device_ms, _ = self.samples[-1]
+            gap = (d["ms"] - device_ms) & UINT32
+            if now - last > LINK_GAP_S or not 0 < gap <= 120:
+                self.samples.clear()
+        self.samples.append((now, d["ms"], dropped))
+        while len(self.samples) > 1 and self.samples[1][0] <= now - LINK_WINDOW_S:
+            self.samples.popleft()
+
+    def status(self, now):
+        if not self.samples or now - self.samples[-1][0] > LINK_FRESH_S:
+            return 0, 0, "等待近期连续遥测"
+        span = self.samples[-1][0] - self.samples[0][0]
+        skipped = max(0, self.samples[-1][2] - self.samples[0][2])
+        ratio = skipped / (skipped + len(self.samples))
+        reason = ""
+        if ratio > 0.25:
+            reason = "近期回包积压，请等待链路稳定"
+        elif span < LINK_WINDOW_S or len(self.samples) < 20:
+            reason = "等待至少 1 秒连续遥测"
+        return round(span * 1000), round(100 * ratio, 1), reason
+
+
 class Station:
     """Atomic command/telemetry state. All transport work happens outside cv."""
 
@@ -119,6 +161,8 @@ class Station:
         self.transport, self.recorder, self.clock = transport, recorder, clock
         self.cv = threading.Condition(threading.RLock())
         self.raw, self.extra = {}, {}
+        self.link = LinkWindow() if isinstance(transport, DroneHTTP) else None
+        self.release_reason = ""
         self.received = self.http_time = self.position_time = None
         self.old_boots = set()
         self.seq, self.boot = 0, None
@@ -146,6 +190,51 @@ class Station:
         self.ui_at = self.stick_at = 0.0
         self.ui_frame, self.tx_frame = -1, 0
         self.cmd = NEUTRAL
+        self.control_paused = False
+        self.hover_was_confirmed = False
+        self.recovery_id = 0
+        self.gap_deadline = self.resume_after = None
+
+    def link_status(self):
+        span, drop, reason = self.link.status(self.clock()) if self.link else (None, None, "")
+        if not self.fresh(self.received, DRONE_TIMEOUT_S):
+            state, reason = "lost", "遥测中断"
+        elif self.raw.get("proto") != 2:
+            state, reason = "observer", "旧协议仅观察"
+        elif self.control_paused or self.gap_deadline is not None:
+            state, reason = "gap", "等待新鲜反馈和归中确认"
+        elif reason:
+            state = "warming"
+        else:
+            state = "ready"
+        return dict(
+            linkState=state, linkReady=not reason, linkBlock=reason, linkStableMs=span, linkDropPct=drop
+        )
+
+    def check_gap(self):
+        """Called under cv before renewing any lease. Only existing hover can bridge a short gap."""
+        if not self.controller or self.pending:
+            return
+        if not self.fresh(self.ui_at, UI_TIMEOUT_S):
+            self.release_locked("主控心跳丢失")
+            return
+        if self.cmd[3] != 1:
+            return
+        now = self.clock()
+        if self.gap_deadline is not None:
+            if now >= self.gap_deadline:
+                self.release_locked("遥测恢复超时")
+            return
+        if self.age(self.received) < STICK_TIMEOUT_S:
+            return
+        self.recovery_id += 1
+        self.control_paused = True
+        self.hover_was_confirmed = self.raw.get("hov") == 1 and any(self.raw.get("m") or [])
+        self.gap_deadline = self.received + UI_TIMEOUT_S
+        self.cmd = (0, 0, 0, 1, 0, self.raw["altCm"])
+        self.event("TELEMETRY_STALE")
+        if now >= self.gap_deadline:
+            self.release_locked("遥测恢复超时")
 
     def invalidate(self):
         self.motion_reset()
@@ -177,6 +266,8 @@ class Station:
         d = self.raw
         if d.get("proto") != 2:
             return "旧固件仅支持观察、记录和急停"
+        if self.link and (reason := self.link_status()["linkBlock"]):
+            return reason
         if self.recording:
             return "请先结束手持记录"
         if self.maintenance:
@@ -253,7 +344,7 @@ class Station:
         if not online:
             d.update(arm=None, thr=None, m=None, hov=None, rttMs=None, ackDelayMs=None)
         proto2 = self.raw.get("proto") == 2
-        if not online or not self.fresh(self.position_time, 0.35 if proto2 else 2.0):
+        if d.get("feedbackOnly") or not online or not self.fresh(self.position_time, 0.35 if proto2 else 2.0):
             for k in POSITION:
                 d[k] = None
         d.update(
@@ -278,12 +369,20 @@ class Station:
             stopConfirmed=self.stop_confirmed if online else None,
             flowRecording=self.recording,
             logError=self.log_error,
+            controlPaused=self.control_paused,
+            requiresNeutral=self.gap_deadline is not None,
+            recoveryId=self.recovery_id,
+            resumeAfterFrame=self.resume_after,
+            uiAgeMs=round(self.age(self.ui_at) * 1000) if self.controller else None,
+            releaseReason=self.release_reason,
             vidFps=self.fps if self.fresh(self.frame_time, 2.0) else 0.0,
         )
+        d.update(self.link_status())
         return d
 
     def snapshot(self, cid=None):
         with self.cv:
+            self.check_gap()
             d = self.sample_view()
             mine = bool(cid and cid == self.controller)
             if mine and self.fresh(self.ui_at, UI_TIMEOUT_S):
@@ -386,7 +485,19 @@ class Station:
             epoch = self.record_epoch
         self.record_sample(record, epoch)
 
-    def receive_udp(self, d, rtt_ms=None, *, sample_at=None, frame_lag=None, ack_ms=None, dropped=0):
+    def receive_udp(
+        self,
+        d,
+        rtt_ms=None,
+        *,
+        sample_at=None,
+        frame_lag=None,
+        ack_ms=None,
+        dropped=0,
+        feedback_only=False,
+        from_radio=False,
+        fresh_hold=False,
+    ):
         if not valid_packet(d):
             return False
         v2 = d.get("proto") == 2
@@ -404,6 +515,12 @@ class Station:
                     return False
                 if self.stop_seq is not None and d["seq"] < self.stop_seq:
                     return False
+            # A late packet cannot renew an expired session, even if the
+            # transmitter was starved and missed the precise watchdog edge.
+            self.check_gap()
+            prior_frame = self.raw.get("frame", 0)
+            if self.link and from_radio:
+                self.link.add(d, now, sample_at, dropped)
             # A single physical test never spans a different boot or a link gap.
             interrupted = self.recording and (
                 boot != self.boot or not self.fresh(self.received, DRONE_TIMEOUT_S) or not confirmed_idle(d)
@@ -431,13 +548,14 @@ class Station:
                 frameLag=frame_lag,
                 ackDelayMs=round(ack_ms, 1) if ack_ms is not None else None,
                 droppedUdp=dropped,
+                feedbackOnly=feedback_only,
             )
             self.raw.pop("simulated", None)  # Only the local simulator sets the badge.
             self.seq = max(self.seq, d.get("seq", 0))
             if d["arm"] and self.stop_confirmed:
                 self.stop_confirmed = None
             if v2:
-                self.position_time = sample_at
+                self.position_time = None if feedback_only else sample_at
             if (
                 self.stop_seq is not None
                 and confirmed_idle(d)
@@ -457,7 +575,44 @@ class Station:
                 elif d["hov"] == 2 and self.cmd[3] != 2:
                     # The flight guard can enter descent independently on sensor loss.
                     self.cmd = (0, 0, 0, 2, 0, self.cmd[5])
+                    self.control_paused = False
+                    self.gap_deadline = self.resume_after = None
                     self.event("ONBOARD_LAND")
+                elif self.gap_deadline is not None:
+                    # A PING proves board liveness only. It cannot confirm a
+                    # stick, arm a motor or publish a fresh position sample.
+                    if not (
+                        self.hover_was_confirmed
+                        and d["hov"] == 1
+                        and d["fault"] == 0
+                        and d["thr"] == 0
+                        and d.get("drive") == 1
+                        and any(d["m"])
+                        and 15 <= d["altCm"] <= 150
+                        and d["altCm"] == self.cmd[5]
+                        and d["imuAge"] <= 15
+                        and d["flowAge"] <= 350
+                        and d["tofAge"] <= 180
+                    ):
+                        self.release_locked("恢复时机端状态异常")
+                    elif self.fresh(sample_at, LINK_FRESH_S):
+                        if self.control_paused:
+                            self.control_paused = False
+                            # A distinct accepted neutral THR can arrive at
+                            # the board late. Align this one recovery window
+                            # with its device sample, never PC receipt time.
+                            # A repeated PING or an old direction cannot move it.
+                            if fresh_hold and d.get("frame", 0) > prior_frame:
+                                self.gap_deadline = sample_at + UI_TIMEOUT_S
+                            self.event("RECOVERY_FEEDBACK")
+                        elif (
+                            self.resume_after is not None
+                            and not feedback_only
+                            and d.get("frame", 0) > self.resume_after
+                            and d.get("frame", 0) > prior_frame
+                        ):
+                            self.resume_after = self.gap_deadline = None
+                            self.event("LINK_RECOVERED")
             if self.controller or d["arm"]:
                 self.event("TEL")
             epoch = self.record_epoch
@@ -482,6 +637,7 @@ class Station:
             self.seq += 1
             seq, boot = self.seq, self.boot
             self.controller, self.pending, self.arm_seq = cid, True, seq
+            self.release_reason = ""
             self.ui_at = self.clock()
             self.event("ARM_REQUEST")
         try:
@@ -519,14 +675,17 @@ class Station:
             self.event("ARM_ACK")
             return {"ok": 1, "arm": 1, "armSeq": seq}
 
-    def motion(self, cid, seq, frame, command):
+    def motion(self, cid, seq, frame, command, recovery=0):
         with self.cv:
+            self.check_gap()
             if not cid or self.controller != cid or self.pending or self.arm_seq != seq:
                 raise Rejected("当前页面没有控制权", 403)
             if not uint(frame) or frame <= self.ui_frame:
                 raise Rejected("已过期的控制帧")
             if not self.fresh(self.ui_at, UI_TIMEOUT_S) or not self.fresh(self.received, STICK_TIMEOUT_S):
                 raise Rejected("遥测或页面心跳已过期")
+            if self.control_paused or recovery != self.recovery_id:
+                raise Rejected("链路短时中断，请等待最新状态")
             v, r, p, h, y, a = command
             if (
                 not 0 <= v <= 750
@@ -545,6 +704,12 @@ class Station:
                 reason = self.hover_block(cid)
                 if reason:
                     raise Rejected(reason)
+                if self.gap_deadline is not None:
+                    if tuple(command) != self.cmd or not self.fresh(self.received, LINK_FRESH_S):
+                        raise Rejected("恢复期间仅接受保持机端高度的归中指令")
+                    if self.resume_after is None:
+                        self.resume_after = self.tx_frame
+                        self.event("RECOVERY_NEUTRAL")
             if h == 2:
                 if self.cmd[3] != 2 and not any(self.raw["m"]):
                     if self.cmd[3] == 1 or self.cmd[0]:
@@ -552,6 +717,7 @@ class Station:
                         self.stop_locked("起飞已取消")
                     raise Rejected("电机无输出，无需降落")
                 command = (0, 0, 0, 2, 0, self.cmd[5])
+                self.gap_deadline = self.resume_after = None
             self.cmd = tuple(command)
             self.ui_at = self.stick_at = self.clock()
             self.ui_frame = frame
@@ -560,6 +726,7 @@ class Station:
     def release_locked(self, reason):
         # Only the vehicle knows whether it is actually airborne. Stop sending
         # commands and let its bounded link-loss policy run. Never resume a lease.
+        self.release_reason = reason
         if self.raw.get("proto") == 2 and self.raw.get("arm") == 1 and self.raw.get("hov") in (1, 2):
             self.event("LEASE_LOST")
             self.invalidate()
@@ -578,12 +745,18 @@ class Station:
         self.event("STOP")
         return self.stop_seq
 
-    def stop(self, unload_cid=None):
+    def stop(self, unload_cid=None, reason=""):
         with self.cv:
             if unload_cid is not None and (not unload_cid or unload_cid != self.controller):
                 return {"ok": 1, "ignored": "passive_observer_unload"}
             if unload_cid and self.raw.get("hov") in (1, 2) and self.raw.get("arm") == 1:
-                self.release_locked("页面离开或链路中断")
+                reasons = {
+                    "pagehide": "主控页面离开",
+                    "ui_timeout": "页面状态请求超时",
+                    "ownership_lost": "页面控制权变化",
+                    "arm_cancelled": "页面起飞确认取消",
+                }
+                self.release_locked(reasons.get(reason, "页面离开或链路中断"))
                 return {"ok": 1, "released": True}
             seq = self.stop_locked("页面已关闭" if unload_cid else "")
             # The radio loop starts repeating STOP immediately, independent of HTTP.
@@ -607,6 +780,7 @@ class Station:
 
     def next_packet(self):
         with self.cv:
+            self.check_gap()
             if self.controller:
                 if self.tx_frame >= INT32_MAX:
                     self.stop_locked("控制帧已耗尽")
@@ -621,7 +795,13 @@ class Station:
                         self.stop_locked("手动油门指令已过期")
             if self.stop_seq is not None and self.clock() < self.stop_until:
                 return f"STOP={self.stop_seq}"
-            if not self.controller or self.pending or not self.fresh(self.received, STICK_TIMEOUT_S):
+            if (
+                not self.controller
+                or self.pending
+                or self.control_paused
+                or (self.gap_deadline is not None and self.resume_after is None)
+                or not self.fresh(self.received, STICK_TIMEOUT_S)
+            ):
                 return "PING"
             self.tx_frame += 1
             return "THR=" + ",".join(map(str, (*self.cmd, self.arm_seq, self.tx_frame, self.boot)))
@@ -749,10 +929,13 @@ class Radio:
 
     def __init__(self, station, sock):
         self.station = station
+        if station.link is None:
+            station.link = LinkWindow()
         self.sock = sock
         self.sock.setblocking(False)
         self.due = 0.0
         self.sent = {}  # (boot, arm seq, THR frame) -> monotonic send time
+        self.hold = {}  # Derive only from our transmitted, neutral hover commands.
         self.last_tx = None
         self.last_stop = None
         self.device_time = station.received
@@ -776,13 +959,18 @@ class Radio:
                 self.due = now + 0.004
             return
         if wire.startswith("THR="):
-            seq, frame, boot = map(int, wire.rsplit(",", 3)[1:])
+            v, r, p, h, y, cm, seq, frame, boot = map(int, wire[4:].split(","))
             self.last_tx = (boot, seq, frame)
             self.sent[self.last_tx] = now
+            if h == 1 and not (v or r or p or y):
+                self.hold[self.last_tx] = cm
             if len(self.sent) > 64:
-                del self.sent[next(iter(self.sent))]
+                oldest = next(iter(self.sent))
+                self.hold.pop(oldest, None)
+                del self.sent[oldest]
         elif self.last_stop is not None:
             self.sent.clear()
+            self.hold.clear()
 
     def drain(self):
         """Coalesce queued packets before publishing. Never wait for another reply."""
@@ -847,10 +1035,13 @@ class Radio:
 
     def publish(self, d):
         s = self.station
+        with s.cv:
+            s.check_gap()
         now = s.clock()
         at = now
         rtt = lag = ack = None
         key = None
+        feedback_only = False
         if d.get("proto") == 2 and d["boot"] == s.boot:
             # Propagate board time against the earliest observed arrival line.
             # This accounts for queueing even during PING (no echoed nonce).
@@ -866,7 +1057,12 @@ class Radio:
                     return
                 lag = s.tx_frame - frame
                 sent = self.sent.get(key)
-                if sent is None or frame <= s.raw.get("frame", 0):
+                if s.gap_deadline is not None and (s.resume_after is None or frame <= s.resume_after):
+                    # During a gap the controller sends PING. A new device
+                    # snapshot can retain its previous accepted THR index.
+                    # It is evidence of state, never a new THR acknowledgment.
+                    feedback_only = True
+                elif sent is None or frame <= s.raw.get("frame", 0):
                     # A rejected THR or a PING can echo the previous command.
                     # Still surface a forced descent without renewing controls.
                     if d["hov"] != 2 or s.raw.get("hov") == 2:
@@ -880,10 +1076,21 @@ class Radio:
         # Use send time as a conservative age bound for command feedback.
         # Do not let a queued radio reply make old positions look fresh.
         sample_at = min(at, self.sent[key]) if ack is not None else at
-        if s.receive_udp(d, rtt, sample_at=sample_at, frame_lag=lag, ack_ms=ack, dropped=self.dropped):
+        if s.receive_udp(
+            d,
+            rtt,
+            sample_at=sample_at,
+            frame_lag=lag,
+            ack_ms=ack,
+            dropped=self.dropped,
+            feedback_only=feedback_only,
+            from_radio=True,
+            fresh_hold=feedback_only and self.hold.get(key) == d.get("altCm"),
+        ):
             self.device_time = at
-            if ack is not None:
+            if ack is not None or feedback_only:
                 self.sent.pop(key, None)
+                self.hold.pop(key, None)
         else:
             self.dropped += 1
 
@@ -909,15 +1116,26 @@ def radio_loop(station):
 
 def telemetry_loop(station):
     while True:
-        try:
-            station.receive_http(decode(station.transport.get("/api/state", timeout=1.0)))
-        except (OSError, HTTPException, ValueError, TypeError, OverflowError):
-            pass
+        if background_http_allowed(station):
+            try:
+                station.receive_http(decode(station.transport.get("/api/state", timeout=1.0)))
+            except (OSError, HTTPException, ValueError, TypeError, OverflowError):
+                pass
         with station.cv:
             stale_epoch = station.record_epoch if station.recording and station.flow_block() else None
         if stale_epoch is not None:
             station.record_sample({}, stale_epoch)
         time.sleep(0.08 if station.recording and station.raw.get("proto") != 2 else 0.65)
+
+
+def background_http_allowed(station):
+    # V2.5 stores camera evidence on board. Do not compete for the radio
+    # during its flight. Other versions still need the existing HTTP feed.
+    with station.cv:
+        return not (
+            station.extra.get("ver") == "r7i-hover-v2.5-link"
+            and (station.controller or station.raw.get("arm") == 1)
+        )
 
 
 def video_loop(station):
@@ -1066,7 +1284,7 @@ class Handler(BaseHTTPRequestHandler):
     def post(self, path, q):
         s = self.station
         if path == "/api/stop":
-            return s.stop(q.get("cid", "") if q.get("unload") == "1" else None)
+            return s.stop(q.get("cid", "") if q.get("unload") == "1" else None, q.get("reason", ""))
         if path == "/api/arm":
             if q.get("on") == "0":
                 return s.stop()
@@ -1075,7 +1293,9 @@ class Handler(BaseHTTPRequestHandler):
             return s.arm(q.get("cid"), q.get("token"))
         if path == "/api/thr":
             command = tuple(int(q[k]) for k in CONTROL_KEYS)
-            return s.motion(q.get("cid"), int(q["seq"]), int(q["frame"]), command)
+            return s.motion(
+                q.get("cid"), int(q["seq"]), int(q["frame"]), command, int(q.get("recovery", "0"))
+            )
         if path in ("/flow/start", "/flow/end"):
             return s.flow_action(path == "/flow/start")
         if path in ("/api/mode", "/api/txpwr", "/api/resetstats", "/api/scan"):

@@ -113,6 +113,7 @@ static BbSample* g_bb = nullptr;
 static int g_bbHead = 0, g_bbCount = 0;
 static uint32_t tailUntil = 0;
 static bool bbOpen = false;
+static BbCamera latestCamera{};
 
 static TaskHandle_t g_ctrlTaskHandle = nullptr;
 static volatile uint32_t g_drdyIrqCnt = 0;
@@ -142,6 +143,7 @@ static void ctrl_task(void* arg) {
 
   int64_t last_us = esp_timer_get_time();
   uint32_t loop_cnt = 0, activeSeq = 0, nextRecord = 0, liftStart = 0;
+  uint32_t recordStart = 0, lastCamera = 0;
   bool wasArmed = false;
   flight::LiftWatch lift;
   float rates[3] = {}, accel[3] = {};
@@ -245,7 +247,8 @@ static void ctrl_task(void* arg) {
     if (newSession) {
       Lock l;
       g_bbCount = g_bbHead = 0;
-      nextRecord = now_ms;
+      nextRecord = recordStart = now_ms;
+      lastCamera = 0;
     }
     int motors[4] = {};
     bool done = false;
@@ -317,41 +320,55 @@ static void ctrl_task(void* arg) {
       // Last complete body-frame IMU sample. Ages are sensor ages at the
       // controller timestamp, never an estimate of actuator response time.
       auto mdps = [](float rate) { return (int32_t)lrintf(rate * 57295.77951f); };
-      BbSample row = {now_ms,
-                      f.flowSeq,
-                      f.tofSeq,
-                      (uint16_t)(dt_us > 65535 ? 65535 : dt_us),
-                      (uint16_t)(ex_us > 65535 ? 65535 : ex_us),
-                      mm(t.s.px),
-                      mm(t.s.py),
-                      mm(t.s.pz),
-                      (int16_t)(t.s.roll * 572.958f),
-                      (int16_t)(t.s.pitch * 572.958f),
-                      (int16_t)(remainderf(t.s.yaw, 6.2831853f) * 572.958f),
-                      f.dx,
-                      f.dy,
-                      (uint16_t)(t.s.vbat_filt * 1000),
-                      (uint16_t)cmd.thrust,
-                      (uint16_t)t.eff,
-                      f.fq,
-                      (uint8_t)(t.trust * 100),
-                      (uint8_t)cmd.mode,
-                      (uint8_t)c.armed,
-                      (uint8_t)c.fault,
-                      c.boot,
-                      c.seq,
-                      mm(accel[0]),
-                      mm(accel[1]),
-                      mm(accel[2]),
-                      mdps(rates[0]),
-                      mdps(rates[1]),
-                      mdps(rates[2]),
-                      {(uint16_t)t.m[0], (uint16_t)t.m[1], (uint16_t)t.m[2], (uint16_t)t.m[3]},
-                      ageMs(h.imuAge),
-                      ageMs(h.flowAge),
-                      ageMs(h.tofAge),
-                      (uint16_t)lrintf(f.z * 1000),
-                      (uint16_t)cmd.cm};
+      BbSample row = {
+          now_ms,
+          f.flowSeq,
+          f.tofSeq,
+          (uint16_t)(dt_us > 65535 ? 65535 : dt_us),
+          (uint16_t)(ex_us > 65535 ? 65535 : ex_us),
+          mm(t.s.px),
+          mm(t.s.py),
+          mm(t.s.pz),
+          (int16_t)(t.s.roll * 572.958f),
+          (int16_t)(t.s.pitch * 572.958f),
+          (int16_t)(remainderf(t.s.yaw, 6.2831853f) * 572.958f),
+          f.dx,
+          f.dy,
+          (uint16_t)(t.s.vbat_filt * 1000),
+          (uint16_t)cmd.thrust,
+          (uint16_t)t.eff,
+          f.fq,
+          (uint8_t)(t.trust * 100),
+          (uint8_t)cmd.mode,
+          (uint8_t)c.armed,
+          (uint8_t)c.fault,
+          c.boot,
+          c.seq,
+          mm(accel[0]),
+          mm(accel[1]),
+          mm(accel[2]),
+          mdps(rates[0]),
+          mdps(rates[1]),
+          mdps(rates[2]),
+          {(uint16_t)t.m[0], (uint16_t)t.m[1], (uint16_t)t.m[2], (uint16_t)t.m[3]},
+          ageMs(h.imuAge),
+          ageMs(h.flowAge),
+          ageMs(h.tofAge),
+          (uint16_t)lrintf(f.z * 1000),
+          (uint16_t)cmd.cm,
+          cmd.frame,
+          (uint16_t)(c.armed ? ageMs((int32_t)(now_ms - c.last) < 0 ? 0 : now_ms - c.last) : 65535),
+          (uint16_t)lrintf(h.battery * 1000),
+          (int16_t)lrintf(t.bodyRollSp * 572.958f),
+          (int16_t)lrintf(t.bodyPitchSp * 572.958f),
+          mm(t.ref),
+          {}};
+      BbCamera capture;
+      {
+        Lock l;
+        capture = latestCamera;
+      }
+      row.camera = newCameraSample(capture, recordStart, now_ms, lastCamera);
       int idx = g_bbHead;
       g_bb[idx] = row;
       Lock l;
@@ -495,12 +512,13 @@ static void init_camera_core0() {
 static void vision_task(void* arg) {
   TickType_t wake = xTaskGetTickCount();
   int64_t t_fps = esp_timer_get_time();
-  uint32_t f_cnt = 0;
+  uint32_t f_cnt = 0, visionSeq = 0;
   while (true) {
     if (g_camOk) {
       camera_fb_t* fb = esp_camera_fb_get();
       if (fb && fb->len >= 160 * 120) {
         int64_t tv0 = esp_timer_get_time();
+        const uint32_t stamp = (uint32_t)(fb->timestamp.tv_sec * 1000ULL + fb->timestamp.tv_usec / 1000);
         memcpy(g_grayLatest, fb->buf, 160 * 120);
         esp_camera_fb_return(fb);
 
@@ -510,6 +528,18 @@ static void vision_task(void* arg) {
         g_visDy = g_vio.visDy;
         g_visConf = g_vio.visConf;
         g_visEdges = g_vio.visEdges;
+        // Do not export a cached shift if this frame had no usable reference.
+        const float score = fmaxf(0.0f, fminf(100.0f, g_vio.visConf));
+        BbCamera capture{++visionSeq,
+                         stamp,
+                         (int16_t)(score > 0 ? lrintf(g_vio.visDx * 100) : 0),
+                         (int16_t)(score > 0 ? lrintf(g_vio.visDy * 100) : 0),
+                         (uint16_t)lrintf(score * 10),
+                         (uint16_t)g_vio.visEdges};
+        {
+          Lock l;
+          latestCamera = capture;
+        }
         g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
         g_camFrames = g_camFrames + 1u;
         // Heartbeat LED blink: 2Hz steady when disarmed, 5Hz fast when armed!
@@ -638,7 +668,7 @@ static int telemetry(char* b, size_t len, bool full) {
   if (n <= 0 || (size_t)n + 2 > len) return -1;
   if (full) {
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v2.4-frame\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v2.5-link\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
@@ -689,7 +719,7 @@ static esp_err_t bb_get_handler(httpd_req_t* req) {
   char block[1400];
   size_t used = 0;
   for (int i = 0; i < cnt; i++) {
-    if (sizeof(block) - used < 384) {
+    if (sizeof(block) - used < 480) {
       if (httpd_resp_send_chunk(req, block, used) != ESP_OK) return ESP_FAIL;
       used = 0;
     }

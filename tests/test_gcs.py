@@ -361,7 +361,9 @@ class GroundStationTest(unittest.TestCase):
 
     def test_dropped_key_release_and_heartbeat(self):
         self.hover()
-        self.now += 0.39
+        self.now += 0.19
+        self.s.receive_udp(packet(ms=3190, seq=101, arm=1, hov=1, m=[500] * 4))
+        self.now += 0.20
         self.s.receive_udp(packet(ms=3300, seq=101, arm=1, hov=1, m=[500] * 4))
         self.assertTrue(self.s.next_packet().startswith("THR=0,0,0,1,0,45,"))
         self.s.snapshot("another-tab")

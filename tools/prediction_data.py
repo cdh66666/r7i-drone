@@ -24,6 +24,10 @@ HEADER = (
     "ms dtUs execUs pxMm pyMm altEst roll pitch vb thr yaw flowSeq tofSeq fdx fdy fq trustPct eff hov arm "
     "fault boot seq axMg ayMg azMg gxMdps gyMdps gzMdps m0 m1 m2 m3 imuAge flowAge tofAge rangeMm altCm"
 ).split()
+# Flight diagnostics are kept out of both model inputs and future labels.
+HEADER_V25 = HEADER + (
+    "cmdFrame cmdAgeMs batMv rollSp pitchSp refMm camSeq camMs visDx visDy visConf visEdges"
+).split()
 SENSORS = "axMg ayMg azMg gxMdps gyMdps gzMdps fdx fdy fq rangeMm vb".split()
 FLOW_AXES = [SENSORS.index(k) for k in ("fdx", "fdy")]
 UNITS = ["mg"] * 3 + ["mdps"] * 3 + ["count", "count", "quality", "mm", "mV"]
@@ -88,7 +92,8 @@ def segments(path, split, catalog, owners):
         raise ValueError(f"{path.name}: only verified airborne V2 CSV exports are accepted")
     raw = path.read_bytes()
     reader = csv.reader(io.StringIO(raw.decode("utf-8-sig")), strict=True)
-    if next(reader, None) != HEADER:
+    header = next(reader, None)
+    if header not in (HEADER, HEADER_V25):
         raise ValueError(f"{path.name}: expected the exact onboard V2 flight_log.h header")
     file_id = len(catalog)
     rejected = Counter()
@@ -100,7 +105,10 @@ def segments(path, split, catalog, owners):
     key = None
     for cells in reader:
         flight = None
-        row, reason = parse(cells)
+        if len(cells) != len(header):
+            row, reason = None, "column_count"
+        else:
+            row, reason = parse(cells[:len(HEADER)])
         if row is not None:
             flight = (row["boot"], row["seq"])
             if owners.setdefault(flight, file_id) != file_id:

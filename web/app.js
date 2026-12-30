@@ -14,6 +14,7 @@ let st = {},
   tab = "flight",
   seen = 0,
   session = null,
+  sessionBoot = null,
   arming = false,
   serial = 0,
   frame = 0,
@@ -68,9 +69,21 @@ const faultText = [
   "估计状态异常",
   "光流超时",
 ];
-const alive = () => st.online && clock() - seen < 360 && st.udpAgeMs < 350;
-const mine = () => session !== null && alive() && st.owner && st.arm === 1 && session === st.armSeq;
-const flying = () => mine() && st.hov === 1 && !land;
+const alive = () => st.online && Number.isFinite(st.udpAgeMs) && clock() - seen + st.udpAgeMs < 350;
+// A missing telemetry update is not a page exit. The station owns both deadlines.
+const owns = () =>
+  session !== null && st.owner && sessionBoot === st.boot && session === st.armSeq && st.arm === 1;
+const mine = () => owns() && alive() && !st.controlPaused;
+const flying = () => mine() && st.hov === 1 && !land && !st.requiresNeutral && !st.fault;
+function release(reason) {
+  resetLocal();
+  navigator.sendBeacon("/api/stop?unload=1&cid=" + cid + "&reason=" + reason);
+}
+function clearMotion() {
+  keys.clear();
+  turn.clear();
+  cancelHold();
+}
 const mayLaunch = () =>
   !document.hidden &&
   tab === "flight" &&
@@ -98,7 +111,7 @@ async function request(url, post = false, timeout = 1500) {
 }
 function resetLocal() {
   ++serial;
-  session = null;
+  session = sessionBoot = null;
   originYaw = null;
   arming = false;
   keys.clear();
@@ -161,6 +174,7 @@ async function takeOff(token) {
     )
       throw Error(confirm.hoverBlock || "未通过起飞复核");
     session = ack.armSeq;
+    sessionBoot = confirm.boot;
     originYaw = confirm.yaw;
     st = confirm;
     seen = clock();
@@ -169,25 +183,37 @@ async function takeOff(token) {
     await command();
   } catch (e) {
     if (serial !== id) return;
-    resetLocal();
-    navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
+    release("arm_cancelled");
     warn("本次起飞已取消 · " + e.message);
   }
 }
 const direction = (positive, negative) => Number(keys.has(positive)) - Number(keys.has(negative));
 async function command() {
   if (!mine()) return;
+  if (st.requiresNeutral && !land) {
+    if (
+      st.hov !== 1 ||
+      st.fault ||
+      !Number.isInteger(st.cmdAltCm) ||
+      st.cmdAltCm < 15 ||
+      st.cmdAltCm > 150
+    )
+      return;
+    clearMotion();
+    goal = st.cmdAltCm;
+  }
   const id = serial,
     seq = session;
   const q = new URLSearchParams({
     cid,
     seq,
     frame: ++frame,
+    recovery: st.recoveryId || 0,
     v: 0,
     h: land ? 2 : 1,
     a: goal,
-    r: land ? 0 : 60 * direction("d", "a"),
-    p: land ? 0 : 60 * direction("s", "w"),
+    r: !flying() ? 0 : 60 * direction("d", "a"),
+    p: !flying() ? 0 : 60 * direction("s", "w"),
     y: turn.tick(
       st.yaw,
       clock(),
@@ -316,8 +342,7 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", () => {
   if (session || arming) {
-    resetLocal();
-    navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
+    release("pagehide");
   }
 });
 function showCam(yes) {
@@ -517,16 +542,21 @@ async function poll() {
     if (ticket === serial && !(wasArming && !arming)) {
       if (st.boot !== d.boot || !d.online || d.ms < st.ms) live = [];
       if (d.arm === 1 && tab === "history") select("flight");
+      const missed = !alive() || st.recoveryId !== d.recoveryId;
+      const firstNeutral = !st.requiresNeutral || st.controlPaused || missed;
       st = d;
       seen = clock();
-      if (session !== null && !mine()) {
-        resetLocal();
-        navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
-      }
-      if (mine() && st.hov === 2) {
-        land = true;
-        keys.clear();
-        turn.clear();
+      if (session !== null) {
+        if (!owns()) {
+          // Revoked or from another boot. Never release a successor's lease.
+          resetLocal();
+        } else if (st.hov === 2 || st.cmdHover === 2) {
+          land = true;
+          clearMotion();
+        } else if (missed || !alive() || st.controlPaused || st.requiresNeutral || st.fault) {
+          clearMotion();
+          if (mine() && st.requiresNeutral && firstNeutral) command();
+        }
       }
       if (d.online && Number.isFinite(d.altEst)) {
         live.push({ ...d, at: seen });
@@ -534,9 +564,9 @@ async function poll() {
       }
     }
   } catch {
-    if (clock() - seen > 360) {
-      if (session || arming) navigator.sendBeacon("/api/stop?unload=1&cid=" + cid);
-      resetLocal();
+    if (clock() - seen >= 350) clearMotion();
+    if (clock() - seen >= 500) {
+      if (session || arming) release("ui_timeout");
       st.online = false;
       live = [];
     }
@@ -575,13 +605,15 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v2.4-frame"
-            ? "实机 · V2.4"
-            : st.ver === "r7i-hover-v2.3-vbat"
-              ? "实机 · V2.3"
-              : st.ver === "r7i-hover-v2.2-yaw-tof"
-                ? "实机 · V2.2"
-                : "实机 · V2"
+          ? st.ver === "r7i-hover-v2.5-link"
+            ? "实机 · V2.5"
+            : st.ver === "r7i-hover-v2.4-frame"
+              ? "实机 · V2.4"
+              : st.ver === "r7i-hover-v2.3-vbat"
+                ? "实机 · V2.3"
+                : st.ver === "r7i-hover-v2.2-yaw-tof"
+                  ? "实机 · V2.2"
+                  : "实机 · V2"
           : "实机 · 旧版"
         : "未连接",
   );
@@ -612,7 +644,9 @@ function render() {
   const msg =
     (clock() < until ? notice : "") ||
     st.logError ||
-    (ok && st.fault ? faultText[st.fault] : "") ||
+    (ok && st.fault ? faultText[st.fault] + (st.arm === 0 ? " · 已锁定，请先查看本次复盘" : "") : "") ||
+    (session && (st.controlPaused || !ok) ? "遥测延迟，方向已清零，等待机端反馈" : "") ||
+    (session && st.requiresNeutral ? "通信恢复，等待机端确认归中" : "") ||
     st.failsafe ||
     (st.stopConfirmed === false ? "急停尚未确认" : "") ||
     (driftRisk ? "V2.3 实飞曾出现横漂，请勿再次起飞。请先查看复盘和光流方向。" : "");
@@ -640,6 +674,20 @@ function render() {
           : "未连接",
   );
   text("goal", goal + " cm");
+  text(
+    "radioHealth",
+    !ok
+      ? "等待遥测"
+      : sim
+        ? "模拟台未接入实机无线链路"
+        : !st.linkState
+          ? "旧版地面站运行中 · V2.5 链路修复未生效"
+          : (st.linkBlock || (st.linkReady ? "无线链路检查通过" : "正在检查链路")) +
+            " · 连续 " +
+            fmt(st.linkStableMs / 1000, 1, " s") +
+            " · 合并或跳过 " +
+            fmt(st.linkDropPct, 1, "%"),
+  );
   $("launch").disabled = !mayLaunch();
   $("land").disabled = !on || land;
   text(

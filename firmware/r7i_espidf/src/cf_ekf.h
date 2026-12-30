@@ -80,6 +80,11 @@ class CfEkfController {
 
   // DRDY-paced IMU prediction on Core 1.
   void predictImu(float ax_g, float ay_g, float az_g, float gx_rps, float gy_rps, float gz_rps, float dt) {
+    // An impact is only corroborating evidence. Never remove power on an
+    // accelerometer spike or a single close range sample alone.
+    if (land_closed_ && tof_age_ <= .085f && tof_prev_z_ > 0 && tof_prev_z_ <= .020f &&
+        s.pz <= .065f && az_g >= 1.6f)
+      contact_impulse_s_ = .060f;
     // Continuous 3-axis online gyro bias adaptation (zero hard switches! smooth stillness weight w_still in
     // (0,1])
     float g_norm2 = gx_rps * gx_rps + gy_rps * gy_rps + gz_rps * gz_rps;
@@ -284,6 +289,11 @@ class CfEkfController {
     // Touchdown must be observed across distinct fresh range exposures.
     // A single near-floor return held for many controller ticks is insufficient.
     if (land_closed_) {
+      // Count distinct sensor exposures, not controller iterations. The
+      // first close reading must be collected after entering descent.
+      const bool close = z_meas > 0.0f && z_meas <= .020f && s.pz <= .065f;
+      close_pair_ = close && close_prev_ && dt_s >= .008f && dt_s <= .085f;
+      close_prev_ = close;
       const bool near = previous_z > 0.0f && previous_z <= 0.045f && z_meas > 0.0f && z_meas <= 0.045f &&
                         s.pz <= 0.09f && fabsf(tof_vz_) <= 0.2f && dt_s <= 0.085f;
       land_touch_s_ = near ? land_touch_s_ + dt_s : 0.0f;
@@ -326,6 +336,9 @@ class CfEkfController {
     last_eff_thr_ = last_collective_ = 0.0f;
     land_active_ = false;
     land_closed_ = false;
+    contact_runout_ = close_pair_ = close_prev_ = false;
+    contact_impulse_s_ = land_entry_delta_ = land_entry_climb_ = 0.0f;
+    for (int& value : last_motor_) value = 0;
     land_start_thr_ = land_t_ = land_touch_s_ = 0.0f;
     land_start_z_ = 0.0f;
     ramp_duration_ = 2.0f;
@@ -370,7 +383,31 @@ class CfEkfController {
       land_start_thr_ = last_collective_;
       land_closed_ = hover_prev_ && takeoff_ramp_ >= 1.0f && tof_initialized_ && land_start_z_ > 0.045f;
       land_t_ = land_touch_s_ = 0.0f;
-      if (!land_closed_) beginRampDown(2.0f);
+      if (land_closed_) {
+        // Mid-climb the altitude P term can still support a substantial
+        // fraction of the weight. Removing it in one tick caused a 68/1000
+        // step on the 138 mm V2.4 log. Recover only the near-steady portion
+        // above one descent-rate damping allowance, never the full demand.
+        const float prior = land_start_thr_ / vbat_comp_;
+        const float vz = clampf(tof_vz_, -2.0f, 2.0f);
+        const float kd0 = clampf(.20f * hover_thr_est_, 90.0f, 120.0f);
+        const float error = clampf(alt_ref_m_ - s.pz, 0.0f, .60f);
+        const float proportional = 220.0f * error;
+        const float missing = clampf(prior - hover_thr_est_ + kd0 * vz, 0.0f, proportional);
+        const float moving = vz / (.5f * descent_rate_);
+        const float airborne = clampf((s.pz - .080f) / .030f, 0.0f, 1.0f);
+        const float restore = airborne * fmaxf(0.0f, missing - kd0 * descent_rate_) / (1.0f + moving * moving);
+        hover_thr_est_ = fminf(680.0f, hover_thr_est_ + restore);
+        const float kd1 = clampf(.20f * hover_thr_est_, 90.0f, 120.0f);
+        // Use the same 15–65 mm tracking blend as the climb controller.
+        // Near the target the original transition is already within the
+        // measurement noise band; do not carry quantisation into descent.
+        const float tracking = clampf((error - .015f) / .050f, 0.0f, 1.0f);
+        land_entry_delta_ = tracking * (prior - (hover_thr_est_ - kd1 * vz));
+        land_entry_climb_ = tracking * clampf(vz, 0.0f, .60f);
+      } else {
+        beginRampDown(2.0f);
+      }
     }
     const bool use_pos_hold = land_active_ ? land_closed_ : hover_mode == 1;
     float eff_thr_pm = base_thr_pm;
@@ -386,15 +423,32 @@ class CfEkfController {
       if (land_closed_) {
         // Legacy v12.19 used a 220 mm/s descent reference. Keep the current
         // altitude gains, continue damping lateral motion and bound authority.
-        constexpr float rate = 0.22f;
-        alt_ref_m_ = fmaxf(0.0f, land_start_z_ - rate * land_t_);
+        // A climb interrupted before settling still carries upward momentum.
+        // Brake against the entry height before advancing the downward
+        // reference. This never raises the target or extends the time limit.
+        constexpr float braking_accel = 1.0f;  // m/s^2, reference scheduling only
+        const float brake_time = land_entry_climb_ / braking_accel;
+        const float descent_s = fmaxf(0.0f, land_t_ - brake_time);
+        alt_ref_m_ = fmaxf(0.0f, land_start_z_ - descent_rate_ * descent_s);
         const float err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.0f);
         hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * err * dt, 260.0f, 680.0f);
-        eff_thr_pm = clampf(hover_thr_est_ + 220.0f * err - kd * clampf(tof_vz_, -2.0f, 2.0f), 0.0f,
+        // Transfer over at most two range-filter time constants. Release
+        // the residual sooner when rising fast, with the same speed scale as
+        // the trim correction above. Never exceed the last applied collective.
+        const float fade = (1.0f + land_entry_climb_ / (.5f * descent_rate_)) / .120f;
+        const float handover = clampf(1.0f - (land_t_ - dt) * fade, 0.0f, 1.0f);
+        const float vz = clampf(tof_vz_, -2.0f, 2.0f);
+        const float climbing = clampf(land_entry_climb_ / descent_rate_, 0.0f, 1.0f);
+        const float brake = climbing * (1.0f - handover) * fmaxf(0.0f, vz);
+        const float descent = hover_thr_est_ + 220.0f * err - kd * (vz + brake);
+        eff_thr_pm = clampf(descent + handover * land_entry_delta_, 0.0f,
                             fminf(820.0f, land_start_thr_ / vbat_comp_));
-        if (land_touch_s_ >= 0.12f)
-          beginRampDown(0.15f);
-        else if (land_t_ >= land_start_z_ / rate + 1.0f)
+        const bool contact = close_pair_ && tof_age_ <= .085f && contact_impulse_s_ > 0.0f;
+        contact_impulse_s_ = fmaxf(0.0f, contact_impulse_s_ - dt);
+        if (contact || land_touch_s_ >= 0.12f) {
+          contact_runout_ = true;
+          beginRampDown(contact ? .060f : .150f);
+        } else if (land_t_ >= land_start_z_ / descent_rate_ + 1.0f)
           beginRampDown(2.0f);
       }
       if (!land_closed_) {
@@ -580,6 +634,10 @@ class CfEkfController {
     int total = 0;
     for (int i = 0; i < 4; ++i) {
       out[i] = (int)clampf(thr + scale * delta[i], 0.0f, 980.0f);
+      // After corroborated contact, do not turn a rebound or a gyro D spike
+      // into new thrust on any motor. Airborne fallback retains attitude PID.
+      if (contact_runout_) out[i] = (int)fminf(thr, (float)last_motor_[i]);
+      last_motor_[i] = out[i];
       total += out[i];
     }
     last_collective_ = 0.25f * total;
@@ -598,6 +656,10 @@ class CfEkfController {
   }
   float land_start_z_ = 0.0f, land_touch_s_ = 0.0f, ramp_duration_ = 2.0f;
   float last_collective_ = 0.0f;
+  static constexpr float descent_rate_ = .22f;
+  int last_motor_[4] = {};
+  float land_entry_delta_ = 0.0f, land_entry_climb_ = 0.0f, contact_impulse_s_ = 0.0f;
+  bool contact_runout_ = false, close_pair_ = false, close_prev_ = false;
   bool land_closed_ = false;
   float tof_age_ = 1.0f;
   float heading_x_ = 1.0f, heading_y_ = 0.0f;

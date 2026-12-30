@@ -343,6 +343,11 @@ p {
   font-size: 13px;
   margin: 10px 0;
 }
+#radioHealth {
+  font-size: 12px;
+  margin: 0 0 10px;
+  color: var(--sub);
+}
 #check {
   min-height: 21px;
   color: var(--amber);

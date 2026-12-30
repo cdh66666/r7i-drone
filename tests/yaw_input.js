@@ -58,7 +58,7 @@ const script = fs.readFileSync(require.resolve("../web/app.js"), "utf8");
 vm.runInContext(script, page, { filename: "web/app.js" });
 const run = (s) => vm.runInContext(s, page);
 run(
-  "render = () => {}; session = 101; st = {online:true, owner:true, arm:1, armSeq:101, hov:1, udpAgeMs:2, imuAge:1, yaw:0}; seen=clock()",
+  "render = () => {}; session = 101; sessionBoot = 42; st = {boot:42,online:true, owner:true, arm:1, armSeq:101, hov:1, udpAgeMs:2, imuAge:1, yaw:0}; seen=clock()",
 );
 assert.ok(run("turn instanceof TurnInput"));
 
@@ -163,4 +163,99 @@ run("command()");
 sample("landing", 0, 2);
 pressKey("Space", " ");
 sample("stop", 0, 0);
-process.stdout.write(JSON.stringify(scenarios));
+// Keep telemetry recovery separate from yaw_chain.py's healthy radio sequence.
+async function checkGaps() {
+  const beacons = [];
+  page.navigator = {
+    sendBeacon(url) {
+      beacons.push(url);
+    },
+  };
+  let state;
+  page.fetch = async (url, { method }) => {
+    if (method === "POST") posts.push(new URL(url, "http://localhost"));
+    if (!state) throw new Error("No local connection");
+    return { ok: true, json: async () => (method === "GET" ? state : { ok: 1 }) };
+  };
+  const healthy = {
+    boot: 42,
+    armSeq: 101,
+    seq: 101,
+    owner: true,
+    arm: 1,
+    hov: 1,
+    cmdHover: 1,
+    online: true,
+    yaw: 0,
+    udpAgeMs: 12,
+    recoveryId: 0,
+    imuAge: 1,
+    cmdAltCm: 45,
+    altEst: 138,
+    ms: 1855924,
+  };
+  async function poll(d) {
+    state = d;
+    await run("poll()");
+  }
+  async function begin() {
+    await poll(healthy);
+    run("session=101; sessionBoot=42; goal=55; land=false;");
+    pressKey("KeyQ", "q");
+    pressKey("KeyW", "w");
+    assert.ok(run("keys.size===2"));
+    posts = [];
+  }
+  await begin();
+  now += 349;
+  await poll({ ...healthy, udpAgeMs: 424, controlPaused: true, requiresNeutral: true, recoveryId: 1 });
+  pressKey("KeyA", "a");
+  run("command()");
+  assert.equal(beacons.length, 0);
+  assert.equal(posts.length, 0);
+  assert.ok(run("session===101 && keys.size===0 && turn.rate===0 && !flying()"));
+  now += 73;
+  const restored = { ...healthy, ms: 1856332, requiresNeutral: true, recoveryId: 1 };
+  await poll(restored);
+  assert.equal(posts.length, 1);
+  const neutral = posts[0].searchParams;
+  for (const key of ["v", "r", "p", "y"]) assert.equal(neutral.get(key), "0");
+  assert.equal(neutral.get("recovery"), "1");
+  assert.equal(neutral.get("a"), "45");
+  assert.equal(neutral.get("h"), "1");
+  pressKey("KeyD", "d");
+  assert.equal(posts.length, 1);
+  await poll({ ...restored, requiresNeutral: false });
+  assert.ok(run("flying() && keys.size===0"));
+  await poll({ ...restored, requiresNeutral: false, hov: 2, fault: 1 });
+  run("command()");
+  assert.equal(posts.at(-1).searchParams.get("h"), "2");
+  await poll({ ...healthy, owner: false });
+  assert.ok(run("session===null"));
+  assert.equal(beacons.length, 0);
+  await begin();
+  await poll({ ...healthy, boot: 51 });
+  assert.ok(run("session===null && keys.size===0"));
+  await begin();
+  await poll({ ...healthy, armSeq: 102 });
+  assert.ok(run("session===null"));
+  await begin();
+  listeners.pagehide();
+  assert.match(beacons.pop(), /reason=pagehide$/);
+  assert.ok(run("session===null"));
+  await begin();
+  now += 385;
+  await poll(null);
+  assert.equal(beacons.length, 0);
+  assert.ok(run("keys.size===0 && !mine()"));
+  now += 120;
+  await poll(null);
+  assert.match(beacons.pop(), /reason=ui_timeout$/);
+  assert.ok(run("session===null"));
+}
+checkGaps()
+  .then(() => process.stdout.write(JSON.stringify(scenarios)))
+  .catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  });

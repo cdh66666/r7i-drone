@@ -64,6 +64,20 @@ class PredictionDataTests(unittest.TestCase):
             self.assertEqual(pairs["validation_origin"].tolist(), [[1, 82, 1, 2]])
             self.assertTrue(pairs["train_target_valid"].all())
 
+    def test_v25_diagnostics_do_not_change_the_input_contract(self):
+        data = rows(35)
+        expected = self.build(data)
+        data[8].update(camSeq=3, camMs=5100, visDx=-1.25, visDy=0, visConf=76.2, visEdges=503)
+        path = self.csv("extended.csv", data, pd.HEADER_V25)
+        got = pd.build([path], [self.valid])
+        for key in ("train_x", "train_y", "train_target_valid"):
+            np.testing.assert_array_equal(expected[key], got[key])
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        lines[7] = lines[7].rsplit(",", 1)[0]
+        path.write_text("\n".join(lines), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "no continuous"):
+            pd.build([path], [self.valid])
+
     def test_future_never_enters_context(self):
         data = rows(35)
         original = self.build(data)
