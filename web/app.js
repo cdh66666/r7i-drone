@@ -565,14 +565,16 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v2.2-yaw-tof"
-            ? "实机 · V2.2"
-            : "实机 · V2"
+          ? st.ver === "r7i-hover-v2.3-vbat"
+            ? "实机 · V2.3"
+            : st.ver === "r7i-hover-v2.2-yaw-tof"
+              ? "实机 · V2.2"
+              : "实机 · V2"
           : "实机 · 旧版"
         : "未连接",
   );
   text("link", replay ? "记录电压" : ok ? fmt(st.rttMs, 1, " ms") : "链路中断");
-  text("volts", replay ? fmt(d.vb / 1000, 2, " V") : ok ? fmt(st.vb / 1000, 2, " V") : "— V");
+  text("volts", replay ? fmt(d.vb / 1000, 2, " V") : ok ? fmt(st.vb / 1000, 3, " V") : "— V");
   const status = !ok
     ? "状态未知"
     : st.hov === 2
@@ -638,9 +640,9 @@ function render() {
         ? "正在降落，仅保留急停"
         : on
           ? "目标 " + goal + " cm · 机端 " + fmt(st.altCm, 0, " cm")
-          : st.armBlock === "电池电压超出新起飞范围"
-            ? "禁止起飞 · 电压须在 3.45–4.23 V，当前 " + fmt(st.batMv / 1000, 3, " V")
-            : st.armBlock || "请确认场地净空，再长按起飞。起飞目标 45 cm。",
+          : st.armBlock
+            ? "禁止起飞 · " + st.armBlock
+            : "请确认已断开外接供电、场地净空。起飞目标 45 cm。",
   );
   $("down").disabled = !flying() || st.altEst < 110 || goal <= 15;
   $("up").disabled = !flying() || st.altEst < 110 || goal >= 150;

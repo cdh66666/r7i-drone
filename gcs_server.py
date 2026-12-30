@@ -30,6 +30,7 @@ WEB = ROOT / "web"
 GCS_PORT = int(os.getenv("R7I_GCS_PORT", "8090"))
 DRONE_IP = str(ipaddress.IPv4Address(os.getenv("R7I_DRONE_IP", "192.168.4.1")))
 UI_TIMEOUT_S, DRONE_TIMEOUT_S, STICK_TIMEOUT_S = 0.5, 1.0, 0.35
+START_ABOVE_MV, START_MAX_MV = 3000, 4230
 UINT32 = 2**32 - 1
 INT32_MAX = 2**31 - 1  # flight_guard.h uses strtol on the ESP32
 CONTROL_KEYS = ("v", "r", "p", "h", "y", "a")
@@ -196,8 +197,27 @@ class Station:
             return "等待有效光流数据"
         if max(abs(d["roll"]), abs(d["pitch"])) >= 15:
             return "请水平放置飞机"
-        if not 3450 <= d["vb"] <= 4230 or not 3450 <= d.get("batMv", d["vb"]) <= 4230:
-            return "电池电压超出新起飞范围"
+        # Never relax the station bounds on the strength of a radio packet.
+        # Older v2 boards did not advertise their different pre-arm gate.
+        battery = d.get("batMv", d["vb"])
+        if not number(battery) or not number(d["vb"]):
+            return "等待有效电池读数"
+        if not all(START_ABOVE_MV < mv <= START_MAX_MV for mv in (battery, d["vb"])):
+            return (
+                f"电压须大于 {START_ABOVE_MV / 1000:.2f} V 且不超过 {START_MAX_MV / 1000:.2f} V"
+                f" · 即时 {battery / 1000:.3f} V，滤波 {d['vb'] / 1000:.3f} V"
+            )
+        if ("armAboveMv" in d or "armMaxMv" in d) and (d.get("armAboveMv"), d.get("armMaxMv")) != (
+            START_ABOVE_MV,
+            START_MAX_MV,
+        ):
+            return "机端电压门槛与地面站不一致"
+        if (
+            "armAboveMv" not in d
+            and self.extra.get("ver", "").startswith(("r7i-hover-v2.1-", "r7i-hover-v2.2-"))
+            and min(battery, d["vb"]) < 3450
+        ):
+            return "旧固件仍会拒绝本次电压，请先更新机端"
         return ""
 
     def arm_block(self):
@@ -881,6 +901,24 @@ def make_server(port, station):
     return server
 
 
+def start_when_connected(station):
+    # Serve the local UI while the aircraft is powered off. Do not switch
+    # Wi-Fi, flash anything, or create a motion lease on connection.
+    import subprocess
+    from air_link import AirLink
+
+    target = AirLink(DRONE_IP)
+    while True:
+        try:
+            if target.check():
+                break
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(2)
+    for worker in (radio_loop, telemetry_loop, video_loop):
+        threading.Thread(target=worker, args=(station,), daemon=True).start()
+
+
 def main():
     from recorder import Recorder
 
@@ -888,8 +926,7 @@ def main():
     # Bind first. A duplicate invocation must never start a second radio loop.
     with make_server(GCS_PORT, station) as server:
         threading.Thread(target=station.writer, daemon=True).start()
-        for worker in (radio_loop, telemetry_loop, video_loop):
-            threading.Thread(target=worker, args=(station,), daemon=True).start()
+        threading.Thread(target=start_when_connected, args=(station,), daemon=True).start()
         print(f"R7i station http://127.0.0.1:{GCS_PORT}/", flush=True)
         try:
             server.serve_forever()

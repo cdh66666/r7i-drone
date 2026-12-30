@@ -618,19 +618,21 @@ static int telemetry(char* b, size_t len, bool full) {
       "\"fdx\":%d,\"fdy\":%d,\"fq\":%d,\"trust\":%.3f,\"px\":%.4f,\"py\":%.4f,"
       "\"vx\":%.3f,\"vy\":%.3f,\"vz\":%.3f,\"altEst\":%d,\"roll\":%.2f,\"pitch\":%.2f,"
       "\"yaw\":%.2f,\"yawIn\":%d,\"yawRate\":%d,\"vb\":%d,\"eff\":%d,\"m\":[%d,%d,%d,%d],"
-      "\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"exMax\":%lu,\"drive\":%d,\"bbOk\":%d,\"refMm\":%d,\"batMv\":%d",
+      "\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"exMax\":%lu,\"drive\":%d,\"bbOk\":%d,\"refMm\":%d,\"batMv\":%d,"
+      "\"armAboveMv\":%d,\"armMaxMv\":%d",
       (unsigned long)c.boot, (unsigned long)t.ms, (unsigned long)c.seq, (unsigned long)c.cmd.frame, c.armed,
       c.cmd.thrust, c.cmd.mode, c.cmd.cm, (int)c.fault, (double)g_imuHz, (unsigned long)h.imuAge,
       (unsigned long)h.tofAge, (unsigned long)h.flowAge, (unsigned long)f.flowSeq, (unsigned long)f.tofSeq,
       f.status, (double)g_flowHz, (double)g_tofHz, f.dx, f.dy, f.fq, (double)t.trust, (double)s.px,
       (double)s.py, (double)s.vx, (double)s.vy, (double)s.vz, (int)lrintf(s.pz * 1000), s.roll * 57.29578,
-      s.pitch * 57.29578, s.yaw * 57.29578, t.yawIn, t.yawRate, (int)(s.vbat_filt * 1000), (int)t.eff, t.m[0],
-      t.m[1], t.m[2], t.m[3], (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
-      (unsigned long)g_execMaxUs, h.drive, g_bb != nullptr, (int)(t.ref * 1000), (int)(h.battery * 1000));
+      s.pitch * 57.29578, s.yaw * 57.29578, t.yawIn, t.yawRate, flight::milliVolts(s.vbat_filt), (int)t.eff,
+      t.m[0], t.m[1], t.m[2], t.m[3], (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
+      (unsigned long)g_execMaxUs, h.drive, g_bb != nullptr, (int)(t.ref * 1000),
+      flight::milliVolts(h.battery), flight::kStartAboveMv, flight::kStartMaxMv);
   if (n <= 0 || (size_t)n + 2 > len) return -1;
   if (full) {
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v2.2-yaw-tof\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v2.3-vbat\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

@@ -7,9 +7,22 @@
     }                                                \
   } while (0)
 #include <stdio.h>
+#include <initializer_list>
 using namespace flight;
 int main() {
   Health h = {1, 35, 12, 0, 0, 0.01f, 3.74f, true};
+  for (int mv : {0, 2999, 3000, 3001, 3110, 3412, 3449, 3450, 4230, 4231}) {
+    Health test = h;
+    test.battery = mv / 1000.f;
+    Guard isolated;
+    isolated.boot = 5;
+    CHECK(isolated.arm(5, 1, 3000, test) == (mv > 3000 && mv <= 4230));
+    if (isolated.armed) {
+      test.battery = 2.99f;
+      isolated.check(3010, test);
+      CHECK(isolated.armed);  // A preflight check must not act as a midair cut.
+    }
+  }
   LiftWatch lift;
   CHECK(lift.acceptRange(0.0f));
   lift.observe(1000, .3f, .09f);

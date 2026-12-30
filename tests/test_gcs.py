@@ -80,10 +80,46 @@ class GroundStationTest(unittest.TestCase):
         self.s.receive_udp(packet(ms=3003, seq=101, arm=1, hov=1, m=[510] * 4, altEst=210))
 
     def test_frame_battery_and_blackbox_preflight(self):
-        for field in ({"bbOk": 0}, {"batMv": 3110}, {"altEst": 60}, {"altEst": 90}):
+        for field in ({"bbOk": 0}, {"batMv": 3000}, {"altEst": 60}, {"altEst": 90}):
             station = g.Station(self.transport, self.rec, clock=lambda: self.now)
             station.receive_udp(packet(**field))
             self.assertFalse(station.snapshot()["canArm"])
+
+    def test_waits_for_registered_aircraft_before_starting_radio(self):
+        self.s = g.Station(self.transport, self.rec, clock=lambda: self.now)
+        with (
+            patch("air_link.AirLink") as target,
+            patch.object(g.threading, "Thread") as worker,
+            patch.object(g.time, "sleep") as pause,
+        ):
+            target.return_value.check.side_effect = [None, OSError(), "192.168.4.2"]
+            pause.side_effect = lambda seconds: worker.assert_not_called()
+            g.start_when_connected(self.s)
+            self.assertEqual(pause.call_count, 2)
+            self.assertEqual(
+                [a.kwargs["target"] for a in worker.call_args_list],
+                [g.radio_loop, g.telemetry_loop, g.video_loop],
+            )
+            self.assertFalse(self.s.snapshot()["canArm"])
+            self.assertIsNone(self.s.controller)
+
+    def test_start_voltage_window(self):
+        for mv in (0, 2999, 3000, 3001, 3110, 3412, 3449, 3450, 4230, 4231):
+            for field in ("vb", "batMv"):
+                with self.subTest(mv=mv, field=field):
+                    station = g.Station(self.transport, self.rec, clock=lambda: self.now)
+                    station.receive_udp(packet(armAboveMv=3000, armMaxMv=4230, **{field: mv}))
+                    self.assertEqual(station.snapshot()["canArm"], 3000 < mv <= 4230)
+        self.transport.post.assert_not_called()
+
+    def test_legacy_board_or_incompatible_threshold(self):
+        self.s.receive_http({"ver": "r7i-hover-v2.2-yaw-tof"})
+        self.s.receive_udp(packet(ms=3010, batMv=3412))
+        self.assertFalse(self.s.snapshot()["canArm"])
+        self.s.receive_udp(packet(ms=3020, batMv=3412, armAboveMv=2990, armMaxMv=4230))
+        self.assertFalse(self.s.snapshot()["canArm"])
+        self.s.receive_udp(packet(ms=3030, batMv=3412, armAboveMv=3000, armMaxMv=4230))
+        self.assertTrue(self.s.snapshot()["canArm"])
 
     def test_preflight(self):
         self.assertTrue(self.s.snapshot()["canArm"])  # fq=0 on the ground is normal
@@ -100,7 +136,7 @@ class GroundStationTest(unittest.TestCase):
             altEst=100,
             fault=1,
             drive=0,
-            vb=3449,
+            vb=3000,
             imuHz=0,
             tofSeq=0,
             flowSeq=0,

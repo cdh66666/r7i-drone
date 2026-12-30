@@ -5,15 +5,23 @@
 #include <math.h>
 
 namespace flight {
+// Pre-arm only. Match the station's whole-millivolt telemetry resolution.
+constexpr int kStartAboveMv = 3000;
+constexpr int kStartMaxMv = 4230;
+inline int milliVolts(float volts) {
+  return isfinite(volts) && volts > 0 && volts < 10.0f ? (int)lrintf(volts * 1000.0f) : 0;
+}
+
 enum Fault { NONE, LINK, TILT, IMU, RANGE, DRIVE, INVALID_STATE, FLOW };
 struct Health {
   uint32_t imuAge = UINT32_MAX, tofAge = UINT32_MAX, flowAge = UINT32_MAX;
   float roll = 0, pitch = 0, height = 0, battery = 0;
   bool drive = false;
   bool ready() const {
+    const int mv = milliVolts(battery);
     return drive && imuAge <= 15 && tofAge <= 150 && flowAge <= 120 && fabsf(roll) < 0.2617994f &&
-           fabsf(pitch) < 0.2617994f && height >= 0 && height < 0.060f && battery >= 3.45f &&
-           battery <= 4.23f;
+           fabsf(pitch) < 0.2617994f && height >= 0 && height < 0.060f && mv > kStartAboveMv &&
+           mv <= kStartMaxMv;
   }
 };
 

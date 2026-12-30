@@ -100,10 +100,17 @@ Result run(float lag, float exponent, float hover, int rate) {
 
 int main() {
   // ToF delay in ms, near-ground thrust gain, supply, load sag, noise in mm.
+#ifdef R7I_LOW_VOLTAGE_STUDY
+  // Sensitivity only. The model lacks measured cell impedance or an ESC brownout model.
+  constexpr float trials[][5] = {{20, 0, 3.001f, .06f, 0}, {20, 0, 3.001f, .12f, 0}, {20, 0, 3.20f, .06f, 0},
+                                 {20, 0, 3.20f, .12f, 0},  {20, 0, 3.41f, .06f, 0},  {20, 0, 3.41f, .12f, 0},
+                                 {20, 0, 3.45f, .06f, 0},  {20, 0, 3.45f, .12f, 0}};
+#else
   constexpr float trials[][5] = {
       {20, 0, 3.7f, 0, 0},        {40, 0, 3.7f, 0, 0},     {0, .08f, 3.7f, 0, 0},
       {20, .08f, 3.7f, 0, 0},     {40, .08f, 3.7f, 0, 0},  {20, .08f, 3.5f, .06f, 0},
       {20, .08f, 4.15f, .06f, 0}, {20, 0, 3.5f, .06f, 10}, {40, .08f, 3.5f, .12f, 0}};
+#endif
   puts(
       "delay_ms,ground_gain,voltage,sag,noise_mm,lag_ms,power,hover_pm,tof_hz,timeout,lift_s,peak_m,climb_"
       "mps,late_min_m,late_max_m,late_rmse_m,touchdown_mps,cut_m,land_s");
@@ -129,7 +136,7 @@ int main() {
             // Structural failures only. A timeout or overshoot is reported,
             // never interpreted as flight approval or masked by the aggregate.
             if (r.invalid || (!r.timeout && (r.landing_time <= 0 || r.rms < 0))) ++bad;
-            printf("%.0f,%.2f,%.2f,%.2f,%.0f,", trial[0], geBoost, voltage, sag, noise);
+            printf("%.0f,%.2f,%.3f,%.2f,%.0f,", trial[0], geBoost, voltage, sag, noise);
             printf("%d,%.0f,%d,%d,%d,%.4f,%.5f,%.5f,", ms, n, eq, tof, int(r.timeout), r.lift, r.peak,
                    r.max_climb);
             if (r.timeout)
