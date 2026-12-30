@@ -258,6 +258,7 @@ class GroundStationTest(unittest.TestCase):
             (valid, ("127.0.0.2", 14551)),
             (valid, (g.DRONE_IP, 14552)),
             (old, (g.DRONE_IP, 14551)),
+            BlockingIOError(),  # end of one receive batch
             StopIteration(),
         ]
         with patch.object(g.socket, "socket") as socket_ctor, patch.object(g.time, "sleep"):

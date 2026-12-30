@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>R7i · 12 月 30 日试飞复盘</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      main,
+      .bar {
+        max-width: 1020px;
+      }
+      .bar a,
+      a {
+        color: var(--sea);
+        text-decoration: none;
+      }
+      #intro {
+        margin: 22px 0 16px;
+      }
+      h2 {
+        font-size: clamp(19px, 3.5vw, 27px);
+        line-height: 1.3;
+        margin-bottom: 6px;
+      }
+      p {
+        line-height: 1.75;
+        font-size: 14px;
+      }
+      .line {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .line button { flex-shrink:0; white-space:nowrap; }
+      .line span {
+        white-space: nowrap;
+      }
+      .panel {
+        padding: 15px 20px;
+        margin: 13px 0;
+      }
+      #chartBox {
+        display: block;
+        cursor: crosshair;
+        height: auto;
+        width: 100%;
+        touch-action: none;
+      }
+      #tabs {
+        display: flex;
+        gap: 6px;
+        margin-top: 20px;
+      }
+      #tabs button {
+        flex: 1;
+      }
+      button.picked {
+        background: #194844;
+        border-color: #5ddac3;
+      }
+      .markers {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 10px;
+        margin: 8px 0;
+      }
+      .markers button {
+        font-weight: 400;
+        text-align: left;
+        padding: 10px;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      .markers b {
+        display: block;
+        color: var(--amber);
+        font-size: 16px;
+      }
+      .numbers {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 12px;
+        color: var(--sub);
+        font-size: 12px;
+      }
+      .numbers strong {
+        display: block;
+        color: white;
+        font:
+          600 21px/1.6 Consolas,
+          monospace;
+      }
+      #cursor {
+        color: var(--sea);
+        font: 600 17px Consolas;
+        width: 86px;
+      }
+      #note {
+        border-left: 3px solid var(--amber);
+        padding: 0 0 0 12px;
+        margin: 22px 0;
+      }
+      small {
+        font-size: 12px;
+        color: var(--sub);
+      }
+      footer {
+        margin: 16px 0 28px;
+        display: flex;
+        gap: 23px;
+        flex-wrap: wrap;
+      }
+      @media (max-width: 640px) {
+        .numbers,
+        .markers {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        .panel {
+          padding: 12px;
+        }
+        .bar h1 span {
+          display: inline;
+          font-size: 14px;
+        }
+        #tabs button {
+          font-size: 13px;
+          padding: 8px 4px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <h1>R7i <span>试飞复盘</span></h1>
+        <b id="env">V2.3 · 只读</b><span class="spacer"></span><a href="/axes.html">分轴检查 ↗</a>
+      </div>
+    </header>
+    <main>
+      <div id="tabs">
+        <button id="one">14:02:55　第一趟 · 受约束</button
+        ><button id="two">14:03:12　第二趟 · 左飘</button>
+      </div>
+      <div id="intro">
+        <h2 id="title">读取试飞记录</h2>
+        <p id="reason"></p>
+      </div>
+      <section class="panel">
+        <div class="numbers" id="values"></div>
+        <canvas id="chartBox" aria-label="共享时间轴的估计高度、光流位移及电机平均指令"></canvas>
+        <div class="line">
+          <button id="play">播放</button
+          ><input id="slider" type="range" min="0" value="0" aria-label="拖动查看指定时刻" /><span
+            id="cursor"
+          ></span>
+        </div>
+        <p>
+          <small
+            >时间从第一条悬停遥测算起。曲线按机载时间绘制，点选图表或拖动时间轴可读数。目标高度始终为 45
+            cm。</small
+          >
+        </p>
+      </section>
+      <div class="markers" id="marks"></div>
+      <section id="note"><p id="limits"></p></section>
+      <footer><a href="/">实机飞行台</a><a href="/axes.html">光流方向检查（拆桨）</a></footer>
+    </main>
+    <script>
+      const el = (id) => document.getElementById(id),
+        cv = el("chartBox"),
+        slide = el("slider");
+      let data,
+        run,
+        rows,
+        last,
+        t0,
+        playing = false,
+        axisLeft,
+        axisRight;
+      const v =
+        (key, n = 1, k = 1) =>
+        (x) =>
+          (x[key] * k).toFixed(n);
+      function choose(i) {
+        playing = false;
+        el("play").textContent = "播放";
+        run = data[i];
+        rows = run.frames;
+        last = rows.at(-1).ms;
+        slide.max = last;
+        slide.value = last;
+        el("one").classList.toggle("picked", i === 0);
+        el("two").classList.toggle("picked", i === 1);
+        el("title").textContent = i ? "先出现横移，最高仅到 13.4 cm" : "机身被按住，未形成自由飞行";
+        el("reason").textContent = i
+          ? "机尾视角观察到左飘。下视光流在估高仅数毫米时已有持续读数，约 0.58 秒后才开始参与位置估计。V2.3 的 Y 值不能直接当作真实向右距离。"
+          : "高度始终显示为 0 cm。约 3 秒时触发未离地保护，随后地面站发出急停。本段不用于推力标定。";
+        el("limits").textContent = i
+          ? "原始测距峰值 13.8 cm。关停前 V2.3 估计 Y 为 +49.7 cm，符号与现场观察相反。该值没有外部定位校准。急停后 212 ms 收到锁定确认，期间还收到 9 条旧遥测。"
+          : "第一趟只有地面站记录。机载环形黑匣子在第二次解锁时重置。急停后 197 ms 收到锁定确认，期间还收到 8 条旧遥测。";
+        const stages = i
+          ? [
+              [run.firstFlowMs, "连续横向光流"],
+              [run.firstTrustMs, "光流开始纠偏"],
+              [run.first80ms, "估高达到 8 cm"],
+              [last, "急停前最后一帧"],
+            ]
+          : [
+              [0, "进入悬停模式"],
+              [2200, "贴地限推"],
+              [run.steps.find((x) => x.event === "ONBOARD_LAND").ms, "未离地保护"],
+              [last, "急停前最后一帧"],
+            ];
+        el("marks").replaceChildren();
+        for (const [ms, title] of stages) {
+          let b = document.createElement("button"),
+            strong = document.createElement("b");
+          strong.textContent = (ms / 1000).toFixed(2) + " s";
+          b.append(strong, title);
+          b.onclick = () => jump(ms);
+          el("marks").append(b);
+        }
+        paint();
+      }
+      function jump(t) {
+        playing = false;
+        el("play").textContent = "播放";
+        slide.value = t;
+        paint();
+      }
+      function paint() {
+        if (!rows) return;
+        const ms = Number(slide.value),
+          r = rows.filter((x) => x.ms <= ms).at(-1) || rows[0];
+        el("cursor").textContent = (ms / 1000).toFixed(2) + " s";
+        const display = [
+          ["估计高度", v("altEst", 1, 0.1)(r) + " cm"],
+          ["V2.3 原 Y 估计", v("py", 1, 100)(r) + " cm"],
+          ["即时电压", v("batMv", 3, 0.001)(r) + " V"],
+          ["光流质量", r.fq],
+        ];
+        el("values").replaceChildren(
+          ...display.map(([label, val]) => {
+            const div = document.createElement("div"),
+              b = document.createElement("strong");
+            b.textContent = val;
+            div.append(label, b);
+            return div;
+          }),
+        );
+        const c = cv.getContext("2d"),
+          w = cv.clientWidth,
+          h = w < 560 ? 325 : 310,
+          k = Math.min(2, devicePixelRatio);
+        cv.style.height = h + "px";
+        cv.width = w * k;
+        cv.height = h * k;
+        c.scale(k, k);
+        c.font = '12px "Segoe UI","Microsoft YaHei"';
+        c.textBaseline = "middle";
+        const l = (axisLeft = 34),
+          z = (axisRight = w - 22),
+          x = (t) => l + ((z - l) * t) / last;
+        function line(x0, y0, x1, y1, color) {
+          c.beginPath();
+          c.moveTo(x0, y0);
+          c.lineTo(x1, y1);
+          c.strokeStyle = color;
+          c.lineWidth = 1;
+          c.stroke();
+        }
+        const plots = [
+          ["估计高度 / cm", "altEst", 0.1, 15, "#66e2cc"],
+          ["V2.3 原 Y 估计 / cm", "py", 100, 55, "#ffbb59"],
+          ["四路电机平均指令 / ‰", "motor", 1, 700, "#81b8fc"],
+        ];
+        plots.forEach(([title, key, scale, cap, color], i) => {
+          const b = i * 94 + 90,
+            y = (n) => b - (57 * n) / cap;
+          c.textAlign = "left";
+          c.fillStyle = color;
+          c.fillText(title, l, b - 76);
+          c.textAlign = "right";
+          c.fillText((r[key] * scale).toFixed(1), z, b - 76);
+          for (const v of [0, cap / 2, cap]) {
+            line(l, y(v), z, y(v), "#334354");
+            c.fillStyle = "#90a5b7";
+            if (v !== cap / 2) c.fillText(v, l - 6, y(v));
+          }
+          c.beginPath();
+          let prev = -1;
+          for (const row of rows) {
+            let a = x(row.ms),
+              d = y(row[key] * scale);
+            if (prev < 0 || row.ms - prev > 100) c.moveTo(a, d);
+            else c.lineTo(a, d);
+            prev = row.ms;
+          }
+          c.lineWidth = 2;
+          c.strokeStyle = color;
+          c.stroke();
+          c.beginPath();
+          c.arc(x(r.ms), y(r[key] * scale), 3.6, 0, Math.PI * 2);
+          c.fillStyle = color;
+          c.fill();
+        });
+        c.fillStyle = "#abbed1";
+        c.textAlign = "center";
+        const ticks = w < 500 ? 4 : 8;
+        for (let j = 0; j <= ticks; j++) {
+          let t = (last * j) / ticks;
+          c.fillText((t / 1000).toFixed(1), x(t), h - 11);
+        }
+        line(x(ms), 24, x(ms), 282, "#c0cfdf88");
+      }
+      function loop(now) {
+        if (!playing) return;
+        slide.value = now - t0;
+        paint();
+        if (+slide.value >= last) jump(last);
+        else requestAnimationFrame(loop);
+      }
+      el("play").onclick = () => {
+        if (!rows) return;
+        if (playing) return jump(+slide.value);
+        if (+slide.value >= last) slide.value = 0;
+        t0 = performance.now() - Number(slide.value);
+        playing = true;
+        el("play").textContent = "暂停";
+        requestAnimationFrame(loop);
+      };
+      slide.oninput = () => jump(slide.value);
+      window.onresize = paint;
+      const drag = (e) => {
+        if (rows)
+          jump(
+            ((e.clientX - cv.getBoundingClientRect().left - axisLeft) * last) / (axisRight - axisLeft),
+          );
+      };
+      cv.onpointerdown = (e) => {
+        cv.setPointerCapture(e.pointerId);
+        drag(e);
+      };
+      cv.onpointermove = (e) => {
+        if (cv.hasPointerCapture(e.pointerId)) drag(e);
+      };
+      fetch("/flight-230.json")
+        .then((r) => r.json())
+        .then((d) => {
+          data = d;
+          el("one").onclick = () => choose(0);
+          el("two").onclick = () => choose(1);
+          choose(1);
+        })
+        .catch(() => (el("title").textContent = "试飞记录未能读取"));
+    </script>
+  </body>
+</html>

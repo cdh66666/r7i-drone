@@ -56,7 +56,8 @@ LOG_KEYS = (
     "unix_ms event boot ms seq arm hov thr eff cmdHover cmdThr cmdAltCm cmdRoll "
     "cmdPitch cmdYaw yawIn yawRate txFrame frame uiFrame altEst altCm refMm batMv roll pitch yaw px py vx vy vz fdx fdy "
     "fq trust flowSeq tofSeq imuAge flowAge tofAge rangeStatus fault drive bbOk vb imuHz flowHz tofHz "
-    "udpAgeMs positionSource positionAgeMs positionSampleNs rttMs m0 m1 m2 m3 failsafe"
+    "udpAgeMs positionSource positionAgeMs positionSampleNs rttMs m0 m1 m2 m3 failsafe "
+    "frameLag ackDelayMs droppedUdp rollSp pitchSp imuReadUs controllerUs outputUs"
 ).split()
 
 
@@ -77,7 +78,7 @@ def uint(v, upper=UINT32):
 def valid_packet(d):
     if not isinstance(d, dict) or not uint(d.get("arm"), 1) or not uint(d.get("thr"), 1000):
         return False
-    if not uint(d.get("seq", 0)):
+    if not uint(d.get("seq", 0)) or not uint(d.get("frame", 0)):
         return False
     if not all(number(d.get(k)) for k in ("roll", "pitch", "yaw", "altEst", "vb", "imuHz")):
         return False
@@ -134,6 +135,7 @@ class Station:
         self.events = queue.Queue(maxsize=4096)
         self.log_error = ""
         self.video = threading.Condition()
+        self.viewers = 0
         self.jpg, self.video_seq, self.fps, self.frame_time = b"", 0, 0, None
 
     def motion_reset(self):
@@ -247,7 +249,7 @@ class Station:
         d = {**self.extra, **self.raw}
         online = self.fresh(self.received, DRONE_TIMEOUT_S)
         if not online:
-            d.update(arm=None, thr=None, m=None, hov=None)
+            d.update(arm=None, thr=None, m=None, hov=None, rttMs=None, ackDelayMs=None)
         proto2 = self.raw.get("proto") == 2
         if not online or not self.fresh(self.position_time, 0.35 if proto2 else 2.0):
             for k in POSITION:
@@ -351,12 +353,13 @@ class Station:
             epoch = self.record_epoch
         self.record_sample(record, epoch)
 
-    def receive_udp(self, d, rtt_ms=1.0):
+    def receive_udp(self, d, rtt_ms=None, *, sample_at=None, frame_lag=None, ack_ms=None, dropped=0):
         if not valid_packet(d):
             return False
         v2 = d.get("proto") == 2
         with self.cv:
             now = self.clock()
+            sample_at = now if sample_at is None else min(now, sample_at)
             boot = d["boot"] if v2 else None
             if v2 and boot in self.old_boots:
                 return False
@@ -365,6 +368,8 @@ class Station:
             if v2 and boot == self.boot:
                 delta = (d["ms"] - self.raw["ms"]) & UINT32
                 if not 0 < delta < 2**31 or d["seq"] < self.raw["seq"]:
+                    return False
+                if self.stop_seq is not None and d["seq"] < self.stop_seq:
                     return False
             # A single physical test never spans a different boot or a link gap.
             interrupted = self.recording and (
@@ -379,21 +384,32 @@ class Station:
                 self.invalidate()
                 self.position_time = None
                 self.extra = {}
-                self.seq = d.get("seq", 0)
+                # A restart must not turn an unrelated idle announcement into
+                # acknowledgment of an outstanding STOP from the previous boot.
+                self.seq = max(d.get("seq", 0), self.stop_seq or 0)
                 self.boot = boot
-                if self.stop_seq is not None:
-                    self.stop_seq = self.seq
             elif self.controller and not self.fresh(self.received, DRONE_TIMEOUT_S):
                 self.release_locked("遥测中断")
-            self.received = now
-            self.raw = dict(d, rttMs=round(rtt_ms, 1))
+            self.received = sample_at
+            self.raw = dict(
+                d,
+                rttMs=round(rtt_ms, 1) if rtt_ms is not None else None,
+                frameLag=frame_lag,
+                ackDelayMs=round(ack_ms, 1) if ack_ms is not None else None,
+                droppedUdp=dropped,
+            )
             self.raw.pop("simulated", None)  # Only the local simulator sets the badge.
             self.seq = max(self.seq, d.get("seq", 0))
             if d["arm"] and self.stop_confirmed:
                 self.stop_confirmed = None
             if v2:
-                self.position_time = now
-            if self.stop_seq is not None and confirmed_idle(d) and d.get("seq", -1) >= self.stop_seq:
+                self.position_time = sample_at
+            if (
+                self.stop_seq is not None
+                and confirmed_idle(d)
+                and d.get("seq", -1) >= self.stop_seq
+                and self.fresh(sample_at, STICK_TIMEOUT_S)
+            ):
                 self.stop_confirmed = True
                 self.stop_seq = None
                 self.event("STOP_ACK")
@@ -691,20 +707,170 @@ def decode(raw):
     return json.loads(raw, parse_constant=invalid)
 
 
-def radio_loop(station):
+class Radio:
+    """One nonblocking socket. A delayed response must never pace the transmitter."""
+
+    period = 0.020
     peer = (DRONE_IP, 14551)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(0.06)
-        while True:
-            start = time.monotonic()
+
+    def __init__(self, station, sock):
+        self.station = station
+        self.sock = sock
+        self.sock.setblocking(False)
+        self.due = 0.0
+        self.sent = {}  # (boot, arm seq, THR frame) -> monotonic send time
+        self.last_tx = None
+        self.last_stop = None
+        self.device_time = station.received
+        self.dropped = 0
+
+    def urgent(self):
+        seq = self.station.stop_seq
+        return seq is not None and seq != self.last_stop
+
+    def transmit(self):
+        s = self.station
+        wire = s.next_packet()
+        now = s.clock()
+        self.due = now + self.period
+        self.last_stop = int(wire[5:]) if wire.startswith("STOP=") else None
+        self.last_tx = None
+        try:
+            self.sock.sendto(wire.encode("ascii"), self.peer)
+        except OSError:
+            if self.last_stop is not None:
+                self.due = now + 0.004
+            return
+        if wire.startswith("THR="):
+            seq, frame, boot = map(int, wire.rsplit(",", 3)[1:])
+            self.last_tx = (boot, seq, frame)
+            self.sent[self.last_tx] = now
+            if len(self.sent) > 64:
+                del self.sent[next(iter(self.sent))]
+        elif self.last_stop is not None:
+            self.sent.clear()
+
+    def drain(self):
+        """Coalesce queued packets before publishing. Never wait for another reply."""
+        s = self.station
+        newest = None
+        boot = s.boot
+        previous = s.raw
+        retired = set(s.old_boots)
+        for _ in range(64):
+            if self.urgent():
+                self.transmit()
             try:
-                sock.sendto(station.next_packet().encode("ascii"), peer)
-                data, source = sock.recvfrom(2048)
-                if source == peer:
-                    station.receive_udp(decode(data), (time.monotonic() - start) * 1000)
-            except (OSError, ValueError, TypeError, OverflowError):
-                pass
-            time.sleep(max(0.0, 0.020 - (time.monotonic() - start)))
+                data, peer = self.sock.recvfrom(2048)
+            except OSError:
+                break
+            if peer != self.peer:
+                continue
+            try:
+                d = decode(data)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not valid_packet(d):
+                continue
+            if d.get("proto") == 2:
+                if d["boot"] in retired:
+                    self.dropped += 1
+                    continue
+                if boot == d["boot"]:
+                    diff = (d["ms"] - previous["ms"]) & UINT32
+                    if not 0 < diff < 2**31 or d["seq"] < previous["seq"]:
+                        self.dropped += 1
+                        continue
+                    if d["arm"] and d["seq"] == s.arm_seq and s.tx_frame:
+                        n = d.get("frame")
+                        if not uint(n) or n > s.tx_frame or n < previous.get("frame", 0):
+                            self.dropped += 1
+                            continue
+                else:
+                    if boot:
+                        retired.add(boot)
+                    boot = d["boot"]
+            elif boot:
+                if newest or s.fresh(s.received, DRONE_TIMEOUT_S):
+                    self.dropped += 1
+                    continue
+                boot = None
+            if s.recording and not confirmed_idle(d):
+                # A newer idle sample must not hide a brief loss of the
+                # bench interlock inside the same batch.
+                s.record_sample({}, s.record_epoch, "锁定状态变化")
+            if newest:
+                self.dropped += 1
+            newest = previous = d
+        else:
+            # Still potentially backlogged. Do not publish an intermediate
+            # sample as current. Bound work per pass so STOP always has service.
+            if newest:
+                self.dropped += 1
+            return
+        if newest is not None:
+            self.publish(newest)
+
+    def publish(self, d):
+        s = self.station
+        now = s.clock()
+        at = now
+        rtt = lag = ack = None
+        key = None
+        if d.get("proto") == 2 and d["boot"] == s.boot:
+            # Propagate board time against the earliest observed arrival line.
+            # This accounts for queueing even during PING (no echoed nonce).
+            # Uptime wraps at 2**32 ms. No wall-clock synchronization assumed.
+            delta = ((d["ms"] - s.raw["ms"]) & UINT32) / 1000
+            if self.device_time is not None:
+                at = min(now, self.device_time + delta)
+            frame = d.get("frame")
+            if d["arm"] and d["seq"] == s.arm_seq and s.tx_frame:
+                key = (d["boot"], d["seq"], frame)
+                if not uint(frame) or frame > s.tx_frame:
+                    self.dropped += 1
+                    return
+                lag = s.tx_frame - frame
+                sent = self.sent.get(key)
+                if sent is None or frame <= s.raw.get("frame", 0):
+                    # A rejected THR or a PING can echo the previous command.
+                    # Still surface a forced descent without renewing controls.
+                    if d["hov"] != 2 or s.raw.get("hov") == 2:
+                        self.dropped += 1
+                        return
+                    at = min(at, s.received)
+                else:
+                    ack = (now - sent) * 1000
+                    if key == self.last_tx and lag == 0:
+                        rtt = ack
+        # Use send time as a conservative age bound for command feedback.
+        # Do not let a queued radio reply make old positions look fresh.
+        sample_at = min(at, self.sent[key]) if ack is not None else at
+        if s.receive_udp(d, rtt, sample_at=sample_at, frame_lag=lag, ack_ms=ack, dropped=self.dropped):
+            self.device_time = at
+            if ack is not None:
+                self.sent.pop(key, None)
+        else:
+            self.dropped += 1
+
+    def step(self):
+        if self.urgent():
+            self.transmit()
+        self.drain()
+        if self.urgent() or self.station.clock() >= self.due:
+            self.transmit()
+
+
+def radio_loop(station):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        radio = Radio(station, sock)
+        while True:
+            radio.step()
+            with station.cv:
+                # stop_locked() notifies the condition. No wait for a scheduled
+                # tick, regular telemetry or the HTTP fallback on emergency stop.
+                remaining = max(0.0, radio.due - station.clock())
+                station.cv.wait_for(radio.urgent, timeout=min(0.004, remaining))
 
 
 def telemetry_loop(station):
@@ -725,36 +891,41 @@ def video_loop(station):
     import numpy as np
 
     peer = (DRONE_IP, 14552)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(0.25)
-        last_sub, count, begin = -10, 0, time.monotonic()
-        while True:
-            try:
-                now = time.monotonic()
-                if now - last_sub > 2.5:
-                    sock.sendto(b"SUB", peer)
-                    last_sub = now
-                packet, source = sock.recvfrom(1500)
-                if source != peer or len(packet) != 1416 or packet[:2] != b"R7" or packet[5] != 1:
-                    continue
-                pixels = np.frombuffer(packet[8:], dtype=np.uint8)
-                gray = np.empty(64 * 44, dtype=np.uint8)
-                gray[0::2] = (pixels >> 4) * 17
-                gray[1::2] = (pixels & 15) * 17
-                frame = cv2.resize(gray.reshape(44, 64), (480, 330), interpolation=cv2.INTER_CUBIC)
-                ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                if ok:
-                    with station.video:
-                        station.jpg = jpg.tobytes()
-                        station.frame_time = time.monotonic()
-                        station.video_seq += 1
-                        station.video.notify_all()
-                    count += 1
-                    if now - begin >= 1:
-                        station.fps = round(count / (now - begin), 1)
-                        count, begin = 0, now
-            except (OSError, ValueError, cv2.error):
-                pass
+    while True:
+        with station.video:
+            station.video.wait_for(lambda: station.viewers > 0)
+        # The airframe expires its video lease after 10 seconds. A new
+        # socket on reopen also prevents redisplaying old queued frames.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.25)
+            last_sub, count, begin = -10, 0, time.monotonic()
+            while station.viewers > 0:
+                try:
+                    now = time.monotonic()
+                    if now - last_sub > 2.5:
+                        sock.sendto(b"SUB", peer)
+                        last_sub = now
+                    packet, source = sock.recvfrom(1500)
+                    if source != peer or len(packet) != 1416 or packet[:2] != b"R7" or packet[5] != 1:
+                        continue
+                    pixels = np.frombuffer(packet[8:], dtype=np.uint8)
+                    gray = np.empty(64 * 44, dtype=np.uint8)
+                    gray[0::2] = (pixels >> 4) * 17
+                    gray[1::2] = (pixels & 15) * 17
+                    frame = cv2.resize(gray.reshape(44, 64), (480, 330), interpolation=cv2.INTER_CUBIC)
+                    ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    if ok:
+                        with station.video:
+                            station.jpg = jpg.tobytes()
+                            station.frame_time = time.monotonic()
+                            station.video_seq += 1
+                            station.video.notify_all()
+                        count += 1
+                        if now - begin >= 1:
+                            station.fps = round(count / (now - begin), 1)
+                            count, begin = 0, now
+                except (OSError, ValueError, cv2.error):
+                    pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -793,19 +964,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.end_headers()
-        last = 0
-        while True:
+        with s.video:
+            s.viewers += 1
+            last = s.video_seq
+            s.video.notify_all()
+        try:
+            while True:
+                with s.video:
+                    if not s.video.wait_for(lambda: s.video_seq != last, timeout=10):
+                        return
+                    jpg, last = s.jpg, s.video_seq
+                self.wfile.write(
+                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    + str(len(jpg)).encode()
+                    + b"\r\n\r\n"
+                    + jpg
+                    + b"\r\n"
+                )
+        finally:
             with s.video:
-                if not s.video.wait_for(lambda: s.video_seq != last, timeout=10):
-                    return
-                jpg, last = s.jpg, s.video_seq
-            self.wfile.write(
-                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                + str(len(jpg)).encode()
-                + b"\r\n\r\n"
-                + jpg
-                + b"\r\n"
-            )
+                s.viewers -= 1
+                if s.viewers == 0:
+                    s.jpg = b""
+                    s.frame_time = None
+                    s.fps = 0.0
 
     def read_request(self):
         port = self.server.server_address[1]

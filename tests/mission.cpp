@@ -1,6 +1,9 @@
+// The plant below uses pilot axes. Inject the actual PCB measurements:
+// accel=(right,forward,Z), gyro=(-pitch rate,-roll rate,left yaw rate),
+// PMW=(right,back). Recover body torques using the documented motor locations.
 // Independent desk check: real controller and command guard, synthetic body and sensors.
 // No external connections. A rate-response approximation does not determine prop polarity.
-#include "../firmware/r7i_espidf/src/cf_ekf.h"
+#include "../firmware/r7i_espidf/src/mounted_frame.h"
 #include "../firmware/r7i_espidf/src/flight_guard.h"
 #include <stdio.h>
 #include <initializer_list>
@@ -15,7 +18,7 @@ struct Trial {
 };
 
 Trial run(float hover, float lag, float power, int hzRange, bool dropout) {
-  CfEkfController f;
+  R7iMountedController f;
   flight::Guard guard;
   flight::LiftWatch watch;
   guard.boot = 120;
@@ -46,8 +49,8 @@ Trial run(float hover, float lag, float power, int hzRange, bool dropout) {
     const float ax = -thrust * sp * cr - .4f * bx, ay = thrust * sr - .4f * by;
     const float az = thrust * cr * cp - g - .4f * vz;
     const float reaction = z <= .01001f && az < 0 ? 1.f : 1.f + az / g;
-    f.predictImu(-sp * reaction - cp * ax / g, cp * sr * reaction - (sp * sr * ax + cr * ay) / g,
-                 cp * cr * reaction - (sp * cr * ax - sr * ay) / g, gx, gy, gz, dt);
+    f.predictImu(cp * sr * reaction - (sp * sr * ax + cr * ay) / g, -sp * reaction - cp * ax / g,
+                 cp * cr * reaction - (sp * cr * ax - sr * ay) / g, -gy, -gx, gz, dt);
     if (i * hzRange / hz != (i - 1) * hzRange / hz) {
       f.updateTof(roundf(1000 * z / (cp * cr)) * .001f, (i - lastRange) * dt);
       watch.observe((uint32_t)(sec * 1e6f), z, f.s.pz);
@@ -59,7 +62,7 @@ Trial run(float hover, float lag, float power, int hzRange, bool dropout) {
     if (i * 100 / hz != (i - 1) * 100 / hz) {
       int a = (int)roundf(qs), b = (int)roundf(qt);
       bool useful = z >= .08f && (!dropout || i * 100 / hz % 4 != 0);
-      f.updateFlow(a, b, (i - lastFlow) * dt, gx, gy, useful ? 1.f : 0.f);
+      f.observePmw(b, -a, (i - lastFlow) * dt, -gy, -gx, useful ? 120 : 0);
       qs -= a;
       qt -= b;
       lastFlow = i;
@@ -73,8 +76,7 @@ Trial run(float hover, float lag, float power, int hzRange, bool dropout) {
     if (!guard.armed) return t;
     const auto cmd = guard.cmd;
     int m[4] = {};
-    const bool done =
-        f.computeMixer(0, 0, 0, gx, gy, dt, m, cmd.roll * .001f, 0, cmd.mode, cmd.yaw * .001f, gz, .45f);
+    const bool done = f.mixBody(0, -gy, -gx, dt, m, cmd.roll * .001f, 0, cmd.mode, cmd.yaw * .001f, gz, .45f);
     for (int u : m)
       if (u < 0 || u > 980 || (done && u)) return t;
     if (done) {
@@ -93,8 +95,8 @@ Trial run(float hover, float lag, float power, int hzRange, bool dropout) {
     if (i >= hz * 13 && i < hz * 14) t.releaseSpeed = fmaxf(t.releaseSpeed, hypotf(vx, vy));
     const float k = dt / (lag + dt);
     drive += k * (.25f * (m[0] + m[1] + m[2] + m[3]) - drive);
-    gx += k * (.02f * (m[2] + m[3] - m[0] - m[1]) - gx);
-    gy += k * (.02f * (m[1] + m[3] - m[0] - m[2]) - gy);
+    gx += k * (.02f * (m[0] + m[2] - m[1] - m[3]) - gx);
+    gy += k * (.02f * (m[0] + m[1] - m[2] - m[3]) - gy);
     gz += k * (.005f * (m[0] + m[3] - m[1] - m[2]) - gz);
     roll += gx * dt;
     pitch += gy * dt;

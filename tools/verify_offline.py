@@ -53,6 +53,7 @@ def main():
     TMP.mkdir(exist_ok=True)
     run(sys.executable, "-B", "-X", "utf8", "-m", "unittest", "discover", "-s", "tests")
     run(sys.executable, "-B", "-X", "utf8", "docs/validation/hover_baseline.py")
+    run(sys.executable, "-B", "-X", "utf8", "tools/hover_review.py")
     run("node", "--check", "web/app.js")
     run("node", "--check", "web/turn.js")
     run(sys.executable, "-B", "-X", "utf8", "tests/yaw_chain.py")
@@ -67,6 +68,7 @@ def main():
         "horizontal_extra",
         "vertical_extra",
         "mission",
+        "mount_check",
     ):
         exe = TMP / ("verify_" + name + ".exe")
         run(*compiler, "-std=c++17", "-Wall", "-Wextra", "-O1", f"tests/{name}.cpp", "-o", str(exe))

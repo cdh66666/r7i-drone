@@ -10,9 +10,9 @@
 // - Physical PMW3901 model: Npix=30, thetapix=4.2 deg, omegaFactor=1.25 (Crazyflie mm_flow.c)
 // - Continuous battery voltage feedforward: thr *= (3.7 / vbat)^1.15
 struct CfState {
-  float px = 0, py = 0, pz = 0;                 // Arm frame: X forward, Y right at arm, Z up (m)
-  float vx = 0, vy = 0, vz = 0;                 // Velocity (m/s)
-  float roll = 0, pitch = 0, yaw = 0;           // Attitude (rad)
+  float px = 0, py = 0, pz = 0;        // Local horizontal basis. Published X forward, Y right, Z up (m)
+  float vx = 0, vy = 0, vz = 0;        // Velocity (m/s)
+  float roll = 0, pitch = 0, yaw = 0;  // Attitude (rad)
   float gx_bias = 0, gy_bias = 0, gz_bias = 0;  // Online 3-axis gyro bias (rad/s)
   float dob_r = 0, dob_p = 0;                   // Disturbance observer trim (rad)
   float vbat_filt = 3.7f;                       // Filtered battery voltage (V)
@@ -20,6 +20,8 @@ struct CfState {
 
 class CfEkfController {
  public:
+  enum class HorizontalBasis { ForwardRight, RightForward };
+  explicit CfEkfController(HorizontalBasis basis = HorizontalBasis::ForwardRight) : basis_(basis) {}
   // Crazyflie FlowDeck v2 physical constants (mm_flow.c)
   static constexpr float NPIX = 30.0f;
   static constexpr float THETAPIX = 4.2f * 3.14159265f / 180.0f;  // 0.07330 rad
@@ -39,7 +41,7 @@ class CfEkfController {
   // Navigation, pilot input and published heading use clockwise/right positive.
   static constexpr float yawRight(float nativeRate) { return -nativeRate; }
 
-  void reset() { *this = CfEkfController{}; }
+  void reset() { *this = CfEkfController{basis_}; }
 
   // Only the flight task owns this state. Capture a new local frame on an arm
   // transition without discarding the calibrated attitude or current range.
@@ -108,7 +110,8 @@ class CfEkfController {
 
     // Integrate the same bias-corrected yaw as the attitude state. The
     // small-angle rotation is renormalized every IMU tick (no sin/cos here).
-    const float turn = yawRight(yaw_dot) * dt;
+    // Swapping the two horizontal axes reverses the sign of planar rotation.
+    const float turn = (basis_ == HorizontalBasis::RightForward ? yaw_dot : yawRight(yaw_dot)) * dt;
     const float c = 1.0f - 0.5f * turn * turn;
     const float sn = turn * (1.0f - turn * turn / 6.0f);
     const float hx = c * heading_x_ - sn * heading_y_;
@@ -172,7 +175,7 @@ class CfEkfController {
 
     // World-frame horizontal acceleration prediction (tilt projection)
     // Continuous altitude weight w_air in [0, 1] (no hard switch!): smoothly damps ground drift when pz ~ 0
-    // Physical R7i axes: pitch+ = nose UP (-x backward), roll+ = right wing DOWN (+y right)
+    // Native control axes. The mounting transform is in mounted_frame.h.
     float ax_b = -G * fast_sinf(s.pitch) * w_air;
     float ay_b = G * fast_sinf(s.roll) * w_air;
     float ax_w = heading_x_ * ax_b - heading_y_ * ay_b;
@@ -196,7 +199,7 @@ class CfEkfController {
     const float gx = aligned ? gyro_x_ / gyro_time_ : gx_rps - s.gx_bias + trim_gx_;
     const float gy = aligned ? gyro_y_ / gyro_time_ : gy_rps - s.gy_bias + trim_gy_;
     gyro_x_ = gyro_y_ = gyro_time_ = 0.0f;
-    if (!(dt_flow > 0.001f && dt_flow <= 0.065f && s.pz >= 0.04f)) {
+    if (!(dt_flow > 0.001f && dt_flow <= 0.065f && s.pz > 0.015f)) {
       flow_target_ = 0.0f;
       return;
     }
@@ -207,7 +210,9 @@ class CfEkfController {
     flow_age_ = 0.0f;
     float r33 = cosf(s.roll) * cosf(s.pitch);
     if (r33 < 0.25f) r33 = 0.25f;
-    float z_eff = fmaxf(s.pz, 0.08f);
+    // Do not multiply a near-pad count by an assumed 80 mm of clearance.
+    float z_eff = fmaxf(s.pz, 0.025f);
+    const float liftConfidence = clampf((s.pz - 0.015f) / 0.025f, 0.0f, 1.0f);
 
     float scale = (dt_flow * NPIX) / THETAPIX;
     // ESP-IDF mapping: pitch+ (nose up) shifts floor like +vx, roll+ like -vy.
@@ -223,8 +228,8 @@ class CfEkfController {
     float q_soft = (q_w * q_w) / (q_w * q_w + 0.04f);  // smooth 0 at q=0, 0.5 at q=0.2, ~0.96 at q=1.0
     float norm = sqrtf(dvx * dvx + dvy * dvy) * scale * r33 / z_eff;
     float huber = 1.0f / (1.0f + norm / 12.0f);
-    float k_gain = 0.35f * q_soft * huber;
-    flow_target_ = q_soft * huber;
+    float k_gain = 0.35f * q_soft * huber * liftConfidence;
+    flow_target_ = q_soft * huber * liftConfidence;
     s.vx += k_gain * dvx;
     s.vy += k_gain * dvy;
 
@@ -237,8 +242,9 @@ class CfEkfController {
     const float limit = q * q * (3.0f - 2.0f * q);
     const float speed = sqrtf(vx * vx + vy * vy);
     const float travel = dt_flow * fminf(1.0f, limit / fmaxf(1.0e-6f, speed));
-    pending_x_ += vx * travel;
-    pending_y_ += vy * travel;
+    // Approach full position integration only after the near-field transition.
+    pending_x_ += vx * travel * liftConfidence;
+    pending_y_ += vy * travel * liftConfidence;
     const float k = dt_flow / (0.035f + dt_flow);
     const float dx = k * pending_x_, dy = k * pending_y_;
     s.px += dx;
@@ -305,6 +311,7 @@ class CfEkfController {
   }
 
   void resetIntegrators() {
+    target_native_roll = target_native_pitch = 0;
     ivx_ = 0.0f;
     ivy_ = 0.0f;
     ir_ = 0.0f;
@@ -334,6 +341,7 @@ class CfEkfController {
   float pad_frac_ = 0.0f;
   float pad_level_ = 0.0f;
   float alt_ref_m_ = 0.0f;
+  float target_native_roll = 0, target_native_pitch = 0;
   float last_eff_thr_ = 0.0f;
   bool land_active_ = false;
   float land_start_thr_ = 0.0f;
@@ -470,7 +478,11 @@ class CfEkfController {
 
     // Continuous altitude weight w_pos in [0, 1] (Rule #9): dead-level vertical liftoff on ground, smooth
     // flow lock in air
-    float w_pos = clampf((s.pz - 0.03f) / 0.08f, 0.0f, 1.0f) * flow_trust_;
+    const float air = clampf((s.pz - .030f) / .080f, 0, 1);
+    const float near = clampf((s.pz - .015f) / .010f, 0, 1);
+    // Near the pad, use early velocity braking only. The trust term fades
+    // stale frames. Never let the near-field path learn a position trim.
+    float w_pos = (air + 0.32f * near * (1.0f - air)) * flow_trust_;
     float pos_r = 0.0f, pos_p = 0.0f;
     if (use_pos_hold) {
       // Follow the pilot while translating. Releasing the stick brakes at
@@ -479,18 +491,20 @@ class CfEkfController {
       const float pilot = stick2 / (stick2 + 0.001f * 0.001f);
       hold_x_ += pilot * (s.px - hold_x_);
       hold_y_ += pilot * (s.py - hold_y_);
-      float sp_vx = clampf(kp_pos * (hold_x_ + sp_px - s.px), -0.6f, 0.6f);
-      float sp_vy = clampf(kp_pos * (hold_y_ + sp_py - s.py), -0.6f, 0.6f);
+      float sp_vx = clampf(kp_pos * air * (hold_x_ + sp_px - s.px), -0.6f, 0.6f);
+      float sp_vy = clampf(kp_pos * air * (hold_y_ + sp_py - s.py), -0.6f, 0.6f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
-      float w_i = auth * w_pos * (1.0f - pilot);
+      float w_i = auth * w_pos * air * (1.0f - pilot);
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.10f, 0.10f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.10f, 0.10f);
       const float tilt_x = kp_vel * evx + ivx_, tilt_y = kp_vel * evy + ivy_;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
-      pos_p = clampf((-forward + s.dob_p) * w_pos, -0.16f, 0.16f);
-      pos_r = clampf((right + s.dob_r) * w_pos, -0.16f, 0.16f);
+      // The low-altitude velocity term cannot request full flight tilt on the floor.
+      const float maxTilt = .025f + .135f * air;
+      pos_p = clampf((-forward + s.dob_p) * w_pos, -maxTilt, maxTilt);
+      pos_r = clampf((right + s.dob_r) * w_pos, -maxTilt, maxTilt);
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);
@@ -499,6 +513,8 @@ class CfEkfController {
     float sp_pitch = clampf(pos_p + cmd_pitch_rad, -0.35f, 0.35f);
     float sp_roll = clampf(pos_r + cmd_roll_rad, -0.35f, 0.35f);
 
+    target_native_roll = sp_roll;
+    target_native_pitch = sp_pitch;
     float sp_gr = kp_att * (sp_roll - s.roll);
     float sp_gp = kp_att * (sp_pitch - s.pitch);
 
@@ -571,6 +587,7 @@ class CfEkfController {
   }
 
  private:
+  HorizontalBasis basis_;
   float trim_gx_ = 0, trim_gy_ = 0;
   void beginRampDown(float duration) {
     land_closed_ = false;

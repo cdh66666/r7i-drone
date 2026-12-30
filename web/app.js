@@ -46,6 +46,14 @@ const keys = new Set(),
     "机端偏航角速度 · °/s",
     "测距状态码",
     "飞控故障码",
+    "反馈落后 · 帧",
+    "指令确认 · ms",
+    "跳过旧包 · 个",
+    "横滚目标 · °",
+    "俯仰目标 · °",
+    "惯导读取 · µs",
+    "控制计算 · µs",
+    "电机输出 · µs",
   ];
 $("stats").innerHTML = stats
   .map((s, i) => "<div>" + s + '<strong id="v' + i + '">—</strong></div>')
@@ -557,6 +565,8 @@ function render() {
   const rows = replay ? historyData.filter((d) => d.ms <= t) : ok ? live : [];
   const d = replay ? rows.at(-1) || {} : ok ? st : {};
   const sim = st.simulated === true;
+  $("evidenceLinks").hidden = !!session || arming || !!flow.active || !!st.arm || !!st.busy;
+  const driftRisk = ok && !sim && !replay && !st.arm && st.ver === "r7i-hover-v2.3-vbat";
   $("realBench").hidden = !ok || !!st.arm || !!session || arming || flow.active || replay;
   document.body.classList.toggle("sim", sim);
   text(
@@ -565,15 +575,26 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v2.3-vbat"
-            ? "实机 · V2.3"
-            : st.ver === "r7i-hover-v2.2-yaw-tof"
-              ? "实机 · V2.2"
-              : "实机 · V2"
+          ? st.ver === "r7i-hover-v2.4-frame"
+            ? "实机 · V2.4"
+            : st.ver === "r7i-hover-v2.3-vbat"
+              ? "实机 · V2.3"
+              : st.ver === "r7i-hover-v2.2-yaw-tof"
+                ? "实机 · V2.2"
+                : "实机 · V2"
           : "实机 · 旧版"
         : "未连接",
   );
-  text("link", replay ? "记录电压" : ok ? fmt(st.rttMs, 1, " ms") : "链路中断");
+  text(
+    "link",
+    replay
+      ? "记录电压"
+      : ok
+        ? st.rttMs == null
+          ? "帧龄 " + fmt(st.udpAgeMs, 0, " ms")
+          : fmt(st.rttMs, 1, " ms")
+        : "链路中断",
+  );
   text("volts", replay ? fmt(d.vb / 1000, 2, " V") : ok ? fmt(st.vb / 1000, 3, " V") : "— V");
   const status = !ok
     ? "状态未知"
@@ -593,7 +614,8 @@ function render() {
     st.logError ||
     (ok && st.fault ? faultText[st.fault] : "") ||
     st.failsafe ||
-    (st.stopConfirmed === false ? "急停尚未确认" : "");
+    (st.stopConfirmed === false ? "急停尚未确认" : "") ||
+    (driftRisk ? "V2.3 实飞曾出现横漂，请勿再次起飞。请先查看复盘和光流方向。" : "");
   $("notice").hidden = !msg;
   text("notice", msg || "");
   for (const el of all("[data-tab]"))
@@ -746,6 +768,14 @@ function render() {
     fmt((d.yawRate * 0.18) / Math.PI, 1),
     d.rangeStatus,
     d.fault,
+    d.frameLag,
+    d.ackDelayMs,
+    d.droppedUdp,
+    d.rollSp,
+    d.pitchSp,
+    d.imuReadUs,
+    d.controllerUs,
+    d.outputUs,
   ];
   items.forEach((v, i) => text("v" + i, String(v ?? "—")));
   $("download").disabled = !ok || st.arm !== 0 || !!st.busy;

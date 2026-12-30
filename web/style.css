@@ -649,3 +649,20 @@ body.replay #volts {
   color: #a2f4e3;
   border-color: #42c6ab;
 }
+
+.review-links {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 12px;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.review-links a {
+  color: var(--sea);
+  text-decoration: none;
+}
+.review-links a:hover {
+  text-decoration: underline;
+}

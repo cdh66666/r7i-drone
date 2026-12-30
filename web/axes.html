@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>R7i · 光流分轴采集</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      main,
+      .bar {
+        max-width: 856px;
+      }
+      .bar h1 span {
+        display: inline;
+      }
+      #safety {
+        color: var(--amber);
+        margin: 17px 0;
+      }
+      #connection {
+        color: var(--sub);
+        font-size: 13px;
+      }
+      #connection.good {
+        color: var(--sea);
+      }
+      .panel {
+        padding: 18px 22px;
+        margin-bottom: 14px;
+      }
+      .cue {
+        display: flex;
+        align-items: center;
+        gap: 20px;
+        min-height: 152px;
+      }
+      #arrow {
+        width: 108px;
+        flex-shrink: 0;
+        color: var(--sea);
+      }
+      #guide {
+        font-size: clamp(23px, 4vw, 34px);
+        line-height: 1.3;
+        font-weight: 700;
+      }
+      #hint {
+        font-size: 14px;
+        margin: 7px 0 0;
+      }
+      #left {
+        white-space: nowrap;
+        margin-left: auto;
+        font-size: 24px;
+        color: var(--amber);
+      }
+      #trackTime {
+        width: 100%;
+        height: 8px;
+        display: block;
+        accent-color: var(--sea);
+      }
+      .buttons {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+        margin: 17px 0 10px;
+      }
+      #end:not(:disabled) {
+        background: var(--amber);
+        color: #251600;
+      }
+      #end {
+        font-size: 16px;
+      }
+      #start:hover:not(:disabled),
+      #end:hover:not(:disabled) {
+        filter: brightness(1.1);
+      }
+      #result {
+        font-size: 13px;
+        overflow-wrap: anywhere;
+        color: var(--sub);
+      }
+      #error {
+        color: #ffb5ac;
+        margin: 4px 0;
+        font-size: 13px;
+      }
+      #msg {
+        color: var(--sea);
+      }
+      #msg.warn {
+        color: var(--amber);
+      }
+      #readings {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 8px;
+        margin-top: 15px;
+      }
+      #readings div {
+        padding: 10px;
+        background: #101821;
+        border-radius: 7px;
+        color: var(--sub);
+        font-size: 12px;
+      }
+      #readings b {
+        display: block;
+        font-size: 21px;
+        color: var(--text);
+        margin-top: 4px;
+      }
+      #readings .axis {
+        color: var(--sea);
+      }
+      #version {
+        color: var(--sub);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      #expect {
+        margin: 12px 0 0;
+        color: var(--text);
+      }
+      #expect b {
+        color: var(--sea);
+      }
+      #route {
+        color: var(--sub);
+        line-height: 1.7;
+        font-size: 13px;
+      }
+      @media (max-width: 560px) {
+        .panel {
+          padding: 14px;
+        }
+        .bar h1 span {
+          font-size: 14px;
+        }
+        .cue {
+          gap: 10px;
+          min-height: 126px;
+        }
+        #arrow {
+          width: 68px;
+        }
+        #left {
+          font-size: 18px;
+        }
+        #guide {
+          font-size: 21px;
+        }
+        #readings b {
+          font-size: 16px;
+        }
+        #readings div {
+          padding: 8px;
+        }
+        #readings {
+          grid-template-columns: repeat(3, 1fr);
+        }
+        #readings div:nth-child(4) {
+          grid-column: span 2;
+        }
+        #safety {
+          margin: 12px 0;
+        }
+      }
+      @media (max-width: 410px) {
+        #readings {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        #readings div:nth-child(4) {
+          grid-column: auto;
+        }
+        #env {
+          display: none;
+        }
+        #arrow {
+          width: 54px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <h1>R7i <span>光流分轴采集</span></h1>
+        <b id="env">只读遥测</b>
+        <span class="spacer"></span>
+        <b id="connection">等待连接</b>
+      </div>
+    </header>
+    <main>
+      <p id="safety">
+        先断电拆下全部桨叶，再通电。保持锁定，关闭其他操控页面。将机头朝前，在有纹理的地面上方水平移动。
+      </p>
+      <section class="panel" aria-label="记录引导">
+        <div class="row">
+          <strong id="msg" role="status">正在读取记录状态</strong>
+          <span id="count">—</span>
+        </div>
+        <div class="cue">
+          <svg id="arrow" viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="currentColor">
+            <circle cx="50" cy="50" r="47" opacity="0.16" stroke-width="4" />
+            <path
+              id="move"
+              d="M50 77V24M29 45L50 24L71 45"
+              stroke-width="8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              display="none"
+            />
+            <g id="pause" fill="currentColor">
+              <rect x="35" y="32" width="10" height="36" rx="3" />
+              <rect x="55" y="32" width="10" height="36" rx="3" />
+            </g>
+          </svg>
+          <div>
+            <div id="guide" aria-live="polite">准备测试</div>
+            <p id="hint">每步 3 秒，保持高度 15–25 cm。</p>
+          </div>
+          <b id="left"></b>
+        </div>
+        <progress id="trackTime" value="0" max="30" aria-label="平移测试进度"></progress>
+        <div class="buttons">
+          <button type="button" id="start" disabled>开始记录</button>
+          <button type="button" id="end" disabled>结束并保存</button>
+        </div>
+        <div id="error" role="alert"></div>
+        <div id="result">CSV 保存在地面站的 records 目录。</div>
+      </section>
+      <section class="panel" aria-label="实测数据">
+        <div class="row">
+          <h2>下视光流与姿态</h2>
+          <span id="version"></span>
+        </div>
+        <div id="readings">
+          <div>原始 fdx<b id="fdx" class="axis">—</b></div>
+          <div>原始 fdy<b id="fdy" class="axis">—</b></div>
+          <div>质量 fq<b id="fq">—</b></div>
+          <div>高度 · cm<b id="alt">—</b></div>
+          <div>横滚 · °<b id="roll">—</b></div>
+          <div>俯仰 · °<b id="pitch">—</b></div>
+          <div>航向 · °<b id="yaw">—</b></div>
+          <div>电压 · V<b id="vb">—</b></div>
+        </div>
+        <p id="expect">预计前移时 <b>fdy 为负</b>，右移时 <b>fdx 为正</b>。方向以保存后的整段数据核对。</p>
+      </section>
+      <p id="route">
+        抬起 → 前移 20 cm → 退回原位 → 右移 20 cm → 左移回原位 →
+        放回地面。每次移动后停稳，跟随上方提示操作。此页只控制本机记录。
+      </p>
+    </main>
+    <script>
+      "use strict";
+      const el = (id) => document.getElementById(id);
+      const show = (id, value) => {
+        if (el(id).textContent !== value) el(id).textContent = value;
+      };
+      const fmt = (v, n = 0, scale = 1) => (Number.isFinite(v) ? (v * scale).toFixed(n) : "—");
+      const sign = (v) => (v > 0 ? "+" + fmt(v) : fmt(v));
+      // The server recorder owns stage timing, guide text and sample count.
+      const moves = {
+        2: [0, "机头方向 · 预计 fdy 为负"],
+        4: [180, "退回起点 · 预计 fdy 为正"],
+        6: [90, "朝机身右侧 · 预计 fdx 为正"],
+        8: [270, "返回起点 · 预计 fdx 为负"],
+      };
+      let busy = false,
+        generation = 0,
+        timer,
+        active = false;
+      function render(s, f) {
+        const sim = !!(s.simulated || f.simulated);
+        const live = s.online && Number.isFinite(s.udpAgeMs) && s.udpAgeMs < 350;
+        const locked = live && s.arm === 0 && s.thr === 0 && s.m?.length === 4 && s.m.every((x) => x === 0);
+        const fresh =
+          live &&
+          Number.isFinite(s.positionAgeMs) &&
+          s.positionAgeMs < 350 &&
+          (s.flowAge == null || s.flowAge <= 200);
+        const good = locked && fresh && !s.busy && !s.pending;
+        active = !!f.active;
+        document.body.classList.toggle("sim", sim);
+        show("env", sim ? "模拟数据" : "只读遥测");
+        show("connection", sim ? "模拟台" : !live ? "遥测中断" : locked ? "已锁定 · 零输出" : "未确认零输出");
+        el("connection").classList.toggle("good", !sim && good);
+        el("start").disabled = busy || active || !good || !f.ready;
+        el("end").disabled = busy || !active;
+        const reason = !live
+          ? "等待实时遥测"
+          : !locked
+            ? "请保持锁定并确认四路输出归零"
+            : !fresh
+              ? "等待最新位置采样"
+              : s.busy || s.pending
+                ? "主控占用中"
+                : "";
+        const saved = !active && f.file && f.n > 0 && f.msg === "已保存";
+        const guiding = active && good;
+        const step = f.step;
+        const current = guiding ? moves[step] : null;
+        show("msg", busy ? "正在处理" : f.msg || "待记录");
+        el("msg").classList.toggle("warn", !active && !saved && !!f.file);
+        show("count", fmt(f.seconds, 1) + " s · " + fmt(f.n) + " 条");
+        show("guide", active ? (guiding ? f.guide : "暂停移动") : saved ? "记录已保存" : "准备测试");
+        show(
+          "hint",
+          reason ||
+            (guiding
+              ? current?.[1] || (step === 10 ? "放稳后点击结束并保存" : "保持机头朝前，离地 15–25 cm")
+              : f.block || "每步 3 秒，保持高度 15–25 cm。"),
+        );
+        show("left", guiding && step < 10 ? f.left + " 秒" : "");
+        el("move").setAttribute("display", current ? "inline" : "none");
+        el("move").setAttribute("transform", "rotate(" + (current?.[0] ?? 0) + " 50 50)");
+        el("pause").setAttribute("display", current ? "none" : "inline");
+        el("trackTime").value = Math.min(f.seconds || 0, 30);
+        show(
+          "result",
+          f.file
+            ? "records/" + f.file + (saved && step < 10 ? " · 提前结束，动作未完成" : "")
+            : "CSV 保存在地面站的 records 目录。",
+        );
+        show("version", live ? s.ver || "飞控在线" : "—");
+        for (const k of ["fdx", "fdy"]) show(k, fresh ? sign(s[k]) : "—");
+        show("fq", fresh ? fmt(s.fq) : "—");
+        for (const k of ["roll", "pitch", "yaw"]) show(k, live && s.imuAge <= 50 ? fmt(s[k], 1) : "—");
+        show("alt", live && s.tofAge <= 180 ? fmt(s.altEst, 1, 0.1) : "—");
+        show("vb", live ? fmt(s.batMv ?? s.vb, 3, 0.001) : "—");
+      }
+      async function read(path) {
+        const r = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(900) });
+        if (!r.ok) throw Error("状态读取失败");
+        return r.json();
+      }
+      async function poll() {
+        const version = generation;
+        try {
+          const [s, f] = await Promise.all([read("/api/state"), read("/flow")]);
+          if (version !== generation) return;
+          render(s, f);
+        } catch {
+          if (version !== generation) return;
+          el("start").disabled = true;
+          el("end").disabled = busy || !active;
+          show("connection", "地面站离线");
+          el("connection").classList.remove("good");
+          show("msg", "记录状态待核实");
+          show("guide", "暂停移动");
+          show("hint", "连接恢复后核对样本数与保存状态。");
+          show("left", "");
+          el("move").setAttribute("display", "none");
+          el("pause").setAttribute("display", "inline");
+          for (const k of ["version", "fdx", "fdy", "fq", "roll", "pitch", "yaw", "alt", "vb", "count"])
+            show(k, "—");
+        } finally {
+          if (version === generation) timer = setTimeout(poll, active ? 150 : 350);
+        }
+      }
+      async function record(start) {
+        if (busy || el(start ? "start" : "end").disabled) return;
+        busy = true;
+        generation++;
+        clearTimeout(timer);
+        el("start").disabled = el("end").disabled = true;
+        show("error", "");
+        show("msg", start ? "正在开始记录" : "正在保存");
+        try {
+          const response = await fetch(start ? "/flow/start" : "/flow/end", {
+            method: "POST",
+            headers: { "X-R7i": "1" },
+            signal: AbortSignal.timeout(6000),
+          });
+          const result = await response.json();
+          if (!response.ok || !result.ok) throw Error(result.err || "记录操作未确认");
+        } catch (e) {
+          show("error", "操作异常，请核对最新记录状态。 " + e.message);
+        } finally {
+          busy = false;
+          poll();
+        }
+      }
+      el("start").onclick = () => record(true);
+      el("end").onclick = () => record(false);
+      poll();
+    </script>
+  </body>
+</html>

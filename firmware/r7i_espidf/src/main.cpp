@@ -19,7 +19,7 @@
 
 #include "r7i_pins.h"
 #include "dshot_rmt.h"
-#include "cf_ekf.h"
+#include "mounted_frame.h"
 #include "mavlink_qgc.h"
 #include "sensors_hw.h"
 #include "onboard_vio.h"
@@ -29,7 +29,7 @@
 #include "esp_heap_caps.h"
 
 static DShotRmt4 g_dshot;
-static CfEkfController g_ekf;
+static R7iMountedController g_ekf;
 static MavlinkQgcUdp g_mav;
 static SensorsHw g_hw;
 static OnboardVio g_vio;
@@ -56,6 +56,8 @@ struct Snapshot {
   uint32_t ms = 0, imuUs = 0;
   float eff = 0, trust = 0, ref = 0;
   int yawIn = 0, yawRate = 0;
+  float bodyRollSp = 0, bodyPitchSp = 0;
+  uint32_t imuReadUs = 0, controllerUs = 0, outputUs = 0;
   int m[4] = {};
 };
 static Sensors incoming;
@@ -191,7 +193,7 @@ static void ctrl_task(void* arg) {
     }
     if (f.flowUs != lastFlow) {
       float interval = lastFlow ? (f.flowUs - lastFlow) * 1e-6f : 0.01f;
-      g_ekf.updateFlow(-f.dy, -f.dx, interval, rates[0], rates[1], f.fq / 120.0f);
+      g_ekf.observePmw(f.dx, f.dy, interval, rates[0], rates[1], f.fq);
       if (f.fq > 0) lastGoodFlow = now_ms;
       lastFlow = f.flowUs;
     }
@@ -199,7 +201,10 @@ static void ctrl_task(void* arg) {
       g_ekf.voltageFeedforward(0, f.battery);
       lastBat = f.batUs;
     }
-    t.s = g_ekf.s;
+    // Do not rotate and publish the full state twice per sample.
+    t.s.roll = -g_ekf.s.pitch;
+    t.s.pitch = -g_ekf.s.roll;
+    t.s.pz = g_ekf.s.pz;
     auto h = health(t, us);
     if (h.tofAge > 180) g_ekf.invalidateTof();
     flight::Guard c;
@@ -246,8 +251,8 @@ static void ctrl_task(void* arg) {
     bool done = false;
     if (c.armed && (cmd.mode || cmd.thrust || g_ekf.land_active_)) {
       if (cmd.mode == 1 && !liftStart) liftStart = now_ms;
-      done = g_ekf.computeMixer(0, 0, cmd.thrust, rates[0], rates[1], dt_s, motors, cmd.roll * 0.001f,
-                                cmd.pitch * 0.001f, cmd.mode, cmd.yaw * 0.001f, rates[2], cmd.cm * 0.01f);
+      done = g_ekf.mixBody(cmd.thrust, rates[0], rates[1], dt_s, motors, cmd.roll * 0.001f,
+                           cmd.pitch * 0.001f, cmd.mode, cmd.yaw * 0.001f, rates[2], cmd.cm * 0.01f);
     } else
       g_ekf.resetIntegrators();
     bool enabled;
@@ -270,27 +275,25 @@ static void ctrl_task(void* arg) {
       g_dshot.send(motors);
       enabled = false;
     }
-    t.s = g_ekf.s;
+    t.s = g_ekf.bodyState();
     t.eff = enabled ? g_ekf.last_eff_thr_ : 0;
+    t.bodyRollSp = enabled ? -g_ekf.target_native_pitch : 0;
+    t.bodyPitchSp = enabled ? -g_ekf.target_native_roll : 0;
     t.trust = g_ekf.flow_trust_;
     t.ref = g_ekf.alt_ref_m_;
     // Authority-adjusted yaw demand and measured body rate, both mrad/s.
     t.yawIn = enabled ? cmd.yaw : 0;
     t.yawRate = (int)lrintf(CfEkfController::yawRight(rates[2] - g_ekf.s.gz_bias) * 1000.0f);
     memcpy(t.m, motors, sizeof(motors));
+    t.imuReadUs = (uint32_t)(t1_us - t0_us);
+    t.controllerUs = (uint32_t)(t2_us - t1_us);
+    t.outputUs = (uint32_t)(esp_timer_get_time() - t2_us);
     {
       Lock l;
       published = t;
     }
-    int64_t t3_us = esp_timer_get_time();
-    uint32_t ex_us = (uint32_t)(t3_us - t0_us);
+    const uint32_t ex_us = (uint32_t)(esp_timer_get_time() - t0_us);
     g_execUs = ex_us;
-    uint32_t d0 = (uint32_t)(t1_us - t0_us);
-    uint32_t d1 = (uint32_t)(t2_us - t1_us);
-    uint32_t d2 = (uint32_t)(t3_us - t2_us);
-    g_hw.spi_diag[0] = (uint8_t)(d0 > 255 ? 255 : d0);
-    g_hw.spi_diag[1] = (uint8_t)(d1 > 255 ? 255 : d1);
-    g_hw.spi_diag[2] = (uint8_t)(d2 > 255 ? 255 : d2);
 
     if (++loop_cnt > 50) {
       if (dt_us > g_dtMaxUs) g_dtMaxUs = dt_us;
@@ -619,7 +622,8 @@ static int telemetry(char* b, size_t len, bool full) {
       "\"vx\":%.3f,\"vy\":%.3f,\"vz\":%.3f,\"altEst\":%d,\"roll\":%.2f,\"pitch\":%.2f,"
       "\"yaw\":%.2f,\"yawIn\":%d,\"yawRate\":%d,\"vb\":%d,\"eff\":%d,\"m\":[%d,%d,%d,%d],"
       "\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"exMax\":%lu,\"drive\":%d,\"bbOk\":%d,\"refMm\":%d,\"batMv\":%d,"
-      "\"armAboveMv\":%d,\"armMaxMv\":%d",
+      "\"armAboveMv\":%d,\"armMaxMv\":%d,"
+      "\"rollSp\":%.2f,\"pitchSp\":%.2f,\"imuReadUs\":%lu,\"controllerUs\":%lu,\"outputUs\":%lu",
       (unsigned long)c.boot, (unsigned long)t.ms, (unsigned long)c.seq, (unsigned long)c.cmd.frame, c.armed,
       c.cmd.thrust, c.cmd.mode, c.cmd.cm, (int)c.fault, (double)g_imuHz, (unsigned long)h.imuAge,
       (unsigned long)h.tofAge, (unsigned long)h.flowAge, (unsigned long)f.flowSeq, (unsigned long)f.tofSeq,
@@ -628,11 +632,13 @@ static int telemetry(char* b, size_t len, bool full) {
       s.pitch * 57.29578, s.yaw * 57.29578, t.yawIn, t.yawRate, flight::milliVolts(s.vbat_filt), (int)t.eff,
       t.m[0], t.m[1], t.m[2], t.m[3], (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
       (unsigned long)g_execMaxUs, h.drive, g_bb != nullptr, (int)(t.ref * 1000),
-      flight::milliVolts(h.battery), flight::kStartAboveMv, flight::kStartMaxMv);
+      flight::milliVolts(h.battery), flight::kStartAboveMv, flight::kStartMaxMv, t.bodyRollSp * 57.29578,
+      t.bodyPitchSp * 57.29578, (unsigned long)t.imuReadUs, (unsigned long)t.controllerUs,
+      (unsigned long)t.outputUs);
   if (n <= 0 || (size_t)n + 2 > len) return -1;
   if (full) {
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v2.3-vbat\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v2.4-frame\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

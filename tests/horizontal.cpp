@@ -1,13 +1,16 @@
+// The plant below uses pilot axes. Inject the actual PCB measurements:
+// accel=(right,forward,Z), gyro=(-pitch rate,-roll rate,left yaw rate),
+// PMW=(right,back). Recover body torques using the documented motor locations.
 // Run the production observer + mixer against a synthetic XY plant.
 // c++ -O1 -std=c++17 tests/horizontal.cpp -o horizontal
 // CSV on stdout, summary on stderr. The body rate response, drag and the
 // flow scale below are assumptions, not identified R7i performance.
-#include "../firmware/r7i_espidf/src/cf_ekf.h"
+#include "../firmware/r7i_espidf/src/mounted_frame.h"
 #include <initializer_list>
 #include <stdio.h>
 
 namespace {
-using FC = CfEkfController;
+using FC = R7iMountedController;
 constexpr int hz = 896;
 constexpr float dt = 1.f / hz;
 constexpr float height = .45f;
@@ -65,7 +68,7 @@ Result run(int lag_ms, int heading_deg, int axis, int drop, bool specific_force,
     // A constant unmodelled offset appears after the heading pre-turn.
     // Only gyro observations contain the bias; the optical scene does not.
     const float measured_gx = gx + residual_gx, measured_gy = gy + residual_gy;
-    f.predictImu(acc_x, acc_y, acc_z, measured_gx, measured_gy, 0, dt);
+    f.predictImu(acc_y, acc_x, acc_z, -measured_gy, -measured_gx, 0, dt);
     if (i * 25 / hz != (i - 1) * 25 / hz) {
       f.updateTof(height / r33, (i - last_range) * dt);
       last_range = i;
@@ -83,20 +86,20 @@ Result run(int lag_ms, int heading_deg, int axis, int drop, bool specific_force,
       bool missing = drop == 2 && frame >= 200 && (frame - 200) % 100 < 12;
       if (!missing) {
         const bool zero_q = drop == 1 && frame % 4 == 0;
-        f.updateFlow(dx, dy, (i - last_flow) * dt, measured_gx, measured_gy, zero_q ? 0.f : 1.f);
+        f.observePmw(dy, -dx, (i - last_flow) * dt, -measured_gy, -measured_gx, zero_q ? 0 : 120);
         last_flow = i;
       }
     }
     int m[4] = {};
-    if (f.computeMixer(0, 0, 0, measured_gx, measured_gy, dt, m, 0, 0, 1, 0, 0, height)) {
+    if (f.mixBody(0, -measured_gy, -measured_gx, dt, m, 0, 0, 1, 0, 0, height)) {
       r.aborted = true;
       break;
     }
     // The production mixer supplies the actual differential commands.
     // Approximate each body rate as a first-order response to the matching
     // differential, 0.08 rad/s per permille. No simulated pilot corrections.
-    const float u_roll = .25f * (m[2] + m[3] - m[0] - m[1]);
-    const float u_pitch = .25f * (m[1] + m[3] - m[0] - m[2]);
+    const float u_roll = .25f * (m[0] + m[2] - m[1] - m[3]);
+    const float u_pitch = .25f * (m[0] + m[1] - m[2] - m[3]);
     gx += response * (.08f * u_roll - gx);
     gy += response * (.08f * u_pitch - gy);
     roll += gx * dt;
@@ -111,7 +114,7 @@ Result run(int lag_ms, int heading_deg, int axis, int drop, bool specific_force,
     }
     if (i < kick) continue;
     r.final = hypotf(x, y);
-    r.estimate_error = hypotf(f.s.px - x, f.s.py - y);
+    r.estimate_error = hypotf(f.bodyState().px - x, f.bodyState().py - y);
     r.peak = fmaxf(r.peak, r.final);
     r.cross = fmaxf(r.cross, fabsf(ux * y - uy * x));
     r.peak_tilt = fmaxf(r.peak_tilt, hypotf(roll, pitch) / rad);
