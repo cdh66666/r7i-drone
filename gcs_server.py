@@ -57,7 +57,8 @@ LOG_KEYS = (
     "cmdPitch cmdYaw yawIn yawRate txFrame frame uiFrame altEst altCm refMm batMv roll pitch yaw px py vx vy vz fdx fdy "
     "fq trust flowSeq tofSeq imuAge flowAge tofAge rangeStatus fault drive bbOk vb imuHz flowHz tofHz "
     "udpAgeMs positionSource positionAgeMs positionSampleNs rttMs m0 m1 m2 m3 failsafe "
-    "frameLag ackDelayMs droppedUdp rollSp pitchSp imuReadUs controllerUs outputUs"
+    "frameLag ackDelayMs droppedUdp rollSp pitchSp imuReadUs controllerUs outputUs "
+    "cameraStateMs camFrames visDx visDy visConf visEdges"
 ).split()
 
 
@@ -133,6 +134,7 @@ class Station:
         self.record_lock = threading.Lock()
         self.record_epoch = 0
         self.events = queue.Queue(maxsize=4096)
+        self.camera_pair = self.last_camera_id = None
         self.log_error = ""
         self.video = threading.Condition()
         self.viewers = 0
@@ -303,6 +305,17 @@ class Station:
     def event(self, name):
         row = self.sample_view()
         row.update(unix_ms=time.time_ns() // 1_000_000, event=name)
+        # Front-camera shifts refer to one HTTP snapshot, not each UDP sample.
+        # Keep raw pixels private. Never use the observations as flight inputs.
+        for key in ("camFrames", "visConf", "visDx", "visDy", "visEdges", "cameraStateMs"):
+            row.pop(key, None)
+        if name == "TEL" and self.camera_pair is not None:
+            cam = self.camera_pair
+            age = (row.get("ms", 0) - cam["cameraStateMs"]) & UINT32
+            if cam["seq"] == row.get("seq") and cam["boot"] == row.get("boot") and age <= 180:
+                for key in ("cameraStateMs", "camFrames", "visDx", "visDy", "visConf", "visEdges"):
+                    row[key] = cam[key]
+                self.camera_pair = None
         for i, val in enumerate(row.get("m") or []):
             row[f"m{i}"] = val
         try:
@@ -341,6 +354,26 @@ class Station:
                 self.extra["ver"] = d["ver"]
             self.extra["mode"] = self.extra.get("visMode", 0)
             if self.raw.get("proto") == 2:
+                if (
+                    self.boot
+                    and d.get("boot") == self.boot
+                    and d.get("arm") == 1
+                    and d.get("seq") == self.raw.get("seq")
+                    and d.get("camOk") == 1
+                    and uint(d.get("ms"))
+                    and uint(d.get("camFrames"))
+                    and d["camFrames"] > 0
+                    and d["camFrames"] != self.last_camera_id
+                    and all(number(d.get(k)) for k in ("visDx", "visDy", "visConf", "visEdges"))
+                ):
+                    self.last_camera_id = d["camFrames"]
+                    self.camera_pair = dict(
+                        cameraStateMs=d["ms"],
+                        **{
+                            k: d[k]
+                            for k in ("boot", "seq", "camFrames", "visDx", "visDy", "visConf", "visEdges")
+                        },
+                    )
                 return
             if not all(number(d.get(k)) for k in POSITION):
                 return
@@ -384,6 +417,7 @@ class Station:
                 self.invalidate()
                 self.position_time = None
                 self.extra = {}
+                self.camera_pair = self.last_camera_id = None
                 # A restart must not turn an unrelated idle announcement into
                 # acknowledgment of an outstanding STOP from the previous boot.
                 self.seq = max(d.get("seq", 0), self.stop_seq or 0)

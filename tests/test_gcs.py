@@ -149,6 +149,39 @@ class GroundStationTest(unittest.TestCase):
                     s.arm(self.cid, s.snapshot()["armToken"])
         self.transport.post.assert_not_called()
 
+    def test_camera_alignment_is_one_way_and_deduplicated(self):
+        self.hover()
+        cam = dict(
+            ms=3004,
+            boot=42,
+            seq=101,
+            arm=1,
+            camOk=1,
+            camFrames=123,
+            visDx=2,
+            visDy=-3,
+            visConf=68,
+            visEdges=87,
+        )
+        for stamp, change in (
+            (3020, {}),
+            (3040, {}),
+            (3060, {"boot": 99, "camFrames": 124}),
+            (3080, {"camFrames": 125, "ms": 2070}),
+        ):
+            self.s.receive_http({**cam, **change})
+            self.s.receive_udp(packet(ms=stamp, seq=101, arm=1, hov=1, m=[510] * 4, altEst=210))
+        records = []
+        while not self.s.events.empty():
+            records.append(self.s.events.get_nowait())
+        aligned = [v for v in records if v.get("camFrames") is not None]
+        self.assertEqual(len(aligned), 1)
+        self.assertEqual(
+            (aligned[0]["cameraStateMs"], aligned[0]["visDx"], aligned[0]["visDy"]), (3004, 2, -3)
+        )
+        self.assertEqual(self.s.cmd, HOVER)
+        self.assertNotIn("cameraPair", self.s.snapshot())
+
     def test_column_provenance(self):
         self.s.receive_http(dict(px=4, py=4, altEst=400, flowHz=99, arm=1, vb=0))
         view = self.s.snapshot()
