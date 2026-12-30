@@ -595,7 +595,7 @@ class Station:
                         and d["tofAge"] <= 180
                     ):
                         self.release_locked("恢复时机端状态异常")
-                    elif self.fresh(sample_at, LINK_FRESH_S):
+                    elif self.fresh(sample_at, STICK_TIMEOUT_S):
                         if self.control_paused:
                             self.control_paused = False
                             # A distinct accepted neutral THR can arrive at

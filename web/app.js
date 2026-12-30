@@ -605,7 +605,6 @@ function render() {
   const rows = replay ? historyData.filter((d) => d.ms <= t) : ok ? live : [];
   const d = replay ? rows.at(-1) || {} : ok ? st : {};
   const sim = st.simulated === true;
-  if (!replay && !sim && ok && st.camOk === 1 && !cam && !camUserChoice) showCam(true);
   $("evidenceLinks").hidden = !!session || arming || !!flow.active || !!st.arm || !!st.busy;
   const driftRisk = ok && !sim && !replay && !st.arm && st.ver === "r7i-hover-v2.3-vbat";
   $("realBench").hidden = !ok || !!st.arm || !!session || arming || flow.active || replay;
