@@ -91,13 +91,20 @@ class CfEkfController {
     float gx = gx_rps - s.gx_bias + trim_gx_;
     float gy = gy_rps - s.gy_bias + trim_gy_;
     float gz = gz_rps - s.gz_bias;
-    s.roll += gx * dt;
-    s.pitch += gy * dt;
-    s.yaw += gz * dt;
+    // Body p/q/r are not Euler rates during a turn. Convert only for
+    // attitude/heading; keep the actual body rates for flow and rate control.
+    const float sr = fast_sinf(clampf(s.roll, -1.35f, 1.35f));
+    const float sp = fast_sinf(clampf(s.pitch, -1.35f, 1.35f));
+    const float cr = sqrtf(fmaxf(0.04f, 1.0f - sr * sr));
+    const float cp = sqrtf(fmaxf(0.04f, 1.0f - sp * sp));
+    const float yaw_dot = (sr * gy + cr * gz) / cp;
+    s.roll += (gx + sp * yaw_dot) * dt;
+    s.pitch += (gy * cr - gz * sr) * dt;
+    s.yaw += yaw_dot * dt;
 
     // Integrate the same bias-corrected yaw as the attitude state. The
     // small-angle rotation is renormalized every IMU tick (no sin/cos here).
-    const float turn = gz * dt;
+    const float turn = yaw_dot * dt;
     const float c = 1.0f - 0.5f * turn * turn;
     const float sn = turn * (1.0f - turn * turn / 6.0f);
     const float hx = c * heading_x_ - sn * heading_y_;
@@ -137,18 +144,24 @@ class CfEkfController {
     float acc_p = fast_atan2f(-ax_cg, sqrtf(ay_cg * ay_cg + az_cg * az_cg));
     // Accelerometers measure specific force. With sustained thrust their
     // horizontal components are not a reliable gravity vector. Blend the
-    // ground convergence rate with the old 0.30/s in-air correction.
+    // ground rate into a bounded in-air correction, 0.24 to 0.60 per second.
     const float deviation = fmaxf(0.0f, fabsf(a_dev) - 0.02f) / 0.06f;
     const float squared = deviation * deviation;
     const float confidence = 1.0f / (1.0f + squared * squared);
-    const float alpha_att = dt * ((1.0f - w_air) * 3.584f + w_air * 0.30f) * confidence;
     float er = acc_r - s.roll;
     float ep = acc_p - s.pitch;
+    // For small angles g * inclination mismatch approximates the lateral
+    // acceleration unexplained by the gyro. Use v12's 0.4 m/s^2 scale.
+    constexpr float inv_scale = G / 0.40f;
+    const float a2 = (er * er + ep * ep) * (inv_scale * inv_scale);
+    const float quiet = 1.0f / (1.0f + a2 * a2);
+    const float rate = 0.240f + 0.360f * quiet;
+    const float alpha_att = dt * ((1.0f - w_air) * 3.584f + w_air * rate) * confidence;
     s.roll += alpha_att * er;
     s.pitch += alpha_att * ep;
     // Bounded v12 Mahony residual, separate from the ground zero-rate calibration.
     constexpr float max_trim = 0.02617994f;  // 1.5 deg/s
-    float ki = 0.08f * dt * confidence * w_air;
+    float ki = (0.080f + 0.120f * quiet) * dt * confidence * w_air;
     float decay = 1.0f - (1.0f - w_air) * dt * 4.0f;
     trim_gx_ = clampf(trim_gx_ * decay + ki * clampf(er, -0.5236f, 0.5236f), -max_trim, max_trim);
     trim_gy_ = clampf(trim_gy_ * decay + ki * clampf(ep, -0.5236f, 0.5236f), -max_trim, max_trim);
@@ -179,10 +192,13 @@ class CfEkfController {
     const float gx = aligned ? gyro_x_ / gyro_time_ : gx_rps - s.gx_bias + trim_gx_;
     const float gy = aligned ? gyro_y_ / gyro_time_ : gy_rps - s.gy_bias + trim_gy_;
     gyro_x_ = gyro_y_ = gyro_time_ = 0.0f;
-    if (!(dt_flow > 0.001f && dt_flow <= 0.065f && s.pz >= 0.04f && quality_0_1 > 0.0f)) {
+    if (!(dt_flow > 0.001f && dt_flow <= 0.065f && s.pz >= 0.04f)) {
       flow_target_ = 0.0f;
       return;
     }
+    // No correction and no refresh on zero quality. The age fade in
+    // predictImu retires the last valid frame without a one-frame notch.
+    if (!(quality_0_1 > 0.0f)) return;
     if (flow_age_ > 0.065f) pending_x_ = pending_y_ = 0.0f;
     flow_age_ = 0.0f;
     float r33 = cosf(s.roll) * cosf(s.pitch);
@@ -249,8 +265,8 @@ class CfEkfController {
     const float previous_z = tof_prev_z_;
     float raw_vz = (z_meas - tof_prev_z_) / dt_s;
     tof_prev_z_ = z_meas;
-    // Preserve the 50 Hz coefficients (0.15 velocity and 0.25 range).
-    tof_vz_ += elapsed / (0.113333333f + elapsed) * (clampf(raw_vz, -3.0f, 3.0f) - tof_vz_);
+    // Match velocity and range time constants to limit delayed braking.
+    tof_vz_ += elapsed / (0.060f + elapsed) * (clampf(raw_vz, -3.0f, 3.0f) - tof_vz_);
     s.vz = tof_vz_;
     float err = z_meas - s.pz;
     float huber = 1.0f / (1.0f + fabsf(err) / 0.25f);
@@ -295,7 +311,7 @@ class CfEkfController {
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     hover_thr_est_ = 430.0f;
     takeoff_ramp_ = 0.0f;
-    alt_ref_m_ = 0.0f;
+    alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
     last_eff_thr_ = last_collective_ = 0.0f;
     land_active_ = false;
     land_closed_ = false;
@@ -311,6 +327,8 @@ class CfEkfController {
   float hold_x_ = 0.0f, hold_y_ = 0.0f;
   float hover_thr_est_ = 430.0f;
   float takeoff_ramp_ = 0.0f;
+  float pad_frac_ = 0.0f;
+  float pad_level_ = 0.0f;
   float alt_ref_m_ = 0.0f;
   float last_eff_thr_ = 0.0f;
   bool land_active_ = false;
@@ -344,6 +362,9 @@ class CfEkfController {
     }
     const bool use_pos_hold = land_active_ ? land_closed_ : hover_mode == 1;
     float eff_thr_pm = base_thr_pm;
+    // Near a higher equilibrium command, the same increment produces less
+    // acceleration. Schedule damping for ascent and measured descent alike.
+    const float kd = clampf(0.20f * hover_thr_est_, 90.0f, 120.0f);
     if (land_active_) {
       // No stick or mode packet can cancel landing. Independent STOP and
       // disarm are handled before this call by the flight task.
@@ -357,7 +378,7 @@ class CfEkfController {
         alt_ref_m_ = fmaxf(0.0f, land_start_z_ - rate * land_t_);
         const float err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.0f);
         hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * err * dt, 260.0f, 680.0f);
-        eff_thr_pm = clampf(hover_thr_est_ + 220.0f * err - 90.0f * clampf(tof_vz_, -2.0f, 2.0f), 0.0f,
+        eff_thr_pm = clampf(hover_thr_est_ + 220.0f * err - kd * clampf(tof_vz_, -2.0f, 2.0f), 0.0f,
                             fminf(820.0f, land_start_thr_ / vbat_comp_));
         if (land_touch_s_ >= 0.12f)
           beginRampDown(0.15f);
@@ -393,22 +414,49 @@ class CfEkfController {
       }
       const float vz = clampf(tof_vz_, -2.0f, 2.0f);
       const float alt_err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.6f);
-      // Act on measured excess climb, not on the target step. Keep the
-      // original spool-up law until climbing beyond the v12 reference slew.
-      const float excess = clampf(vz - 0.38f, 0.0f, 0.60f);
-      const float alt_pd = 220.0f * alt_err - 90.0f * (vz + excess);
+      // Start the ground ramp below the expected lift threshold and
+      // search for lift at a bounded rate independent of commanded height.
+      // For a lower requested height, keep a 7 cm braking reserve and
+      // lower the approach-speed limit over a one-second horizon.
+      const float climb_limit = clampf(alt_ref_m_ - 0.07f, 0.08f, 0.38f);
+      const float excess = clampf(vz - climb_limit, 0.0f, 0.60f);
+      const float alt_pd = 220.0f * alt_err - kd * (vz + excess);
       const float i_err = alt_err - fminf(fmaxf(0.0f, alt_err), 0.50f * excess);
+      // At a short target, place a share of the initial demand outside
+      // the persistent trim, then release it with measured rise.
+      const float pad_assist = 110.0f * fmaxf(0.45f - alt_ref_m_, 0.0f);
+      if (!hover_prev_) {
+        pad_level_ = clampf(s.pz, 0.010f, 0.060f);
+        pad_frac_ = airborne_handover ? 0.0f : clampf((0.10f - s.pz) / 0.04f, 0.0f, 1.0f);
+        const float pad_est = clampf(360.0f - 220.0f * alt_err - pad_assist, 260.0f, 430.0f);
+        hover_thr_est_ += pad_frac_ * (pad_est - hover_thr_est_);
+      }
       if (airborne_handover) {
         // Catch an airborne manual handover without repeating ground spool-up.
         takeoff_ramp_ = 1.0f;
         hover_thr_est_ = clampf(last_eff_thr_ - alt_pd, 260.0f, 680.0f);
       }
-      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * 1.1f, 0.0f, 1.0f);
-      hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * i_err * dt * takeoff_ramp_, 260.0f, 680.0f);
-      eff_thr_pm = clampf((hover_thr_est_ + alt_pd) * takeoff_ramp_, 0.0f, 820.0f);
+      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * 1.5f, 0.0f, 1.0f);
+      // Leave the pad search once per launch. Never reapply the higher
+      // search rate because of a low reading during an established hover.
+      const float rise = clampf((s.pz - pad_level_ - 0.004f) / 0.03f, 0.0f, 1.0f);
+      pad_frac_ = fminf(pad_frac_, 1.0f - rise);
+      const float speed = clampf(1.0f - fmaxf(vz - 0.03f, 0.0f) / 0.2f, 0.0f, 1.0f);
+      // Only unwind for a real upward trend. At rest the original
+      // integral still removes the steady altitude error.
+      const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
+      const float trend = clampf(vz - 0.05f, 0.0f, 1.0f);
+      const float air_rate = 110.0f * (i_err - 0.75f * tracking * trend);
+      const float i_rate = air_rate + pad_frac_ * speed * (160.0f - air_rate);
+      hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
+      const float feedback = alt_pd + pad_frac_ * pad_assist;
+      const float ceiling = 820.0f - 150.0f * pad_frac_;
+      // Limit pad search and freeze the integral at this ceiling.
+      hover_thr_est_ = fminf(hover_thr_est_, fmaxf(260.0f, ceiling - feedback));
+      eff_thr_pm = clampf((hover_thr_est_ + feedback) * takeoff_ramp_, 0.0f, ceiling);
     } else {
       takeoff_ramp_ = 0.0f;
-      alt_ref_m_ = 0.0f;
+      alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
     }
     last_eff_thr_ = eff_thr_pm;
 
@@ -491,7 +539,7 @@ class CfEkfController {
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
     float yaw_rate_cmd = cmd_yaw_rps;
     if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(2.0f * yaw_err, -1.5f, 1.5f);
-    float uY = clampf(1.8f * (yaw_rate_cmd - gz_rps) * 57.2958f * auth, -140.0f, 140.0f);
+    float uY = clampf(1.8f * (yaw_rate_cmd - (gz_rps - s.gz_bias)) * 57.2958f * auth, -140.0f, 140.0f);
 
     float thr = eff_thr_pm * vbat_comp_;
     if (!isfinite(thr) || !isfinite(uR) || !isfinite(uP) || !isfinite(uY)) return true;
@@ -519,7 +567,7 @@ class CfEkfController {
   float trim_gx_ = 0, trim_gy_ = 0;
   void beginRampDown(float duration) {
     land_closed_ = false;
-    alt_ref_m_ = 0.0f;
+    alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
     land_start_thr_ = last_collective_;
     land_t_ = 0.0f;
     ramp_duration_ = duration;

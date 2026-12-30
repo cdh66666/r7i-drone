@@ -623,3 +623,29 @@ body.replay #volts {
     font-size: 12px;
   }
 }
+.compass {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 12px;
+}
+.compass svg {
+  width: 50px;
+  height: 50px;
+}
+.compass b {
+  color: var(--amber);
+  font-size: 14px;
+}
+#turnEcho {
+  font-size: 13px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+#pad button.pressed {
+  background: #196354;
+  color: #a2f4e3;
+  border-color: #42c6ab;
+}

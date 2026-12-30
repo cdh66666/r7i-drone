@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>R7i · 飞行台</title>
     <link rel="stylesheet" href="/style.css" />
+    <script defer src="/turn.js"></script>
     <script defer src="/app.js"></script>
   </head>
   <body>
@@ -85,6 +86,13 @@
           <button id="launch" disabled><span id="launchText">长按 1.2 秒悬停</span></button>
           <button id="land" disabled>降落 <kbd>L</kbd></button>
           <p id="check">正在检查飞控</p>
+          <a
+            hidden
+            id="realBench"
+            href="http://127.0.0.1:8112/"
+            style="display: block; color: var(--sea); margin-bottom: 10px"
+            >实机航向测试 · 仅记录 ↗</a
+          >
           <div id="pad" aria-label="方向控制">
             <button data-key="q">↶ 左转 <kbd>Q</kbd></button
             ><button data-key="w">↑ 前 <kbd>W</kbd></button
@@ -93,7 +101,20 @@
             ><button data-key="s">↓ 后 <kbd>S</kbd></button
             ><button data-key="d">右 → <kbd>D</kbd></button>
           </div>
-          <p class="tip">按住移动，松开定点。↑ ↓ 每次调高或调低 5 cm。</p>
+          <div class="compass" aria-label="航向反馈">
+            <svg viewBox="0 0 64 64" aria-hidden="true">
+              <circle cx="32" cy="32" r="29" stroke="#547088" fill="#0e1822" />
+              <path d="M32 3v6 M32 55v6 M3 32h6 M55 32h6" stroke="#acc3da" stroke-width="2" />
+              <path id="needle" d="M32,10 44,48 32,41 20,48Z" fill="#ffbd58" />
+            </svg>
+            <div>
+              <b id="turnState">航向待命</b>
+              <div id="turnEcho">等待反馈</div>
+            </div>
+          </div>
+          <p class="tip">
+            悬停后点按左转或右转约 10°，按住连续转。Q / E 或 ← / → 同步可用，↑ ↓ 调高或调低 5 cm。
+          </p>
         </section>
         <section class="panel side" id="test" hidden>
           <div class="head">

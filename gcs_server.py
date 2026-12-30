@@ -53,7 +53,7 @@ SLOW = (
 )
 LOG_KEYS = (
     "unix_ms event boot ms seq arm hov thr eff cmdHover cmdThr cmdAltCm cmdRoll "
-    "cmdPitch cmdYaw txFrame frame uiFrame altEst altCm refMm batMv roll pitch yaw px py vx vy vz fdx fdy "
+    "cmdPitch cmdYaw yawIn yawRate txFrame frame uiFrame altEst altCm refMm batMv roll pitch yaw px py vx vy vz fdx fdy "
     "fq trust flowSeq tofSeq imuAge flowAge tofAge rangeStatus fault drive bbOk vb imuHz flowHz tofHz "
     "udpAgeMs positionSource positionAgeMs positionSampleNs rttMs m0 m1 m2 m3 failsafe"
 ).split()
@@ -180,7 +180,7 @@ class Station:
             return "等待急停确认"
         if d["ms"] < 2000:
             return "正在等待飞控启动"
-        if not 0 <= d["altEst"] < 100:
+        if not 0 <= d["altEst"] < 60:
             return "请将飞机放在地面"
         if d["fault"]:
             return "请检查故障原因，确认停机后按急停清除"

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>R7i · 实机航向测试</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      main {
+        max-width: 760px;
+        padding-top: 24px;
+      }
+      .panel {
+        padding: 18px;
+      }
+      .row {
+        flex-wrap: wrap;
+      }
+      a {
+        color: var(--sea);
+      }
+      h3 {
+        font-size: 24px;
+        margin: 12px 0;
+      }
+      strong {
+        color: var(--sea);
+      }
+      #angle {
+        font: 600 40px Consolas;
+      }
+      #readout {
+        margin: 20px 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 26px;
+      }
+      #dial {
+        width: 34%;
+        max-width: 184px;
+      }
+      #output {
+        overflow-wrap: anywhere;
+      }
+      #end {
+        min-height: 50px;
+      }
+      #msg {
+        font-size: 16px;
+      }
+      #hint {
+        color: #ffcd84;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="row">
+        <h1>R7i <span>实机航向测试</span></h1>
+        <b id="env">只读 · 无电机控制</b>
+      </div>
+      <p id="hint">
+        先断电拆桨再上电，保持锁定。将飞机水平放在桌面，测试期间仅手动旋转机身。请勿在其他页面解锁。
+      </p>
+      <section class="panel">
+        <div class="row"><strong id="status">读取地面站…</strong><span id="power">—</span></div>
+        <div id="readout">
+          <svg id="dial" viewBox="0 0 140 140">
+            <circle cx="70" cy="70" r="64" stroke="#4d6277" stroke-width="2" fill="#0b1723" />
+            <g stroke="#a3d8f0" stroke-width="2">
+              <path d="M70 7V18M70 122v11M7 70h11M122 70h11" />
+              <path d="M39 16l4 7M101 16l-4 7" />
+            </g>
+            <path d="M70 28L94 101L70 87L46 101Z" id="arrow" fill="#ffbd58" />
+          </svg>
+          <div>
+            <div id="angle">—</div>
+            <div id="caption">当前航向读数</div>
+            <p>零位取自开始时的机头方向</p>
+          </div>
+        </div>
+        <div id="msg">正在等待连接</div>
+        <h3 id="action">先静止，再按开始</h3>
+        <progress id="progress" max="27" value="0"></progress>
+        <div class="row"><span id="count"></span><span id="timer"></span></div>
+        <div class="row btns">
+          <button disabled id="start">开始记录</button><button disabled id="end">结束并保存</button>
+        </div>
+        <p id="output"></p>
+      </section>
+      <p>全程约 27 秒。按提示向左转、回中、向右转、回中。这里测量陀螺仪方向，无法验证螺旋桨反扭矩。</p>
+      <p><a href="http://127.0.0.1:8107/">返回模拟飞行台</a></p>
+    </main>
+    <script>
+      const $ = (k) => document.getElementById(k);
+      let pending = false,
+        last = 0;
+      async function update(url = "/read") {
+        const write = url != "/read";
+        if (pending) return;
+        if (write) pending = true;
+        const id = ++last;
+        try {
+          const res = await fetch(url, {
+            method: write ? "POST" : "GET",
+            headers: { "X-Bench": "1" },
+            cache: "no-store",
+            signal: AbortSignal.timeout(1200),
+          });
+          const d = await res.json();
+          if (id !== last) return;
+          if (d.error) {
+            $("msg").textContent = d.error;
+            return;
+          }
+          $("status").textContent = d.ready
+            ? "实机在线 · 锁定 · 四路指令为零"
+            : "等待实机在线、锁定与四路指令归零";
+          $("power").textContent = d.ready
+            ? (d.data.vb / 1000).toFixed(3) + " V · " + d.data.imuHz + " Hz"
+            : "—";
+          $("start").disabled = d.active || !d.ready || !d.data?.imuHz;
+          $("end").disabled = !d.active;
+          const a = d.active ? d.delta : d.data?.yaw;
+          $("caption").textContent = d.active ? "相对转角" : "当前航向读数";
+          $("angle").textContent = Number.isFinite(a) ? a.toFixed(1) + "°" : "—";
+          $("arrow").setAttribute("transform", "rotate(" + (a || 0) + " 70 70)");
+          $("msg").textContent = d.msg;
+          $("action").textContent = d.active
+            ? d.guide + (d.step < 9 ? " · " + d.left + " 秒" : "")
+            : d.file
+              ? "本次记录已结束"
+              : "先静止，再按开始";
+          $("progress").value = d.seconds;
+          $("timer").textContent = d.seconds.toFixed(1) + " s";
+          $("count").textContent = d.count + " 条";
+          $("output").textContent = d.file ? "本机 records / " + d.file : "未开始记录";
+        } catch {
+          if (id === last) {
+            $("status").textContent = "本机记录服务未连接";
+            $("start").disabled = true;
+          }
+        } finally {
+          if (write) pending = false;
+        }
+      }
+      $("start").onclick = () => update("/begin");
+      $("end").onclick = () => update("/finish");
+      update();
+      setInterval(() => update(), 150);
+    </script>
+  </body>
+</html>

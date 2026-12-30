@@ -53,6 +53,7 @@ struct Snapshot {
   Sensors raw;
   uint32_t ms = 0, imuUs = 0;
   float eff = 0, trust = 0, ref = 0;
+  int yawIn = 0, yawRate = 0;
   int m[4] = {};
 };
 static Sensors incoming;
@@ -137,7 +138,8 @@ static void ctrl_task(void* arg) {
 
   int64_t last_us = esp_timer_get_time();
   uint32_t loop_cnt = 0, activeSeq = 0, nextRecord = 0, liftStart = 0;
-  bool wasArmed = false, lifted = false;
+  bool wasArmed = false;
+  flight::LiftWatch lift;
   float rates[3] = {}, accel[3] = {};
   Snapshot t;
   uint32_t lastBat = 0, lastFlow = 0, lastTof = 0, lastGoodFlow = 0;
@@ -167,13 +169,23 @@ static void ctrl_task(void* arg) {
     }
     {
       Lock l;
+      // A zero return can occur on the pad. In flight do not turn a string
+      // of zero returns into fake fresh ground frames and a climb command.
+      const auto oldStamp = t.raw.tofUs, oldSeq = t.raw.tofSeq;
+      const float oldRange = t.raw.z;
       t.raw = incoming;
+      if (!lift.acceptRange(t.raw.z)) {
+        t.raw.tofUs = oldStamp;
+        t.raw.tofSeq = oldSeq;
+        t.raw.z = oldRange;
+      }
     }
     const auto& f = t.raw;
     if (f.tofUs != lastTof) {
       float interval = lastTof ? (f.tofUs - lastTof) * 1e-6f : 0.02f;
       g_ekf.updateTof(f.z, interval);
       lastTof = f.tofUs;
+      if (liftStart) lift.observe(f.tofUs, f.z, g_ekf.s.pz);
     }
     if (f.flowUs != lastFlow) {
       float interval = lastFlow ? (f.flowUs - lastFlow) * 1e-6f : 0.01f;
@@ -193,13 +205,13 @@ static void ctrl_task(void* arg) {
       Lock l;
       if (stalled && control.armed) control.stop(0, flight::IMU);
       control.check(now_ms, h);
-      if (control.armed && control.cmd.mode == 1 && lifted && control.seq == activeSeq &&
+      if (control.armed && control.cmd.mode == 1 && lift.lifted && control.seq == activeSeq &&
           now_ms - lastGoodFlow > 1000) {
         control.cmd.mode = 2;
         control.cmd.roll = control.cmd.pitch = control.cmd.yaw = 0;
         control.fault = flight::FLOW;
       }
-      if (control.armed && control.seq == activeSeq && control.cmd.mode == 1 && liftStart && !lifted &&
+      if (control.armed && control.seq == activeSeq && control.cmd.mode == 1 && liftStart && !lift.lifted &&
           now_ms - liftStart > 3000) {
         // A slow lift can already be clear of the floor despite filter lag.
         // Stop increasing thrust. Let measured descent or bounded rundown finish.
@@ -219,7 +231,7 @@ static void ctrl_task(void* arg) {
     if (newSession || (!c.armed && wasArmed)) {
       g_ekf.resetFlight();
       liftStart = 0;
-      lifted = false;
+      lift = flight::LiftWatch{};
       activeSeq = c.seq;
       lastGoodFlow = now_ms;
     }
@@ -232,7 +244,6 @@ static void ctrl_task(void* arg) {
     bool done = false;
     if (c.armed && (cmd.mode || cmd.thrust || g_ekf.land_active_)) {
       if (cmd.mode == 1 && !liftStart) liftStart = now_ms;
-      if (t.s.pz >= 0.08f) lifted = true;
       done = g_ekf.computeMixer(0, 0, cmd.thrust, rates[0], rates[1], dt_s, motors, cmd.roll * 0.001f,
                                 cmd.pitch * 0.001f, cmd.mode, cmd.yaw * 0.001f, rates[2], cmd.cm * 0.01f);
     } else
@@ -261,6 +272,9 @@ static void ctrl_task(void* arg) {
     t.eff = enabled ? g_ekf.last_eff_thr_ : 0;
     t.trust = g_ekf.flow_trust_;
     t.ref = g_ekf.alt_ref_m_;
+    // Authority-adjusted yaw demand and measured body rate, both mrad/s.
+    t.yawIn = enabled ? cmd.yaw : 0;
+    t.yawRate = (int)lrintf((rates[2] - g_ekf.s.gz_bias) * 1000.0f);
     memcpy(t.m, motors, sizeof(motors));
     {
       Lock l;
@@ -596,16 +610,16 @@ static int telemetry(char* b, size_t len, bool full) {
       "\"flowSeq\":%lu,\"tofSeq\":%lu,\"rangeStatus\":%d,\"flowHz\":%.1f,\"tofHz\":%.1f,"
       "\"fdx\":%d,\"fdy\":%d,\"fq\":%d,\"trust\":%.3f,\"px\":%.4f,\"py\":%.4f,"
       "\"vx\":%.3f,\"vy\":%.3f,\"vz\":%.3f,\"altEst\":%d,\"roll\":%.2f,\"pitch\":%.2f,"
-      "\"yaw\":%.2f,\"vb\":%d,\"eff\":%d,\"m\":[%d,%d,%d,%d],"
+      "\"yaw\":%.2f,\"yawIn\":%d,\"yawRate\":%d,\"vb\":%d,\"eff\":%d,\"m\":[%d,%d,%d,%d],"
       "\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"exMax\":%lu,\"drive\":%d,\"bbOk\":%d,\"refMm\":%d,\"batMv\":%d",
       (unsigned long)c.boot, (unsigned long)t.ms, (unsigned long)c.seq, (unsigned long)c.cmd.frame, c.armed,
       c.cmd.thrust, c.cmd.mode, c.cmd.cm, (int)c.fault, (double)g_imuHz, (unsigned long)h.imuAge,
       (unsigned long)h.tofAge, (unsigned long)h.flowAge, (unsigned long)f.flowSeq, (unsigned long)f.tofSeq,
       f.status, (double)g_flowHz, (double)g_tofHz, f.dx, f.dy, f.fq, (double)t.trust, (double)s.px,
       (double)s.py, (double)s.vx, (double)s.vy, (double)s.vz, (int)lrintf(s.pz * 1000), s.roll * 57.29578,
-      s.pitch * 57.29578, s.yaw * 57.29578, (int)(s.vbat_filt * 1000), (int)t.eff, t.m[0], t.m[1], t.m[2],
-      t.m[3], (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY, (unsigned long)g_execMaxUs,
-      h.drive, g_bb != nullptr, (int)(t.ref * 1000), (int)(h.battery * 1000));
+      s.pitch * 57.29578, s.yaw * 57.29578, t.yawIn, t.yawRate, (int)(s.vbat_filt * 1000), (int)t.eff, t.m[0],
+      t.m[1], t.m[2], t.m[3], (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
+      (unsigned long)g_execMaxUs, h.drive, g_bb != nullptr, (int)(t.ref * 1000), (int)(h.battery * 1000));
   if (n <= 0 || (size_t)n + 2 > len) return -1;
   if (full) {
     int k = snprintf(b + n, len - n,

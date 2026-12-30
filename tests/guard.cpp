@@ -10,6 +10,21 @@
 using namespace flight;
 int main() {
   Health h = {1, 35, 12, 0, 0, 0.01f, 3.74f, true};
+  LiftWatch lift;
+  CHECK(lift.acceptRange(0.0f));
+  lift.observe(1000, .3f, .09f);
+  lift.observe(1000, .3f, .09f);
+  CHECK(!lift.lifted);
+  lift.observe(21000, .02f, .09f);
+  lift.observe(41000, .1f, .08f);
+  CHECK(!lift.lifted);
+  lift.observe(241000, .11f, .09f);
+  CHECK(!lift.lifted);
+  lift.observe(261000, .12f, .1f);
+  CHECK(lift.lifted && !lift.acceptRange(0.0f) && lift.acceptRange(.01f));
+  Health elevated = h;
+  elevated.height = .09f;
+  CHECK(!elevated.ready());
   Guard g;
   g.boot = 900;
   Input a;

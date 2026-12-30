@@ -285,6 +285,24 @@ void altitudeReference() {
 }
 }  // namespace
 
+// Fixed 6-degree pitch and 4-degree bank, rotating around world vertical.
+// Inverse Euler kinematics give nonzero body p and q even at fixed tilt.
+void bankedTurn() {
+  for (float speed : {-.4f, .4f}) {
+    CfEkfController f;
+    const float r = .06981317f, p = .10471976f;
+    f.s.roll = r;
+    f.s.pitch = p;
+    f.s.pz = .45f;
+    const float sr = sinf(r), cr = cosf(r), sp = sinf(p), cp = cosf(p);
+    for (int i = 0; i < 2000; ++i) {
+      f.predictImu(-sp, sr * cp, cr * cp, -sp * speed, sr * cp * speed, cr * cp * speed, .001f);
+    }
+    CHECK(fabsf(f.s.roll - r) < .003f);
+    CHECK(fabsf(f.s.pitch - p) < .003f);
+    CHECK(fabsf(f.s.yaw - 2 * speed) < .003f);
+  }
+}
 int main() {
   idleAndManual();
   landingFallback();
@@ -299,5 +317,6 @@ int main() {
   lowQualityOutliers();
   irregularExposures();
   altitudeReference();
-  puts("PASS: 13 synthetic controller suites (no hardware)");
+  bankedTurn();
+  puts("PASS: 14 synthetic controller suites (no hardware)");
 }

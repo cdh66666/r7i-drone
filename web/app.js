@@ -28,6 +28,8 @@ let notice = "",
   hold = null,
   cam = false,
   busyRec = false;
+const turn = new TurnInput();
+let originYaw = null;
 const keys = new Set(),
   stats = [
     "IMU · Hz",
@@ -40,6 +42,8 @@ const keys = new Set(),
     "无线信道",
     "往返 · ms",
     "控制耗时 · µs",
+    "机端偏航指令 · °/s",
+    "机端偏航角速度 · °/s",
     "测距状态码",
     "飞控故障码",
   ];
@@ -87,8 +91,10 @@ async function request(url, post = false, timeout = 1500) {
 function resetLocal() {
   ++serial;
   session = null;
+  originYaw = null;
   arming = false;
   keys.clear();
+  turn.clear();
   goal = 45;
   land = false;
   cancelHold();
@@ -147,6 +153,7 @@ async function takeOff(token) {
     )
       throw Error(confirm.hoverBlock || "未通过起飞复核");
     session = ack.armSeq;
+    originYaw = confirm.yaw;
     st = confirm;
     seen = clock();
     arming = false;
@@ -173,7 +180,11 @@ async function command() {
     a: goal,
     r: land ? 0 : 60 * direction("d", "a"),
     p: land ? 0 : 60 * direction("s", "w"),
-    y: land ? 0 : 400 * direction("e", "q"),
+    y: turn.tick(
+      st.yaw,
+      clock(),
+      flying() && !document.hidden && st.imuAge <= 15 && clock() - seen < 210,
+    ),
   });
   try {
     await request("/api/thr?" + q, true, 300);
@@ -185,6 +196,7 @@ function descend() {
   if (mine() && !land) {
     land = true;
     keys.clear();
+    turn.clear();
     command();
     render();
   }
@@ -199,6 +211,12 @@ function adjust(d) {
 function key(k, down) {
   if (down && !flying()) return;
   if (down === keys.has(k)) return;
+  if (k === "q" || k === "e") {
+    const sign = k === "q" ? -1 : 1;
+    if (down && keys.has(k === "q" ? "e" : "q")) turn.clear();
+    else if (down) turn.press(sign, st.yaw, clock());
+    else turn.release(sign, clock());
+  }
   if (down) keys.add(k);
   else keys.delete(k);
   command();
@@ -214,7 +232,14 @@ function bindPress(el, down, up) {
     el.setPointerCapture(e.pointerId);
     down();
   };
-  el.onlostpointercapture = el.onpointercancel = el.onpointerup = up;
+  el.onpointerup = up;
+  el.onlostpointercapture = el.onpointercancel = (e) => {
+    if (el.dataset.key && keys.has(el.dataset.key)) {
+      turn.clear();
+      up();
+    }
+    if (el === $("launch")) cancelHold();
+  };
   el.oncontextmenu = (e) => e.preventDefault();
 }
 bindPress($("launch"), startHold, cancelHold);
@@ -231,6 +256,20 @@ for (const el of all("[data-key]"))
     () => key(el.dataset.key, true),
     () => key(el.dataset.key, false),
   );
+function keyName(e) {
+  if (e.code === "ArrowLeft" || e.key === "ArrowLeft") return "q";
+  if (e.code === "ArrowRight" || e.key === "ArrowRight") return "e";
+  // Physical Q/E/WASD also work with a Chinese input method selected.
+  return /^Key[QEWASDL]$/.test(e.code) ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
+}
+for (const btn of all("[data-key]")) {
+  btn.addEventListener("click", (e) => {
+    if (e.detail === 0 && (btn.dataset.key === "q" || btn.dataset.key === "e")) {
+      key(btn.dataset.key, true);
+      key(btn.dataset.key, false);
+    }
+  });
+}
 window.addEventListener("keydown", (e) => {
   if (e.code === "Space") {
     e.preventDefault();
@@ -238,8 +277,11 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || tab !== "flight") return;
-  const k = e.key.toLowerCase();
-  if ("wasdqe".split("").includes(k)) key(k, true);
+  const k = keyName(e);
+  if ("wasdqe".split("").includes(k)) {
+    e.preventDefault();
+    key(k, true);
+  }
   if (k === "l") descend();
   if (k === "arrowup" || k === "arrowdown") {
     e.preventDefault();
@@ -252,11 +294,12 @@ window.addEventListener("keydown", (e) => {
 });
 window.addEventListener("keyup", (e) => {
   if (e.key === "Enter") cancelHold();
-  key(e.key.toLowerCase(), false);
+  key(keyName(e), false);
 });
 function neutral() {
   cancelHold();
   keys.clear();
+  turn.clear();
   if (mine()) command();
 }
 window.addEventListener("blur", neutral);
@@ -475,6 +518,7 @@ async function poll() {
       if (mine() && st.hov === 2) {
         land = true;
         keys.clear();
+        turn.clear();
       }
       if (d.online && Number.isFinite(d.altEst)) {
         live.push({ ...d, at: seen });
@@ -513,6 +557,7 @@ function render() {
   const rows = replay ? historyData.filter((d) => d.ms <= t) : ok ? live : [];
   const d = replay ? rows.at(-1) || {} : ok ? st : {};
   const sim = st.simulated === true;
+  $("realBench").hidden = !sim || !!session || arming || flow.active || replay;
   document.body.classList.toggle("sim", sim);
   text("env", sim ? "模拟 · 不连实机" : ok ? (st.protoOk ? "实机 · V2" : "实机 · 旧版") : "未连接");
   text("link", replay ? "记录电压" : ok ? fmt(st.rttMs, 1, " ms") : "链路中断");
@@ -588,8 +633,30 @@ function render() {
   $("up").disabled = !flying() || st.altEst < 110 || goal >= 150;
   for (const el of all("[data-key]")) {
     el.disabled = !flying();
-    el.classList.toggle("pressed", keys.has(el.dataset.key));
+    const moving = turn.rate !== 0 && el.dataset.key === (turn.rate < 0 ? "q" : "e");
+    el.classList.toggle("pressed", keys.has(el.dataset.key) || moving);
   }
+  const angle = Number.isFinite(d.yaw) ? TurnInput.wrap(d.yaw - (originYaw ?? 0)) : NaN;
+  $("needle").setAttribute("transform", "rotate(" + (Number.isFinite(angle) ? angle : 0) + " 32 32)");
+  $("needle").style.opacity = Number.isFinite(angle) ? 1 : 0;
+  const verb = turn.rate < 0 ? "左转" : turn.rate > 0 ? "右转" : "";
+  text(
+    "turnState",
+    verb
+      ? verb + (turn.target === null ? " · 连续" : " · 点转")
+      : on
+        ? "保持航向"
+        : ok
+          ? "等待悬停"
+          : "等待回读",
+  );
+  text(
+    "turnEcho",
+    turn.message ||
+      (on ? "相对航向 " : "航向 ") +
+        fmt(angle, 1, "°") +
+        (on ? "　指令 " + fmt((st.cmdYaw * 180) / Math.PI / 1000, 1, "°/s") : ""),
+  );
   text("play", play ? "暂停" : "播放");
   text("elapsed", fmt(t / 1000, 1, " s"));
   text(
@@ -660,6 +727,8 @@ function render() {
     d.apCh,
     d.rttMs,
     d.execUs,
+    fmt((d.yawIn * 0.18) / Math.PI, 1),
+    fmt((d.yawRate * 0.18) / Math.PI, 1),
     d.rangeStatus,
     d.fault,
   ];
@@ -810,8 +879,18 @@ function drawPath(rows, d) {
   if (good(d)) {
     c.fillStyle = "#ffc369";
     c.beginPath();
-    c.arc(a + d.py * ratio, b - d.px * ratio, 4, 0, Math.PI * 2);
+    c.save();
+    c.translate(a + d.py * ratio, b - d.px * ratio);
+    if (tab !== "history" && Number.isFinite(d.yaw) && originYaw !== null) {
+      c.rotate(((d.yaw - originYaw) * Math.PI) / 180);
+      c.moveTo(0, -12);
+      c.lineTo(7, 8);
+      c.lineTo(0, 5);
+      c.lineTo(-7, 8);
+      c.closePath();
+    } else c.arc(0, 0, 4, 0, Math.PI * 2);
     c.fill();
+    c.restore();
   }
 }
 function drawHeight(rows) {

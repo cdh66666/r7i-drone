@@ -80,7 +80,7 @@ class GroundStationTest(unittest.TestCase):
         self.s.receive_udp(packet(ms=3003, seq=101, arm=1, hov=1, m=[510] * 4, altEst=210))
 
     def test_frame_battery_and_blackbox_preflight(self):
-        for field in ({"bbOk": 0}, {"batMv": 3110}):
+        for field in ({"bbOk": 0}, {"batMv": 3110}, {"altEst": 60}, {"altEst": 90}):
             station = g.Station(self.transport, self.rec, clock=lambda: self.now)
             station.receive_udp(packet(**field))
             self.assertFalse(station.snapshot()["canArm"])

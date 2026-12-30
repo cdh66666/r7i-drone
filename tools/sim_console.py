@@ -138,8 +138,11 @@ class SimTransport:
                 target = self.cm / 100 if self.hov else max(0, self.thr - 480) / 300
                 self.z += max(-0.3 * dt, min(0.35 * dt, target - self.z))
                 if self.z > 0:
-                    self.x -= self.p * 0.003 * dt
-                    self.ypos += self.r * 0.003 * dt
+                    # The stick axes turn with the simulated airframe.
+                    angle = math.radians(self.yaw)
+                    cs, sn = math.cos(angle), math.sin(angle)
+                    self.x += (-self.p * cs - self.r * sn) * 0.003 * dt
+                    self.ypos += (-self.p * sn + self.r * cs) * 0.003 * dt
         elif recording:
             if self.record_start is None:
                 self.record_start = now
@@ -208,6 +211,8 @@ class SimTransport:
                 roll=round(tilt + math.degrees(self.r / 1000), 2),
                 pitch=round(-tilt + math.degrees(self.p / 1000), 2),
                 yaw=round(self.yaw, 2),
+                yawIn=self.y,
+                yawRate=self.y,
                 exMax=770,
             )
             if self.arm or (self.samples and self.samples[-1]["arm"]):

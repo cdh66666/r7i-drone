@@ -12,8 +12,24 @@ struct Health {
   bool drive = false;
   bool ready() const {
     return drive && imuAge <= 15 && tofAge <= 150 && flowAge <= 120 && fabsf(roll) < 0.2617994f &&
-           fabsf(pitch) < 0.2617994f && height >= 0 && height < 0.10f && battery >= 3.45f && battery <= 4.23f;
+           fabsf(pitch) < 0.2617994f && height >= 0 && height < 0.060f && battery >= 3.45f &&
+           battery <= 4.23f;
   }
+};
+
+// An aircraft already 8 cm above the ground must not satisfy takeoff
+// detection simply by arming. Count fresh exposures, never control ticks.
+struct LiftWatch {
+  bool lifted = false, previous = false;
+  uint32_t lastUs = 0;
+  void observe(uint32_t us, float raw, float estimated) {
+    if (lifted || us == lastUs) return;
+    const bool high = raw >= 0.08f && estimated >= 0.08f;
+    if (previous && high && us - lastUs <= 85000) lifted = true;
+    previous = high;
+    lastUs = us;
+  }
+  bool acceptRange(float raw) const { return raw > 0 || (!lifted && raw == 0); }
 };
 
 struct Input {

@@ -54,13 +54,29 @@ def main():
     run(sys.executable, "-B", "-X", "utf8", "-m", "unittest", "discover", "-s", "tests")
     run(sys.executable, "-B", "-X", "utf8", "docs/validation/hover_baseline.py")
     run("node", "--check", "web/app.js")
+    run("node", "--check", "web/turn.js")
+    run(sys.executable, "-B", "-X", "utf8", "tests/yaw_chain.py")
     zig = TMP / "ziglang/zig.exe"
     compiler = [str(zig), "c++"] if zig.is_file() else [shutil.which("c++") or "clang++"]
-    for name in ("guard", "controller", "vertical", "horizontal", "log_schema"):
+    for name in (
+        "guard",
+        "controller",
+        "vertical",
+        "horizontal",
+        "log_schema",
+        "horizontal_extra",
+        "vertical_extra",
+        "mission",
+    ):
         exe = TMP / ("verify_" + name + ".exe")
         run(*compiler, "-std=c++17", "-Wall", "-Wextra", "-O1", f"tests/{name}.cpp", "-o", str(exe))
-        output = run(str(exe), capture=True).decode("utf8")
-        if name == "log_schema":
+        output = run(str(exe), capture=True).decode("utf8").replace("\r\n", "\n")
+        if name == "mission":
+            (TMP / "mission_report.csv").write_text(output, encoding="utf8")
+            missions = list(csv.DictReader(io.StringIO(output)))
+            if len(missions) != 72 or any(row["ok"] != "1" for row in missions):
+                raise ValueError("mission transitions failed")
+        elif name == "log_schema":
             header, sample = list(csv.reader(io.StringIO(output)))
             row, error = parse(sample)
             if (
@@ -72,18 +88,23 @@ def main():
             ):
                 raise ValueError("firmware/ML column or unit mismatch")
             print("Black box -> offline reader verified", len(header), "columns")
-        elif name in ("vertical", "horizontal"):
+        elif name in ("vertical", "horizontal", "vertical_extra", "horizontal_extra"):
             (TMP / f"{name}_report.csv").write_text(output, encoding="utf8")
             rows = list(csv.DictReader(io.StringIO(output)))
-            if name == "vertical":
+            if name.startswith("vertical"):
+                count = 72 if name == "vertical" else 648
                 if (
-                    len(rows) != 72
-                    or sum(int(x["timeout"]) for x in rows) > 14
-                    or max(float(x["peak_m"]) for x in rows) > 0.69
+                    len(rows) != count
+                    or sum(int(x["timeout"]) for x in rows) != 0
+                    or max(float(x["peak_m"]) for x in rows) > (0.46 if name == "vertical" else 0.50)
+                    or max(float(x["lift_s"]) for x in rows) > 3.0
                 ):
                     raise ValueError("regression in vertical sensitivity sweep")
             else:
-                if len(rows) != 1458 or sum(float(x["settle_s"]) >= 0 for x in rows) < 1289:
+                count = 1458 if name == "horizontal" else 4860
+                if len(rows) != count or any(
+                    int(x["aborted"]) or not (0 <= float(x["settle_s"]) <= 9) for x in rows
+                ):
                     raise ValueError("regression in horizontal recovery sweep")
         else:
             print(output.strip())
