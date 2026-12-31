@@ -100,8 +100,23 @@ static volatile float g_imuHz = 0, g_flowHz = 0, g_tofHz = 0, g_mavHz = 0;
 static volatile uint8_t g_visMode = 0;  // 0=Hover, 1=ObstacleAvoid, 2=TargetTrack
 static volatile int8_t g_txPwrQ = 56;   // quarter-dBm (56=14.0dBm empirical sweet spot)
 static volatile bool g_chargeMode = false;
+static volatile bool g_vinPlugged = false;
+static volatile bool g_chargeManual = false;
 static volatile float g_baroTempC = 0.0f;
 static volatile float g_imuTempC = 0.0f;
+
+static void setChargeMode(bool on) {
+  if (on && armed()) return;
+  if (g_chargeMode == on) return;
+  g_chargeMode = on;
+  if (on) {
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (esp_wifi_set_max_tx_power(44) == ESP_OK) g_txPwrQ = 44;  // 11 dBm 兼顾降温与稳连
+  } else {
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    if (esp_wifi_set_max_tx_power(56) == ESP_OK) g_txPwrQ = 56;  // 恢复 14 dBm 全速飞行
+  }
+}
 static volatile uint8_t g_apCh = 6;
 static volatile int g_chBestScore = 0;
 static char g_staIp[20] = "";
@@ -389,7 +404,31 @@ static void ctrl_task(void* arg) {
 static void sensor_task(void* arg) {
   Sensors f;
   TickType_t wake = xTaskGetTickCount();
+  int vinStableCnt = 0;
+  bool vinDebounced = (gpio_get_level((gpio_num_t)r7i::PIN_PGOOD) != 0);
+  g_vinPlugged = vinDebounced;
+  if (vinDebounced && !armed()) setChargeMode(true);
+  int64_t nextVinUs = esp_timer_get_time() + 100000LL;
   for (uint32_t tick = 0;; ++tick) {
+    int64_t nowUs = esp_timer_get_time();
+    if (nowUs >= nextVinUs) {
+      nextVinUs = nowUs + 100000LL;  // 10 Hz 采样 GPIO43 (VIN_DET)
+      bool rawVin = (gpio_get_level((gpio_num_t)r7i::PIN_PGOOD) != 0);
+      if (rawVin != vinDebounced) {
+        if (++vinStableCnt >= 5) {  // 500 ms 防抖确认插拔事件
+          vinDebounced = rawVin;
+          vinStableCnt = 0;
+          g_vinPlugged = vinDebounced;
+          g_chargeManual = false;  // 发生真实插拔，交回自动模式
+          if (!armed()) setChargeMode(vinDebounced);
+        }
+      } else {
+        vinStableCnt = 0;
+        if (!g_chargeManual && !armed() && g_chargeMode != vinDebounced) {
+          setChargeMode(vinDebounced);
+        }
+      }
+    }
     if (g_chargeMode && !armed()) {
       // 低功耗充电监控模式：跳过高频光流与 ToF 轮询，仅 10 Hz 读电压 + 1 Hz 读气压计温度
       float vb = g_hw.readVbat();
@@ -711,7 +750,7 @@ static int telemetry(char* b, size_t len, bool full) {
                      "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,"
                      "\"tofEvents\":%lu,\"tofDup\":%lu,\"tofErr\":%lu,\"tofCounter\":%d,"
                      "\"rangeMm\":%d,\"tofPin\":%d,\"tofPll\":%u,"
-                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d",
+                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d,\"vin\":%d",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
                      (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
@@ -719,7 +758,7 @@ static int telemetry(char* b, size_t len, bool full) {
                      g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
                      (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
                      f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll, g_hw.baro_ok ? 1 : 0,
-                     (double)g_baroTempC, (double)g_imuTempC, g_chargeMode ? 1 : 0);
+                     (double)g_baroTempC, (double)g_imuTempC, g_chargeMode ? 1 : 0, g_vinPlugged ? 1 : 0);
     if (k <= 0 || (size_t)(n + k) + 2 > len) return -1;
     n += k;
   }
@@ -777,28 +816,19 @@ static uint32_t queryUint(const char* q, const char* key) {
   return *end || n > 2147483647 ? 0 : n;
 }
 
-static void setChargeMode(bool on) {
-  if (on && armed()) return;
-  g_chargeMode = on;
-  if (on) {
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-    if (esp_wifi_set_max_tx_power(36) == ESP_OK) g_txPwrQ = 36;  // 9 dBm 稳连且降温
-  } else {
-    esp_wifi_set_ps(WIFI_PS_NONE);
-    if (esp_wifi_set_max_tx_power(56) == ESP_OK) g_txPwrQ = 56;  // 恢复 14 dBm 全速
-  }
-}
-
 static esp_err_t charge_post_handler(httpd_req_t* req) {
   if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "armed");
   char q[32] = {}, v[8] = {};
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
       httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK) {
+    g_chargeManual = true;
     setChargeMode(atoi(v) != 0);
   }
-  char out[96];
-  snprintf(out, sizeof(out), "{\"ok\":1,\"chargeMode\":%d,\"txPwr\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f}",
-           g_chargeMode ? 1 : 0, (int)g_txPwrQ, (double)g_baroTempC, (double)g_imuTempC);
+  char out[112];
+  snprintf(out, sizeof(out),
+           "{\"ok\":1,\"chargeMode\":%d,\"vin\":%d,\"txPwr\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f}",
+           g_chargeMode ? 1 : 0, g_vinPlugged ? 1 : 0, (int)g_txPwrQ, (double)g_baroTempC,
+           (double)g_imuTempC);
   return httpd_resp_sendstr(req, out);
 }
 
@@ -1161,6 +1191,10 @@ extern "C" void app_main(void) {
 
   gpio_set_direction((gpio_num_t)r7i::PIN_LED, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t)r7i::PIN_LED, 1);
+  // 配置 GPIO43 (VIN_DET) 为浮空输入（外部有 R6=100k / R7=150k 分压检测 5V 插电）
+  gpio_reset_pin((gpio_num_t)r7i::PIN_PGOOD);
+  gpio_set_direction((gpio_num_t)r7i::PIN_PGOOD, GPIO_MODE_INPUT);
+  gpio_set_pull_mode((gpio_num_t)r7i::PIN_PGOOD, GPIO_FLOATING);
 
   init_wifi_ap_low_latency();
   control.boot = (esp_random() & 0x7fffffffu) | 1u;
