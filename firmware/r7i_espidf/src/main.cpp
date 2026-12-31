@@ -99,6 +99,9 @@ static volatile uint32_t g_imuCnt = 0, g_flowCnt = 0, g_tofCnt = 0, g_mavCnt = 0
 static volatile float g_imuHz = 0, g_flowHz = 0, g_tofHz = 0, g_mavHz = 0;
 static volatile uint8_t g_visMode = 0;  // 0=Hover, 1=ObstacleAvoid, 2=TargetTrack
 static volatile int8_t g_txPwrQ = 56;   // quarter-dBm (56=14.0dBm empirical sweet spot)
+static volatile bool g_chargeMode = false;
+static volatile float g_baroTempC = 0.0f;
+static volatile float g_imuTempC = 0.0f;
 static volatile uint8_t g_apCh = 6;
 static volatile int g_chBestScore = 0;
 static char g_staIp[20] = "";
@@ -172,6 +175,10 @@ static void ctrl_task(void* arg) {
       memcpy(accel, a_g, sizeof(accel));
       t.imuUs = us;
       g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g[0], g[1], g[2], dt_s);
+      if ((loop_cnt % 1000u) == 0u) {
+        float tc = 0.0f;
+        if (g_hw.readImuTemp(tc)) g_imuTempC = tc;
+      }
     }
     {
       Lock l;
@@ -383,6 +390,25 @@ static void sensor_task(void* arg) {
   Sensors f;
   TickType_t wake = xTaskGetTickCount();
   for (uint32_t tick = 0;; ++tick) {
+    if (g_chargeMode && !armed()) {
+      // 低功耗充电监控模式：跳过高频光流与 ToF 轮询，仅 10 Hz 读电压 + 1 Hz 读气压计温度
+      float vb = g_hw.readVbat();
+      if (vb > 0) {
+        f.battery = vb;
+        f.batUs = (uint32_t)esp_timer_get_time();
+      }
+      if ((tick % 10u) == 0u) {
+        float bc = 0.0f;
+        if (g_hw.readBaroTemp(bc)) g_baroTempC = bc;
+      }
+      {
+        Lock l;
+        incoming = f;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+      wake = xTaskGetTickCount();
+      continue;
+    }
     int16_t dx = 0, dy = 0;
     uint8_t q = 0;
     if (g_hw.readFlow(dx, dy, q)) {
@@ -415,6 +441,10 @@ static void sensor_task(void* arg) {
         f.battery = vb;
         f.batUs = (uint32_t)esp_timer_get_time();
       }
+    }
+    if (tick % 100 == 0) {
+      float bc = 0.0f;
+      if (g_hw.readBaroTemp(bc)) g_baroTempC = bc;
     }
     {
       Lock l;
@@ -514,6 +544,11 @@ static void vision_task(void* arg) {
   int64_t t_fps = esp_timer_get_time();
   uint32_t f_cnt = 0, visionSeq = 0;
   while (true) {
+    if (g_chargeMode && !armed()) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+      wake = xTaskGetTickCount();
+      continue;
+    }
     if (g_camOk) {
       camera_fb_t* fb = esp_camera_fb_get();
       if (fb && fb->len >= 160 * 120) {
@@ -675,14 +710,16 @@ static int telemetry(char* b, size_t len, bool full) {
                      "\"apCh\":%d,\"chScore\":%d,\"txPwr\":%d,\"staIp\":\"%s\","
                      "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,"
                      "\"tofEvents\":%lu,\"tofDup\":%lu,\"tofErr\":%lu,\"tofCounter\":%d,"
-                     "\"rangeMm\":%d,\"tofPin\":%d,\"tofPll\":%u",
+                     "\"rangeMm\":%d,\"tofPin\":%d,\"tofPll\":%u,"
+                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
                      (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
                      (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount, g_visMode,
                      g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
                      (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
-                     f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll);
+                     f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll, g_hw.baro_ok ? 1 : 0,
+                     (double)g_baroTempC, (double)g_imuTempC, g_chargeMode ? 1 : 0);
     if (k <= 0 || (size_t)(n + k) + 2 > len) return -1;
     n += k;
   }
@@ -740,7 +777,33 @@ static uint32_t queryUint(const char* q, const char* key) {
   return *end || n > 2147483647 ? 0 : n;
 }
 
+static void setChargeMode(bool on) {
+  if (on && armed()) return;
+  g_chargeMode = on;
+  if (on) {
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (esp_wifi_set_max_tx_power(36) == ESP_OK) g_txPwrQ = 36;  // 9 dBm 稳连且降温
+  } else {
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    if (esp_wifi_set_max_tx_power(56) == ESP_OK) g_txPwrQ = 56;  // 恢复 14 dBm 全速
+  }
+}
+
+static esp_err_t charge_post_handler(httpd_req_t* req) {
+  if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "armed");
+  char q[32] = {}, v[8] = {};
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+      httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK) {
+    setChargeMode(atoi(v) != 0);
+  }
+  char out[96];
+  snprintf(out, sizeof(out), "{\"ok\":1,\"chargeMode\":%d,\"txPwr\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f}",
+           g_chargeMode ? 1 : 0, (int)g_txPwrQ, (double)g_baroTempC, (double)g_imuTempC);
+  return httpd_resp_sendstr(req, out);
+}
+
 static esp_err_t arm_post_handler(httpd_req_t* req) {
+  if (g_chargeMode) setChargeMode(false);
   char q[100] = {};
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK)
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing command");
@@ -956,6 +1019,7 @@ static void start_http_server() {
     httpd_uri_t u13 = {"/api/txpwr", HTTP_POST, txpwr_post_handler, nullptr};
     httpd_uri_t u14 = {"/api/scan", HTTP_GET, scan_get_handler, nullptr};
     httpd_uri_t u15 = {"/api/wifi", HTTP_POST, wifi_post_handler, nullptr};
+    httpd_uri_t u16 = {"/api/charge", HTTP_POST, charge_post_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -969,6 +1033,7 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u13);
     httpd_register_uri_handler(srv, &u14);
     httpd_register_uri_handler(srv, &u15);
+    httpd_register_uri_handler(srv, &u16);
   }
   // Dedicated port 81 raw video stream server on Core 0 (never blocks port 80 /api/state!)
   httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();

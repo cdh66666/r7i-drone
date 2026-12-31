@@ -29,6 +29,9 @@ class SensorsHw {
   uint8_t spi_diag[4] = {0, 0, 0, 0};
   bool flow_ok = false;
   bool tof_ok = false;
+  bool baro_ok = false;
+  float baro_temp_c = 0.0f;
+  float imu_temp_c = 0.0f;
 
   // Async non-blocking I2C1 hardware FIFO double-buffer
   volatile bool imu_async_ready = false;
@@ -81,12 +84,14 @@ class SensorsHw {
   void initRest() {
     initFlow();
     initTof();
+    initBaro();
     initVbat();
   }
   bool initAll() {
     initImu();
     initFlow();
     initTof();
+    initBaro();
     initVbat();
     return imu_ok;
   }
@@ -227,6 +232,34 @@ class SensorsHw {
     return ((float)raw / 4095.0f) * 3.10f * 2.015f;
   }
 
+  // 读取 QMI8658A 片内温度（仅在 Core 1 持有 IMU 总线时低频调用）
+  bool readImuTemp(float& out_c) {
+    if (!imu_ok) return false;
+    uint8_t b[2] = {};
+    if (!imuReadRegs(0x33, b, 2)) return false;
+    int16_t raw = (int16_t)((uint16_t)b[1] << 8 | b[0]);
+    imu_temp_c = (float)raw / 256.0f;
+    out_c = imu_temp_c;
+    return true;
+  }
+
+  // 读取 SPA06-003 气压计温度（I2C0 后台 1 Hz 采样）
+  bool readBaroTemp(float& out_c) {
+#if R7I_USE_I2C_NG
+    if (!baro_ok || !baro_dev_) return false;
+    uint8_t reg = 0x03, b[3] = {};
+    if (i2c_master_transmit_receive(baro_dev_, &reg, 1, b, 3, 20) != ESP_OK) return false;
+    int32_t raw = ((int32_t)b[0] << 16) | ((int32_t)b[1] << 8) | b[2];
+    if (raw & 0x800000) raw -= 0x1000000;
+    baro_temp_c = baro_c0_ * 0.5f + baro_c1_ * ((float)raw / 524288.0f);
+    out_c = baro_temp_c;
+    return true;
+#else
+    (void)out_c;
+    return false;
+#endif
+  }
+
  private:
   spi_device_handle_t imu_spi_dev_ = nullptr;
 #if R7I_USE_I2C_NG
@@ -234,6 +267,9 @@ class SensorsHw {
   i2c_master_dev_handle_t imu_i2c_dev_ = nullptr;
   i2c_master_bus_handle_t tof_i2c_bus_ = nullptr;
   i2c_master_dev_handle_t tof_dev_ = nullptr;
+  i2c_master_dev_handle_t baro_dev_ = nullptr;
+  int16_t baro_c0_ = 0;
+  int16_t baro_c1_ = 0;
 #else
   uint8_t imu_i2c_addr_ = 0x6B;
 #endif
@@ -662,6 +698,42 @@ class SensorsHw {
     if (i2c_master_write_to_device(I2C_NUM_0, 0x29, vl53_cfg, sizeof(vl53_cfg), pdMS_TO_TICKS(20)) ==
         ESP_OK) {
       tof_ok = true;
+    }
+#endif
+  }
+
+  void initBaro() {
+#if R7I_USE_I2C_NG
+    if (!tof_i2c_bus_) return;
+    const uint8_t addrs[2] = {0x77, 0x76};
+    for (uint8_t addr : addrs) {
+      i2c_device_config_t dcfg = {};
+      dcfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+      dcfg.device_address = addr;
+      dcfg.scl_speed_hz = 400000;
+      i2c_master_dev_handle_t dev = nullptr;
+      if (i2c_master_bus_add_device(tof_i2c_bus_, &dcfg, &dev) != ESP_OK) continue;
+      uint8_t idReg = 0x0D, id = 0;
+      if (i2c_master_transmit_receive(dev, &idReg, 1, &id, 1, 20) == ESP_OK && id != 0x00 && id != 0xFF) {
+        uint8_t calReg = 0x10, cal[3] = {};
+        if (i2c_master_transmit_receive(dev, &calReg, 1, cal, 3, 20) == ESP_OK) {
+          int16_t c0 = (int16_t)(((uint16_t)cal[0] << 4) | (cal[1] >> 4));
+          if (c0 >= 2048) c0 -= 4096;
+          int16_t c1 = (int16_t)((((uint16_t)cal[1] & 0x0F) << 8) | cal[2]);
+          if (c1 >= 2048) c1 -= 4096;
+          baro_c0_ = c0;
+          baro_c1_ = c1;
+          uint8_t cfg1[2] = {0x07, 0x80};  // 外部 MEMS 温度 1 Hz 1x 过采样
+          uint8_t cfg2[2] = {0x08, 0x06};  // 后台连续测温模式
+          if (i2c_master_transmit(dev, cfg1, 2, 20) == ESP_OK &&
+              i2c_master_transmit(dev, cfg2, 2, 20) == ESP_OK) {
+            baro_dev_ = dev;
+            baro_ok = true;
+            return;
+          }
+        }
+      }
+      i2c_master_bus_rm_device(dev);
     }
 #endif
   }

@@ -53,6 +53,10 @@ SLOW = (
     "execUs",
     "camFps",
     "camFrames",
+    "baroOk",
+    "baroTempC",
+    "imuTempC",
+    "chargeMode",
 )
 LOG_KEYS = (
     "unix_ms event boot ms seq arm hov thr eff cmdHover cmdThr cmdAltCm cmdRoll "
