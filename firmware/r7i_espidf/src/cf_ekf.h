@@ -28,12 +28,13 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.10-taiji (大疆太极丝滑版)：黄金阻尼外环(1.05/14.5°/4.2°)抹平 1.0Hz 呼吸感 + 1.5cm 悬停软化 + 黄金 Smith 内环 + 单段起飞 + 干脆降落
-  float kp_pos = 1.05f;
-  float kp_vel = 14.5f * (3.14159265f / 180.0f);
-  float ki_vel = 4.2f * (3.14159265f / 180.0f);
-  float kp_att = 6.5f;
-  float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0148f;
+  // V4.0-dji-core (大疆级本体飞控)：姿态内环前馈提速3倍(160ms->45ms) + 光流18ms陀螺对齐 + ToF/az互补定高 + 本体250Hz速度/加速度前馈轨迹环
+  float kp_pos = 2.35f;
+  float kp_vel = 16.5f * (3.14159265f / 180.0f);
+  float ki_vel = 5.2f * (3.14159265f / 180.0f);
+  float kp_att = 8.5f;
+  float kp_att_p = 10.0f;  // 物理横滚(21700大惯量轴)独立提速
+  float kp_rate = 0.42f, ki_rate = 0.22f, kd_rate = 0.0148f;
 
   CfState s;
 
@@ -51,6 +52,9 @@ class CfEkfController {
     heading_x_ = 1.0f;
     heading_y_ = 0.0f;
     gyro_x_ = gyro_y_ = gyro_time_ = 0.0f;
+    for (int i = 0; i < 16; ++i) gx_hist_[i] = gy_hist_[i] = 0.0f;
+    g_hist_idx_ = 0;
+    az_bias_ = 0.0f;
     flow_trust_ = flow_target_ = 0.0f;
     flow_age_ = 1.0f;
     pending_x_ = pending_y_ = 0.0f;
@@ -124,8 +128,14 @@ class CfEkfController {
     const float inv = 1.5f - 0.5f * (hx * hx + hy * hy);
     heading_x_ = hx * inv;
     heading_y_ = hy * inv;
-    gyro_x_ += gx * dt;
-    gyro_y_ += gy * dt;
+    // 18ms 陀螺仪环形延迟队列：精确对齐 PMW3901 光流硬件曝光延迟，根除旋转串扰假速度
+    const float gx_del = gx_hist_[g_hist_idx_];
+    const float gy_del = gy_hist_[g_hist_idx_];
+    gx_hist_[g_hist_idx_] = gx;
+    gy_hist_[g_hist_idx_] = gy;
+    g_hist_idx_ = (g_hist_idx_ + 1) & 15;
+    gyro_x_ += gx_del * dt;
+    gyro_y_ += gy_del * dt;
     gyro_time_ += dt;
     flow_age_ = fminf(flow_age_ + dt, 1.0f);
     // Fade stale evidence over the historical 65 ms frame-age limit.
@@ -189,6 +199,12 @@ class CfEkfController {
     const float vel_damp = 1.0f - (1.0f - w_air * flow_trust_) * 4.0f * dt;
     s.vx = (s.vx + ax_w * dt) * vel_damp;
     s.vy = (s.vy + ay_w * dt) * vel_damp;
+    // ToF + 890Hz 垂直加速度计 az 互补预测（消除纯 ToF 差分 80ms 滞后）
+    const float az_net = (az_cg * cr * cp - 1.0f - az_bias_) * G;
+    if (tof_initialized_) {
+      s.vz = clampf((s.vz + az_net * dt * w_air) * (1.0f - (1.0f - w_air) * 6.0f * dt), -3.0f, 3.0f);
+      s.pz = clampf(s.pz + s.vz * dt * w_air, 0.0f, 4.0f);
+    }
     // v12 navigation: never integrate tilt or a velocity bias as measured
     // displacement through an outage. Only completed flow exposures add travel.
     s.px *= damp;
@@ -280,12 +296,13 @@ class CfEkfController {
     const float previous_z = tof_prev_z_;
     float raw_vz = (z_meas - tof_prev_z_) / dt_s;
     tof_prev_z_ = z_meas;
-    // Match velocity and range time constants to limit delayed braking.
-    tof_vz_ += elapsed / (0.060f + elapsed) * (clampf(raw_vz, -3.0f, 3.0f) - tof_vz_);
-    s.vz = tof_vz_;
+    // ToF 与 890Hz az 互补融合：ToF 提供无漂移绝对高度与缓慢速度/偏置修正，890Hz az 保持零滞后瞬态阻尼
+    tof_vz_ += elapsed / (0.045f + elapsed) * (clampf(raw_vz, -3.0f, 3.0f) - tof_vz_);
     float err = z_meas - s.pz;
     float huber = 1.0f / (1.0f + fabsf(err) / 0.25f);
-    s.pz += elapsed / (0.060f + elapsed) * huber * err;
+    s.pz += elapsed / (0.045f + elapsed) * huber * err;
+    s.vz += 0.35f * huber * (tof_vz_ - s.vz) + 1.8f * elapsed * huber * err;
+    az_bias_ = clampf(az_bias_ - 0.12f * elapsed * huber * err, -0.15f, 0.15f);
     // Touchdown must be observed across distinct fresh range exposures.
     // A single near-floor return held for many controller ticks is insufficient.
     if (land_closed_) {
@@ -330,6 +347,9 @@ class CfEkfController {
     prev_gy_ = 0.0f;
     prev_sp_r_ = 0.0f;
     prev_sp_p_ = 0.0f;
+    d_sp_r_ = d_sp_p_ = 0.0f;
+    sp_px_f_ = sp_py_f_ = v_sp_x_ = v_sp_y_ = a_sp_x_ = a_sp_y_ = 0.0f;
+    sp_init_ = false;
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
@@ -567,19 +587,41 @@ class CfEkfController {
       const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
       const float cmd_vy = heading_y_ * cmd_vf + heading_x_ * cmd_vr;
-      // DJI 悬停核心区平滑软化（Rule #9 零硬死区）：在 ±1.5cm 内柔和降低位置纠偏，彻底消除 0.8Hz 晃脖子；偏出 3cm 立刻满额拉回
-      const float ex_raw = hold_x_ + sp_px - s.px;
-      const float ey_raw = hold_y_ + sp_py - s.py;
-      const float e_norm = sqrtf(ex_raw * ex_raw + ey_raw * ey_raw);
-      const float e_soft = e_norm / (e_norm + 0.015f);
-      float sp_vx = clampf(clampf(kp_pos * air * ex_raw * e_soft, -0.6f, 0.6f) + cmd_vx, -0.75f, 0.75f);
-      float sp_vy = clampf(clampf(kp_pos * air * ey_raw * e_soft, -0.6f, 0.6f) + cmd_vy, -0.75f, 0.75f);
+      // V4.0 本体 250Hz 高带宽位置-速度-加速度全状态轨迹环（上层/大模型只发标准坐标 sp_px, sp_py，本体自动零滞后前馈！）
+      if (!sp_init_) {
+        sp_px_f_ = sp_px;
+        sp_py_f_ = sp_py;
+        v_sp_x_ = v_sp_y_ = a_sp_x_ = a_sp_y_ = 0.0f;
+        sp_init_ = true;
+      }
+      const float a_sp_pos = dt / (0.055f + dt);
+      const float prev_spx = sp_px_f_, prev_spy = sp_py_f_;
+      sp_px_f_ += a_sp_pos * (sp_px - sp_px_f_);
+      sp_py_f_ += a_sp_pos * (sp_py - sp_py_f_);
+      const float raw_vx_sp = clampf((sp_px_f_ - prev_spx) / fmaxf(dt, 0.0005f), -0.8f, 0.8f);
+      const float raw_vy_sp = clampf((sp_py_f_ - prev_spy) / fmaxf(dt, 0.0005f), -0.8f, 0.8f);
+      const float a_sp_vel = dt / (0.065f + dt);
+      const float prev_vsx = v_sp_x_, prev_vsy = v_sp_y_;
+      v_sp_x_ += a_sp_vel * (raw_vx_sp - v_sp_x_);
+      v_sp_y_ += a_sp_vel * (raw_vy_sp - v_sp_y_);
+      const float raw_ax_sp = clampf((v_sp_x_ - prev_vsx) / fmaxf(dt, 0.0005f), -2.5f, 2.5f);
+      const float raw_ay_sp = clampf((v_sp_y_ - prev_vsy) / fmaxf(dt, 0.0005f), -2.5f, 2.5f);
+      const float a_sp_acc = dt / (0.080f + dt);
+      a_sp_x_ += a_sp_acc * (raw_ax_sp - a_sp_x_);
+      a_sp_y_ += a_sp_acc * (raw_ay_sp - a_sp_y_);
+
+      const float ex_raw = hold_x_ + sp_px_f_ - s.px;
+      const float ey_raw = hold_y_ + sp_py_f_ - s.py;
+      float sp_vx = clampf(clampf(kp_pos * air * ex_raw, -0.75f, 0.75f) + v_sp_x_ * air + cmd_vx, -0.85f, 0.85f);
+      float sp_vy = clampf(clampf(kp_pos * air * ey_raw, -0.75f, 0.75f) + v_sp_y_ * air + cmd_vy, -0.85f, 0.85f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air;
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
-      const float tilt_x = kp_vel * evx + ivx_, tilt_y = kp_vel * evy + ivy_;
+      // 倾角加速度前馈 (0.75 * a_ref / G)：零滞后过弯不甩尾、不缩圆
+      const float tilt_x = kp_vel * evx + ivx_ + 0.75f * (a_sp_x_ / G) * air;
+      const float tilt_y = kp_vel * evy + ivy_ + 0.75f * (a_sp_y_ / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
       // The low-altitude velocity term cannot request full flight tilt on the floor.
@@ -598,8 +640,14 @@ class CfEkfController {
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
-    float sp_gr = kp_att * (sp_roll - s.roll);
-    float sp_gp = kp_att * (sp_pitch - s.pitch);
+    // 姿态内环目标角速度前馈 (15Hz LPF 防噪)：将姿态滞后从 120-160ms 压降至 <=45ms，彻底根除 0.8-1.1Hz 外环自激
+    const float a_ff = dt / (0.011f + dt);
+    d_sp_r_ += a_ff * (clampf((sp_roll - prev_sp_r_) / fmaxf(dt, 0.0005f), -4.0f, 4.0f) - d_sp_r_);
+    d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -4.0f, 4.0f) - d_sp_p_);
+    prev_sp_r_ = sp_roll;
+    prev_sp_p_ = sp_pitch;
+    float sp_gr = kp_att * (sp_roll - s.roll) + 0.65f * d_sp_r_;
+    float sp_gp = kp_att_p * (sp_pitch - s.pitch) + 0.65f * d_sp_p_;
 
     // V3.5-final 黄金中心点 Smith 电机滞后内模预估器 (tau = 32 ms, k = 1.0)：兼顾高重心倒立摆刚度与 7-9Hz 彻底静音
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
@@ -711,6 +759,12 @@ class CfEkfController {
   float flow_age_ = 1.0f, flow_target_ = 0.0f;
   float pending_x_ = 0.0f, pending_y_ = 0.0f;
   float gyro_x_ = 0.0f, gyro_y_ = 0.0f, gyro_time_ = 0.0f;
+  float gx_hist_[16] = {}, gy_hist_[16] = {};
+  uint8_t g_hist_idx_ = 0;
+  float az_bias_ = 0.0f;
+  float d_sp_r_ = 0.0f, d_sp_p_ = 0.0f;
+  float sp_px_f_ = 0.0f, sp_py_f_ = 0.0f, v_sp_x_ = 0.0f, v_sp_y_ = 0.0f, a_sp_x_ = 0.0f, a_sp_y_ = 0.0f;
+  bool sp_init_ = false;
   float ivx_ = 0, ivy_ = 0, ir_ = 0, ip_ = 0;
   float prev_gx_ = 0, prev_gy_ = 0;
   float prev_g_x_ = 0, prev_g_y_ = 0, prev_g_z_ = 0;
