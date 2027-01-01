@@ -567,10 +567,9 @@ static void init_camera_core0() {
   c.xclk_freq_hz = 20000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  // 升级为 OV2640 硬件原生 320x240 彩色高清 JPEG（DRAM 无 PSRAM 模式下须 fb_count=1 + GRAB_WHEN_EMPTY 避免 GDMA 阻塞）
-  c.pixel_format = PIXFORMAT_JPEG;
-  c.frame_size = FRAMESIZE_QVGA;
-  c.jpeg_quality = 18;
+  // 使用 100% 实机验证稳跑的 QQVGA (160x120) DRAM 采集 + 彩色 RGB565 -> fmt2jpg 压缩，绕开无 PSRAM 硬件 JPEG DMA 阻塞
+  c.pixel_format = PIXFORMAT_RGB565;
+  c.frame_size = FRAMESIZE_QQVGA;
   c.fb_count = 1;
   c.fb_location = CAMERA_FB_IN_DRAM;
   c.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
@@ -604,34 +603,39 @@ static void vision_task(void* arg) {
     }
     if (g_camOk) {
       camera_fb_t* fb = esp_camera_fb_get();
-      if (fb && fb->len > 100) {
+      if (fb && fb->len >= 160 * 120 * 2) {
         int64_t tv0 = esp_timer_get_time();
         g_camFrames = g_camFrames + 1u;
         uint32_t blinkDiv = armed() ? 2u : 5u;
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
         int64_t now = esp_timer_get_time();
-        if (g_udpVidSock >= 0 && now < g_udpVidUntilUs && fb->len <= 32768) {
-          uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
-          g_udpFrameId = fid;
-          constexpr size_t kChunk = 1280;
-          uint8_t total = (uint8_t)((fb->len + kChunk - 1) / kChunk);
-          static uint8_t pkt[8 + kChunk];
-          for (uint8_t idx = 0; idx < total; ++idx) {
-            size_t off = (size_t)idx * kChunk;
-            size_t n = fb->len - off;
-            if (n > kChunk) n = kChunk;
-            pkt[0] = 0x52;  // 'R'
-            pkt[1] = 0x37;  // '7'
-            pkt[2] = (uint8_t)(fid & 0xFF);
-            pkt[3] = (uint8_t)(fid >> 8);
-            pkt[4] = idx;
-            pkt[5] = total;
-            pkt[6] = 0xFE;  // 彩色 JPEG 分片标记
-            pkt[7] = 0xFF;
-            memcpy(pkt + 8, fb->buf + off, n);
-            sendto(g_udpVidSock, pkt, 8 + n, 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
-            if (idx + 1 < total) esp_rom_delay_us(350);  // 轻度平滑发包间距，避免挤占控制 UDP
+        if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
+          uint8_t* jpg = nullptr;
+          size_t jpg_len = 0;
+          if (frame2jpg(fb, 65, &jpg, &jpg_len) && jpg && jpg_len > 100 && jpg_len <= 32768) {
+            uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
+            g_udpFrameId = fid;
+            constexpr size_t kChunk = 1280;
+            uint8_t total = (uint8_t)((jpg_len + kChunk - 1) / kChunk);
+            static uint8_t pkt[8 + kChunk];
+            for (uint8_t idx = 0; idx < total; ++idx) {
+              size_t off = (size_t)idx * kChunk;
+              size_t n = jpg_len - off;
+              if (n > kChunk) n = kChunk;
+              pkt[0] = 0x52;  // 'R'
+              pkt[1] = 0x37;  // '7'
+              pkt[2] = (uint8_t)(fid & 0xFF);
+              pkt[3] = (uint8_t)(fid >> 8);
+              pkt[4] = idx;
+              pkt[5] = total;
+              pkt[6] = 0xFE;  // 彩色 JPEG 分片标记
+              pkt[7] = 0xFF;
+              memcpy(pkt + 8, jpg + off, n);
+              sendto(g_udpVidSock, pkt, 8 + n, 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
+              if (idx + 1 < total) esp_rom_delay_us(350);
+            }
           }
+          if (jpg) free(jpg);
         }
         esp_camera_fb_return(fb);
         g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
