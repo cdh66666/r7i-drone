@@ -28,13 +28,13 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.2-subcm (亚厘米级刀锋飞控)：890Hz IMU+光流零滞后互补位置融合 + 位置PID(kp=3.8/ki=1.2) + 满额速度/加速度前馈，直逼 PMW3901 1.1mm/px 物理极限
-  float kp_pos = 3.80f;
-  float ki_pos = 1.20f;
-  float kp_vel = 17.5f * (3.14159265f / 180.0f);
-  float ki_vel = 5.8f * (3.14159265f / 180.0f);
-  float kp_att = 9.5f;
-  float kp_att_p = 10.0f;
+  // V4.3-silk-subcm (纯机载单光流极限版)：890Hz 零滞后位置融合 + V4.1 零锯齿黄金刚度(kp_pos=2.65/无位置积分防横滚极限环) + 2.5mm 高精度坐标
+  float kp_pos = 2.65f;
+  float ki_pos = 0.0f;
+  float kp_vel = 15.5f * (3.14159265f / 180.0f);
+  float ki_vel = 5.2f * (3.14159265f / 180.0f);
+  float kp_att = 8.8f;
+  float kp_att_p = 9.0f;
   float kp_rate = 0.42f, ki_rate = 0.22f, kd_rate = 0.0148f;
 
   CfState s;
