@@ -979,10 +979,16 @@ def run_onboard_jepa_viewer(duration_s=40.0):
                 break
             px, py = float(s.get("px") or 0), float(s.get("py") or 0)
             yaw_rad = math.radians(float(s.get("yaw") or 0))
-            jl = float(s.get("visDx") or 1.0)
-            jc = float(s.get("visDy") or 1.0)
-            jr = float(s.get("visConf") or 1.0)
-            jcoll = float(s.get("obs") or 0.0)
+            # 直接从机载 /api/state 读取 ESP32-S3 TinyJEPA-S3 实时三向净空与碰撞风险
+            try:
+                with urllib.request.urlopen(f"http://{drone_ip}/api/state", timeout=0.4) as rj:
+                    dj = json.loads(rj.read().decode("utf-8"))
+                jl = float(dj.get("visDx") or 1.0)
+                jc = float(dj.get("visDy") or 1.0)
+                jr = float(dj.get("visConf") or 1.0)
+                jcoll = float(dj.get("obs") or 0.0)
+            except Exception:
+                jl, jc, jr, jcoll = 1.0, 1.0, 1.0, float(s.get("obs") or 0.0)
             planner._update_map_from_jepa(px, py, yaw_rad, [jl, jc, jr])
             cov_pct, obs_cnt = planner.stats()
             avoid = (jc < 0.62 or jcoll > 0.48)
