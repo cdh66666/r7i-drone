@@ -16,6 +16,8 @@ class OnboardMapPlanner {
   uint8_t grid[N][N];
   int8_t log_odds[N][N];
   uint8_t visited[N][N];
+  uint8_t blacklist[N][N];  // #054 不可达前沿黑名单
+  int origin_gx = HALF, origin_gy = HALF;  // #046 滑动窗口世界原点（突破 12x12m 限制）
   uint8_t mode = 0;  // 0=探索, 1=A*无碰撞返航, 2=已回原点降落
   float tgt_x = 0.0f, tgt_y = 0.0f;
   float rth_dist_m = 0.0f;
@@ -27,21 +29,79 @@ class OnboardMapPlanner {
     memset(grid, 0, sizeof(grid));
     memset(log_odds, 0, sizeof(log_odds));
     memset(visited, 0, sizeof(visited));
+    memset(blacklist, 0, sizeof(blacklist));
+    origin_gx = HALF;
+    origin_gy = HALF;
     mode = 0;
     tgt_x = tgt_y = rth_dist_m = 0.0f;
     explored_cnt = obs_cnt = 0;
     decay_tick = 0;
   }
 
+  inline int w2gX(float w) const {
+    int g = (int)lrintf(w / RES) + origin_gx;
+    return g < 0 ? 0 : (g >= N ? N - 1 : g);
+  }
+  inline int w2gY(float w) const {
+    int g = (int)lrintf(w / RES) + origin_gy;
+    return g < 0 ? 0 : (g >= N ? N - 1 : g);
+  }
+  inline float g2wX(int g) const { return (float)(g - origin_gx) * RES; }
+  inline float g2wY(int g) const { return (float)(g - origin_gy) * RES; }
   static inline int w2g(float w) {
     int g = (int)lrintf(w / RES) + HALF;
     return g < 0 ? 0 : (g >= N ? N - 1 : g);
   }
   static inline float g2w(int g) { return (float)(g - HALF) * RES; }
 
+  // #046 滑动窗口平移（Rolling Occupancy Grid）：飞机接近边缘时整图平移，突破固定 12x12m 限制
+  void shiftWindow(int dx, int dy) {
+    if (dx == 0 && dy == 0) return;
+    static uint8_t ng[N][N], nv[N][N], nb[N][N];
+    static int8_t nl[N][N];
+    memset(ng, 0, sizeof(ng));
+    memset(nv, 0, sizeof(nv));
+    memset(nb, 0, sizeof(nb));
+    memset(nl, 0, sizeof(nl));
+    for (int y = 0; y < N; ++y) {
+      int sy = y + dy;
+      if (sy < 0 || sy >= N) continue;
+      for (int x = 0; x < N; ++x) {
+        int sx = x + dx;
+        if (sx < 0 || sx >= N) continue;
+        ng[y][x] = grid[sy][sx];
+        nl[y][x] = log_odds[sy][sx];
+        nv[y][x] = visited[sy][sx];
+        nb[y][x] = blacklist[sy][sx];
+      }
+    }
+    memcpy(grid, ng, sizeof(grid));
+    memcpy(log_odds, nl, sizeof(log_odds));
+    memcpy(visited, nv, sizeof(visited));
+    memcpy(blacklist, nb, sizeof(blacklist));
+    origin_gx -= dx;
+    origin_gy -= dy;
+  }
+
+  // #054 标记当前不可达前沿进入黑名单，不再反复死磕
+  void blacklistTarget(float wx, float wy) {
+    int gx = w2gX(wx), gy = w2gY(wy);
+    if (blacklist[gy][gx] < 250) blacklist[gy][gx] += 1;
+  }
+
   void updateFromJepa(float px, float py, float yaw, float cl, float cc, float cr) {
+    // #046 若飞机逼近地图边界 6 格以内且不在返航模式，自动滑动窗口扩展探索空间
+    int gx0 = w2gX(px), gy0 = w2gY(py);
+    if (mode == 0) {
+      int sdx = (gx0 < 6) ? -6 : (gx0 > N - 7 ? 6 : 0);
+      int sdy = (gy0 < 6) ? -6 : (gy0 > N - 7 ? 6 : 0);
+      if (sdx != 0 || sdy != 0) {
+        shiftWindow(sdx, sdy);
+        gx0 = w2gX(px);
+        gy0 = w2gY(py);
+      }
+    }
     // RES=25cm 时仅标记机身所在格为已访问自由区，避免 3x3=75cm 大块覆盖掉 30cm 处的近距障碍！
-    int gx0 = w2g(px), gy0 = w2g(py);
     visited[gy0][gx0] = 1;
     log_odds[gy0][gx0] = -20;
     grid[gy0][gx0] = 1;
@@ -68,7 +128,7 @@ class OnboardMapPlanner {
       float free_d = dm - 0.18f;
       if (free_d > 2.00f) free_d = 2.00f;
       for (float d = 0.18f; d < free_d; d += 0.15f) {
-        int gx = w2g(px + ca * d), gy = w2g(py + sa * d);
+        int gx = w2gX(px + ca * d), gy = w2gY(py + sa * d);
         int lo = (int)log_odds[gy][gx] - 3;
         if (lo < -25) lo = -25;
         log_odds[gy][gx] = (int8_t)lo;
@@ -80,8 +140,8 @@ class OnboardMapPlanner {
       float ca = cosf(ang), sa = sinf(ang);
       float dm = dists[k];
       if (dm < 0.42f) {
-        int ox = w2g(px + ca * (dm + 0.06f));
-        int oy = w2g(py + sa * (dm + 0.06f));
+        int ox = w2gX(px + ca * (dm + 0.06f));
+        int oy = w2gY(py + sa * (dm + 0.06f));
         int lo = (int)log_odds[oy][ox] + 8;
         if (lo > 30) lo = 30;
         log_odds[oy][ox] = (int8_t)lo;
@@ -121,10 +181,13 @@ class OnboardMapPlanner {
     }
   }
 
-  // #045 A* 代价场（紧贴障碍格可通行但加软惩罚，自然走走廊正中！）+ #047 前沿信息增益打分 + #048 实时返航距离
+  // #045 A* 代价场 + #047 前沿信息增益打分 + #048 实时返航距离 + #052 原点精对准 + #054 黑名单 + #057 沿墙兜底
   bool planNextWaypoint(float px, float py, bool returnHome, float maxRadiusM) {
-    int sx = w2g(px), sy = w2g(py);
-    if (returnHome && (px * px + py * py) <= 0.18f * 0.18f) {
+    int sx = w2gX(px), sy = w2gY(py);
+    const int hx = origin_gx < 0 ? 0 : (origin_gx >= N ? N - 1 : origin_gx);
+    const int hy = origin_gy < 0 ? 0 : (origin_gy >= N ? N - 1 : origin_gy);
+    // #052 返航最后 15cm 精准归巢收敛判定
+    if (returnHome && (px * px + py * py) <= 0.16f * 0.16f) {
       mode = 2;
       tgt_x = 0.0f;
       tgt_y = 0.0f;
@@ -199,24 +262,24 @@ class OnboardMapPlanner {
       int cx = cur % N, cy = cur / N;
 
       if (returnHome) {
-        if (cx == HALF && cy == HALF) {
+        if (cx == hx && cy == hy) {
           target = cur;
           break;
         }
       } else {
         int d2 = (cx - sx) * (cx - sx) + (cy - sy) * (cy - sy);
-        if (d2 >= 4) {
+        if (d2 >= 4 && blacklist[cy][cx] < 2) {
           int unk = 0;
           for (int k = 0; k < 4; ++k) {
             int nx = cx + DX[k], ny = cy + DY[k];
             if (nx >= 0 && nx < N && ny >= 0 && ny < N && grid[ny][nx] == 0) {
-              float wx = g2w(nx), wy = g2w(ny);
+              float wx = g2wX(nx), wy = g2wY(ny);
               if (wx * wx + wy * wy <= r2max) ++unk;
             }
           }
           if (unk > 0 || visited[cy][cx] == 0) {
             // #047 信息增益打分：未知邻格越多分数越高，减去路径代价，优先探索大片未知区！
-            int score = unk * 28 + (visited[cy][cx] == 0 ? 12 : 0) - (int)(dist_g[cur] / 2);
+            int score = unk * 28 + (visited[cy][cx] == 0 ? 12 : 0) - (int)(dist_g[cur] / 2) - blacklist[cy][cx] * 40;
             if (score > best_score) {
               best_score = score;
               best_front = cur;
@@ -232,7 +295,7 @@ class OnboardMapPlanner {
         if (closed[ni] || grid[ny][nx] != 1) continue;
         // 禁止 8 邻域斜穿障碍物拐角！
         if (k >= 4 && (grid[cy][nx] == 2 || grid[ny][cx] == 2)) continue;
-        float wx = g2w(nx), wy = g2w(ny);
+        float wx = g2wX(nx), wy = g2wY(ny);
         if (!returnHome && (wx * wx + wy * wy > r2max)) continue;
         // #045 软代价场：紧邻障碍物的格子可通行（穿窄缝）但增加 +8 代价，优先走走廊正中！
         uint16_t pen = 0;
@@ -245,14 +308,27 @@ class OnboardMapPlanner {
         if (ng < dist_g[ni]) {
           dist_g[ni] = ng;
           parent[ni] = (int16_t)cur;
-          uint16_t h = returnHome ? (uint16_t)(10 * (abs(nx - HALF) + abs(ny - HALF))) : 0;
+          uint16_t h = returnHome ? (uint16_t)(10 * (abs(nx - hx) + abs(ny - hy))) : 0;
           push((uint16_t)ni, (uint16_t)(ng + h));
         }
       }
     }
 
     if (!returnHome) target = best_front;
-    if (target < 0) return false;
+    if (target < 0) {
+      // #057 右手法则沿墙探索兜底：全局前沿暂不可达时，挑选最近未访问自由邻格脱困
+      if (!returnHome) {
+        for (int k = 0; k < 8; ++k) {
+          int nx = sx + DX[k], ny = sy + DY[k];
+          if (nx >= 0 && nx < N && ny >= 0 && ny < N && grid[ny][nx] == 1 && !visited[ny][nx]) {
+            tgt_x = g2wX(nx);
+            tgt_y = g2wY(ny);
+            return true;
+          }
+        }
+      }
+      return false;
+    }
 
     int path_nodes[96];
     int plen = 0;
@@ -278,8 +354,8 @@ class OnboardMapPlanner {
       }
     }
     int wp = path_nodes[pick];
-    tgt_x = g2w(wp % N);
-    tgt_y = g2w(wp / N);
+    tgt_x = g2wX(wp % N);
+    tgt_y = g2wY(wp / N);
     return true;
   }
 };

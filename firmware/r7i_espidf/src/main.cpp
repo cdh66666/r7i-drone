@@ -52,9 +52,11 @@ static bool g_autoAvoidLatch = false;
 static float g_stuckRefX = 0.0f, g_stuckRefY = 0.0f;
 static uint32_t g_stuckMs = 0;
 static volatile bool g_otaConfirmed = false;
-// #090 在线热调参数（持久化到 NVS）
+// #090 在线热调参数（持久化到 NVS）+ #073 ADC 分压校准 + #093 可选轻量 API 鉴权 Token
 static volatile float g_paramAvoidM = 0.32f;
 static volatile float g_paramCruiseSpd = 0.30f;
+static volatile float g_vbatScale = 1.0f;
+static char g_apiToken[36] = "";
 // #059 降落后 Core 0 异步写入 NVS 悬停油门基准
 static volatile bool g_needSaveHover = false;
 static volatile float g_saveHoverThr = 430.0f;
@@ -224,7 +226,10 @@ static void ctrl_task(void* arg) {
       g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g[0], g[1], g[2], dt_s);
       if ((loop_cnt % 1000u) == 0u) {
         float tc = 0.0f;
-        if (g_hw.readImuTemp(tc)) g_imuTempC = tc;
+        if (g_hw.readImuTemp(tc)) {
+          g_imuTempC = tc;
+          g_ekf.updateImuTemp(tc);  // #022 IMU 温漂在线补偿
+        }
       }
     }
     {
@@ -642,10 +647,22 @@ static void sensor_task(void* arg) {
       f.tofDup = g_hw.rangeDuplicates;
     }
     if (tick % 10 == 0) {
-      float vb = g_hw.readVbat();
+      float vb = g_hw.readVbat() * g_vbatScale;  // #073 支持 NVS 校准电池分压系数
       if (vb > 0) {
         f.battery = vb;
         f.batUs = (uint32_t)esp_timer_get_time();
+        // #074 极低电未充电自动深度休眠保护（< 3.05V 持续 30 秒且未插 USB），防止 21700 过放报废
+        static int lowBatSleepCnt = 0;
+        if (!armed() && !g_vinPlugged && vb > 2.2f && vb < 3.05f) {
+          if (++lowBatSleepCnt >= 300) {
+            gpio_set_level((gpio_num_t)r7i::PIN_LED, 0);
+            gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
+            esp_wifi_stop();
+            esp_deep_sleep_start();
+          }
+        } else {
+          lowBatSleepCnt = 0;
+        }
       }
     }
     if (tick % 100 == 0) {
@@ -782,12 +799,18 @@ static void vision_task(void* arg) {
       if (fb && fb->len >= 160 * 120 * 2) {
         int64_t tv0 = esp_timer_get_time();
         g_camFrames = g_camFrames + 1u;
-        // 路线 B：从原生 160x120 YUV422 采样 24x18 RGB 并运行实飞强化的 TinyJEPA-S3 v2 INT8（识别透明箱 95.2%！）
+        // 路线 B：从原生 160x120 YUV422 采样 24x18 RGB 并运行 TinyJEPA-S3 v5 INT8
+        // #035 机身俯仰角补偿视觉地平线：前飞低头时采样窗口自动上移，防止把远处地毯误判成近障！
         {
+          Snapshot snap;
+          { Lock l; snap = published; }
+          const int pitch_shift = (int)fmaxf(-14.0f, fminf(14.0f, snap.s.pitch * 57.29578f * 1.6f));
           static float rgb_s3[3][18][24];
           const uint8_t* p = fb->buf;
           for (int y = 0; y < 18; ++y) {
-            const int sy = (y * 120) / 18 + 3;
+            int sy = (y * 120) / 18 + 3 - pitch_shift;
+            if (sy < 0) sy = 0;
+            if (sy > 119) sy = 119;
             for (int x = 0; x < 24; ++x) {
               const int sx = ((x * 160) / 24 + 2) & ~1;
               const uint8_t* px = p + (sy * 160 + sx) * 2;
@@ -803,8 +826,9 @@ static void vision_task(void* arg) {
             }
           }
           const auto jp = tiny_jepa::infer(rgb_s3);
-          // #030 零样本视觉扩张率（Looming/TTC）+ #031 过曝/全黑帧质量门控 + 高频结构边缘兜底
+          // #030 零样本视觉扩张率（Looming/TTC）+ #031 过曝/全黑帧质量门控 + #039 玻璃高光垂直条纹特征
           int strong_edges = 0;
+          int glass_glint = 0;
           float lum_sum = 0.0f;
           for (int y = 8; y <= 13; ++y) {
             for (int x = 8; x <= 15; ++x) {
@@ -813,6 +837,8 @@ static void vision_task(void* arg) {
               float lum_d = 0.3f * rgb_s3[0][y + 1][x] + 0.59f * rgb_s3[1][y + 1][x] + 0.11f * rgb_s3[2][y + 1][x];
               lum_sum += lum;
               if (fabsf(lum - lum_r) + fabsf(lum - lum_d) > 0.24f) ++strong_edges;
+              // 玻璃门/亚克力典型反射：水平亮暗尖峰突变但垂直方向平滑延续
+              if (lum > 0.82f && fabsf(lum - lum_r) > 0.28f && fabsf(lum - lum_d) < 0.08f) ++glass_glint;
             }
           }
           const float mean_lum = lum_sum * (1.0f / 48.0f);
@@ -823,10 +849,8 @@ static void vision_task(void* arg) {
           g_visEdges = (uint32_t)strong_edges;
 
           float jc_fused = jp.clr_c;
-          if (strong_edges >= 18 || looming) jc_fused = fminf(jc_fused, 0.28f);
+          if (strong_edges >= 18 || looming || glass_glint >= 5) jc_fused = fminf(jc_fused, 0.28f);
 
-          Snapshot snap;
-          { Lock l; snap = published; }
           AiSnap ai_cur;
           portENTER_CRITICAL(&mutexAi);
           ai_cur = g_ai;
@@ -935,7 +959,9 @@ static void vision_task(void* arg) {
         esp_camera_fb_return(fb);
       }
     }
-    xTaskDelayUntil(&wake, pdMS_TO_TICKS(g_thermalThrottle ? 166 : 66));  // 正常 15 Hz / 过温 6 Hz 降频降温
+    // #043 动态视觉帧率：过温 6 Hz / 待机或纯悬停 10 Hz 省电 / 自主避障巡航 18 Hz 满速推理
+    const uint32_t vis_period_ms = g_thermalThrottle ? 166u : ((armed() && g_visMode == 5) ? 55u : 100u);
+    xTaskDelayUntil(&wake, pdMS_TO_TICKS(vis_period_ms));
   }
 }
 
@@ -1042,7 +1068,7 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.3-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.4-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
@@ -1178,7 +1204,19 @@ static esp_err_t sleep_post_handler(httpd_req_t* req) {
   return ESP_OK;
 }
 
+// #093 轻量局域网鉴权 Token 校验（若 NVS 未配置 token 则默认放行，兼容本地无缝开发）
+static bool check_api_token(httpd_req_t* req) {
+  if (g_apiToken[0] == '\0') return true;
+  char hdr[40] = {};
+  if (httpd_req_get_hdr_value_str(req, "X-R7i-Token", hdr, sizeof(hdr)) == ESP_OK && strcmp(hdr, g_apiToken) == 0) {
+    return true;
+  }
+  httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "invalid token");
+  return false;
+}
+
 static esp_err_t ota_post_handler(httpd_req_t* req) {
+  if (!check_api_token(req)) return ESP_OK;
   if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "disarm first");
   const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
   char contentType[96] = {};
@@ -1327,6 +1365,7 @@ static void url_decode_inplace(char* s) {
 }
 
 static esp_err_t wifi_post_handler(httpd_req_t* req) {
+  if (!check_api_token(req)) return ESP_OK;
   if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "armed");
   char body[160] = {};
   int r = httpd_req_recv(req, body, sizeof(body) - 1);
@@ -1384,21 +1423,26 @@ static void load_params_from_nvs() {
   }
   if (nvs_get_i32(nh, "avoid_cm", &v) == ESP_OK && v >= 15 && v <= 80) g_paramAvoidM = v * 0.01f;
   if (nvs_get_i32(nh, "cruise_cms", &v) == ESP_OK && v >= 12 && v <= 60) g_paramCruiseSpd = v * 0.01f;
+  if (nvs_get_i32(nh, "vbat_sc_x1000", &v) == ESP_OK && v >= 850 && v <= 1150) g_vbatScale = v * 0.001f;
+  size_t tl = sizeof(g_apiToken);
+  nvs_get_str(nh, "api_token", g_apiToken, &tl);
   nvs_close(nh);
 }
 
 static esp_err_t params_get_handler(httpd_req_t* req) {
-  char out[224];
+  char out[256];
   snprintf(out, sizeof(out),
            "{\"ok\":1,\"kp_pos\":%.2f,\"kp_vel_deg\":%.1f,\"kp_att\":%.1f,\"avoid_m\":%.2f,"
-           "\"cruise_spd\":%.2f,\"hover_thr\":%.1f}",
+           "\"cruise_spd\":%.2f,\"hover_thr\":%.1f,\"vbat_scale\":%.3f,\"has_token\":%d}",
            (double)g_ekf.kp_pos, (double)(g_ekf.kp_vel * 57.29578f), (double)g_ekf.kp_att,
-           (double)g_paramAvoidM, (double)g_paramCruiseSpd, (double)g_ekf.saved_hover_thr_);
+           (double)g_paramAvoidM, (double)g_paramCruiseSpd, (double)g_ekf.saved_hover_thr_,
+           (double)g_vbatScale, g_apiToken[0] != '\0' ? 1 : 0);
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_sendstr(req, out);
 }
 
 static esp_err_t params_post_handler(httpd_req_t* req) {
+  if (!check_api_token(req)) return ESP_OK;
   if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "disarm first");
   char q[160] = {}, v[24] = {};
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
@@ -1433,11 +1477,44 @@ static esp_err_t params_post_handler(httpd_req_t* req) {
     g_paramCruiseSpd = x;
     if (has_nvs) nvs_set_i32(nh, "cruise_cms", (int32_t)lrintf(x * 100.0f));
   }
+  if (httpd_query_key_value(q, "vbat_scale", v, sizeof(v)) == ESP_OK) {
+    float x = fmaxf(0.85f, fminf(1.15f, strtof(v, nullptr)));
+    g_vbatScale = x;
+    if (has_nvs) nvs_set_i32(nh, "vbat_sc_x1000", (int32_t)lrintf(x * 1000.0f));
+  }
+  if (httpd_query_key_value(q, "api_token", v, sizeof(v)) == ESP_OK) {
+    snprintf(g_apiToken, sizeof(g_apiToken), "%s", v);
+    if (has_nvs) nvs_set_str(nh, "api_token", g_apiToken);
+  }
   if (has_nvs) {
     nvs_commit(nh);
     nvs_close(nh);
   }
   return params_get_handler(req);
+}
+
+// #053 机载 48x48 2D 地图 RLE 压缩回传接口（GET /api/map），单包仅 ~400 字节，PC 实时直读机载真实地图！
+static esp_err_t map_get_handler(httpd_req_t* req) {
+  static char out[2048];
+  int n = snprintf(out, sizeof(out), "{\"n\":%d,\"res\":0.25,\"ox\":%d,\"oy\":%d,\"rle\":\"",
+                   OnboardMapPlanner::N, g_map.origin_gx, g_map.origin_gy);
+  uint8_t cur = g_map.grid[0][0];
+  int run = 0;
+  const int total = OnboardMapPlanner::N * OnboardMapPlanner::N;
+  for (int i = 0; i < total; ++i) {
+    uint8_t v = g_map.grid[i / OnboardMapPlanner::N][i % OnboardMapPlanner::N];
+    if (v == cur && run < 99) {
+      ++run;
+    } else {
+      if (n + 6 < (int)sizeof(out) - 8) n += snprintf(out + n, sizeof(out) - n, "%u:%d,", (unsigned)cur, run);
+      cur = v;
+      run = 1;
+    }
+  }
+  if (run > 0 && n + 6 < (int)sizeof(out) - 8) n += snprintf(out + n, sizeof(out) - n, "%u:%d", (unsigned)cur, run);
+  n += snprintf(out + n, sizeof(out) - n, "\"}");
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, out, n);
 }
 
 static void start_http_server() {
@@ -1468,6 +1545,7 @@ static void start_http_server() {
     httpd_uri_t u17 = {"/api/reboot", HTTP_POST, reboot_post_handler, nullptr};
     httpd_uri_t u18 = {"/api/params", HTTP_GET, params_get_handler, nullptr};
     httpd_uri_t u19 = {"/api/params", HTTP_POST, params_post_handler, nullptr};
+    httpd_uri_t u20 = {"/api/map", HTTP_GET, map_get_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -1485,6 +1563,7 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u16);
     httpd_register_uri_handler(srv, &u18);
     httpd_register_uri_handler(srv, &u19);
+    httpd_register_uri_handler(srv, &u20);
   }
   // Dedicated port 81 raw video stream server on Core 0 (never blocks port 80 /api/state!)
   httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();

@@ -130,9 +130,14 @@ class CfEkfController {
     const float inv = 1.5f - 0.5f * (hx * hx + hy * hy);
     heading_x_ = hx * inv;
     heading_y_ = hy * inv;
-    // 18ms 陀螺仪环形延迟队列：精确对齐 PMW3901 光流硬件曝光延迟，根除旋转串扰假速度
-    const float gx_del = gx_hist_[g_hist_idx_];
-    const float gy_del = gy_hist_[g_hist_idx_];
+    // #024 按真实 dt 动态对齐 18 ms 陀螺延迟队列（兼容 IMU 采样率轻微波动）
+    const float delay_steps = clampf(0.018f / fmaxf(dt, 0.0008f), 1.0f, 15.0f);
+    const int d0 = (int)delay_steps;
+    const float frac = delay_steps - (float)d0;
+    const int i0 = (g_hist_idx_ - d0) & 15;
+    const int i1 = (i0 - 1) & 15;
+    const float gx_del = gx_hist_[i0] * (1.0f - frac) + gx_hist_[i1] * frac;
+    const float gy_del = gy_hist_[i0] * (1.0f - frac) + gy_hist_[i1] * frac;
     gx_hist_[g_hist_idx_] = gx;
     gy_hist_[g_hist_idx_] = gy;
     g_hist_idx_ = (g_hist_idx_ + 1) & 15;
@@ -211,6 +216,19 @@ class CfEkfController {
     const float w_nav = w_air * flow_trust_;
     s.px = (s.px + s.vx * dt * w_nav) * damp;
     s.py = (s.py + s.vy * dt * w_nav) * damp;
+  }
+
+  // #022 陀螺仪温度漂移在线补偿（以开机温度为基准，温和修正温升引起的零偏漂移）
+  void updateImuTemp(float temp_c) {
+    if (!isfinite(temp_c) || temp_c < -10.0f || temp_c > 95.0f) return;
+    if (!imu_temp_init_) {
+      imu_temp_ref_ = temp_c;
+      imu_temp_init_ = true;
+      return;
+    }
+    const float dT = clampf(temp_c - imu_temp_ref_, -30.0f, 40.0f);
+    // QMI8658A 典型零偏温漂 ~0.015 deg/s/°C = 0.00026 rad/s/°C
+    temp_gz_comp_ = clampf(dT * 0.00022f, -0.012f, 0.012f);
   }
 
   // Crazyflie mm_flow.c physical optical flow update (continuous Huber weight)
@@ -466,9 +484,10 @@ class CfEkfController {
         constexpr float braking_accel = 1.0f;  // m/s^2, reference scheduling only
         const float brake_time = land_entry_climb_ / braking_accel;
         const float descent_s = fmaxf(0.0f, land_t_ - brake_time);
-        // #061 降落最后 12cm 软着陆缓冲（Flare Cushion）：降低贴地速度减少反弹与侧滑
+        // #062 着陆区悬崖/桌沿突变保护：若下降时测距瞬间剧烈跳变，短暂暂停参考下降 0.25s 稳定机身
         const float flare = (s.pz < 0.12f && alt_ref_m_ > 0.01f) ? 0.55f : 1.0f;
-        alt_ref_m_ = fmaxf(0.0f, alt_ref_m_ - descent_rate_ * flare * dt);
+        const float cliff_hold = (fabsf(tof_vz_) > 1.2f && s.pz > 0.12f) ? 0.25f : 1.0f;
+        alt_ref_m_ = fmaxf(0.0f, alt_ref_m_ - descent_rate_ * flare * cliff_hold * dt);
         if (descent_s <= 0.0f) alt_ref_m_ = land_start_z_;
         const float err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.0f);
         // 参考高度归零后若受地面效应气垫托浮在 9.5 cm 内，果断加速减推压穿气垫贴地，根治快落地时浮空侧飘
@@ -730,13 +749,25 @@ class CfEkfController {
       if (!sat_y || (evy * ivy_ < 0.0f)) {
         ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
       }
-      // 无相位滞后零马桶圈：直接速度比例 + 积分 + 纯净轨迹加速度前馈
-      const float tilt_x = kp_v_eff * evx + ivx_ + 1.05f * (ff_ax / G) * air;
-      const float tilt_y = kp_v_eff * evy + ivy_ + 1.05f * (ff_ay / G) * air;
+      // #063 长悬停下洗乱流自适应阻尼（悬停 > 5s 且位置误差小时轻度平滑外环噪声）
+      if (traj_mode == 0 && fabsf(sp_vx) < 0.02f && fabsf(sp_vy) < 0.02f && air > 0.8f) {
+        hover_calm_s_ = fminf(hover_calm_s_ + dt, 10.0f);
+      } else {
+        hover_calm_s_ = fmaxf(hover_calm_s_ - 3.0f * dt, 0.0f);
+      }
+      const float calm_scale = 1.0f - 0.10f * clampf((hover_calm_s_ - 5.0f) / 3.0f, 0.0f, 1.0f);
+      const float tilt_x = (kp_v_eff * calm_scale) * evx + ivx_ + 1.05f * (ff_ax / G) * air;
+      const float tilt_y = (kp_v_eff * calm_scale) * evy + ivy_ + 1.05f * (ff_ay / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
-      pos_p = clampf((-forward + s.dob_p) * w_pos, -maxTilt, maxTilt);
-      pos_r = clampf((right + s.dob_r) * w_pos, -maxTilt, maxTilt);
+      // #011 轻量扰动观测器（DOB）：在空中稳定悬停时缓慢学习并抵消恒定重心偏心或空调侧风
+      if (air > 0.8f && w_pos > 0.8f && fabsf(evx) < 0.15f && fabsf(evy) < 0.15f) {
+        const float dob_k = 0.08f * dt;
+        s.dob_p = clampf(s.dob_p + dob_k * (-forward - s.dob_p), -0.055f, 0.055f);
+        s.dob_r = clampf(s.dob_r + dob_k * (right - s.dob_r), -0.055f, 0.055f);
+      }
+      pos_p = clampf((-forward + 0.35f * s.dob_p) * w_pos, -maxTilt, maxTilt);
+      pos_r = clampf((right + 0.35f * s.dob_r) * w_pos, -maxTilt, maxTilt);
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);
@@ -784,17 +815,23 @@ class CfEkfController {
     ir_ = clampf(ir_ * bleed + ki_rate * er_true * dt * 57.2958f * auth_i, -120.0f, 120.0f);
     ip_ = clampf(ip_ * bleed + ki_rate * ep_true * dt * 57.2958f * auth_i, -120.0f, 120.0f);
 
-    // 60 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz)
+    // #009 210 Hz 二阶陷波滤波器（Notch Filter @ 896 Hz，抑制螺旋桨 1 倍频共振）+ 60 Hz Butterworth LPF
+    constexpr float NB0 = 0.8920f, NB1 = -0.1753f, NB2 = 0.8920f, NA1 = -0.1753f, NA2 = 0.7840f;
+    float gx_n = NB0 * gx_raw + NB1 * nx1_ + NB2 * nx2_ - NA1 * ny1_ - NA2 * ny2_;
+    nx2_ = nx1_; nx1_ = gx_raw; ny2_ = ny1_; ny1_ = gx_n;
+    float gy_n = NB0 * gy_raw + NB1 * mx1_ + NB2 * mx2_ - NA1 * my1_ - NA2 * my2_;
+    mx2_ = mx1_; mx1_ = gy_raw; my2_ = my1_; my1_ = gy_n;
+
     constexpr float B0 = 0.03479f, B1 = 0.06957f, B2 = 0.03479f;
     constexpr float A1 = -1.40751f, A2 = 0.54666f;
-    float gr_f = B0 * gx_raw + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
+    float gr_f = B0 * gx_n + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
     bx2_ = bx1_;
-    bx1_ = gx_raw;
+    bx1_ = gx_n;
     by2_ = by1_;
     by1_ = gr_f;
-    float gp_f = B0 * gy_raw + B1 * px1_ + B2 * px2_ - A1 * py1_ - A2 * py2_;
+    float gp_f = B0 * gy_n + B1 * px1_ + B2 * px2_ - A1 * py1_ - A2 * py2_;
     px2_ = px1_;
-    px1_ = gy_raw;
+    px1_ = gy_n;
     py2_ = py1_;
     py1_ = gp_f;
 
@@ -832,7 +869,7 @@ class CfEkfController {
     const float att_dem = fabsf(uR) + fabsf(uP);
     const float yaw_cap = clampf(115.0f - 0.35f * fmaxf(0.0f, att_dem - 80.0f), 35.0f, 115.0f);
     float uY =
-        clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -yaw_cap, yaw_cap);
+        clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias - temp_gz_comp_)) * 57.2958f * auth, -yaw_cap, yaw_cap);
 
     // #012 前倾推力余弦补偿：加速前飞倾斜时不掉高
     const float tilt_cos = fmaxf(0.85f, cosf(s.roll) * cosf(s.pitch));
@@ -912,4 +949,9 @@ class CfEkfController {
   float traj_blend_ = 0.0f;
   float sp_roll_slew_ = 0.0f, sp_pitch_slew_ = 0.0f;
   float vx_f_ = 0.0f, vy_f_ = 0.0f;
+  float nx1_ = 0, nx2_ = 0, ny1_ = 0, ny2_ = 0;
+  float mx1_ = 0, mx2_ = 0, my1_ = 0, my2_ = 0;
+  float hover_calm_s_ = 0.0f;
+  float imu_temp_ref_ = 25.0f, temp_gz_comp_ = 0.0f;
+  bool imu_temp_init_ = false;
 };

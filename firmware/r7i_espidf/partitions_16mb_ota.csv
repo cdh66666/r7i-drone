@@ -1,0 +1,9 @@
+# Name,   Type, SubType, Offset,   Size, Flags
+# #085 16MB Flash 扩容分区表（2x3MB OTA + 4MB LittleFS 地图/黑匣子存储）
+# 注意：明天无线 OTA 仍兼容当前 2x1MB 分区表；下次连 1 次 USB 时在 platformio.ini 切换此表即可一步扩容！
+nvs,      data, nvs,     0x9000,   0x6000,
+otadata,  data, ota,     0xf000,   0x2000,
+phy_init, data, phy,     0x11000,  0x1000,
+ota_0,    app,  ota_0,   0x20000,  0x300000,
+ota_1,    app,  ota_1,   0x320000, 0x300000,
+spiffs,   data, spiffs,  0x620000, 0x400000,
