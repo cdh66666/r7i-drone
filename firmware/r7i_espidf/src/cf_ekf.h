@@ -28,13 +28,13 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.0-dji-core (大疆级本体飞控)：姿态内环前馈提速3倍(160ms->45ms) + 光流18ms陀螺对齐 + ToF/az互补定高 + 本体250Hz速度/加速度前馈轨迹环
-  float kp_pos = 2.35f;
-  float kp_vel = 16.5f * (3.14159265f / 180.0f);
-  float ki_vel = 5.2f * (3.14159265f / 180.0f);
-  float kp_att = 8.5f;
-  float kp_att_p = 10.0f;  // 物理横滚(21700大惯量轴)独立提速
-  float kp_rate = 0.42f, ki_rate = 0.22f, kd_rate = 0.0148f;
+  // V4.0-dji-core (大疆级本体飞控)：经高保真延迟+光流量化仿真调优，姿态内环柔化前馈(45ms LPF不放大光流噪) + 18ms光流对齐 + ToF/az互补定高 + 本体250Hz轨迹前馈
+  float kp_pos = 2.15f;
+  float kp_vel = 14.5f * (3.14159265f / 180.0f);
+  float ki_vel = 4.8f * (3.14159265f / 180.0f);
+  float kp_att = 7.5f;
+  float kp_att_p = 8.5f;  // 物理横滚(21700大惯量轴)独立提速
+  float kp_rate = 0.42f, ki_rate = 0.21f, kd_rate = 0.0148f;
 
   CfState s;
 
@@ -640,14 +640,14 @@ class CfEkfController {
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
-    // 姿态内环目标角速度前馈 (15Hz LPF 防噪)：将姿态滞后从 120-160ms 压降至 <=45ms，彻底根除 0.8-1.1Hz 外环自激
-    const float a_ff = dt / (0.011f + dt);
-    d_sp_r_ += a_ff * (clampf((sp_roll - prev_sp_r_) / fmaxf(dt, 0.0005f), -4.0f, 4.0f) - d_sp_r_);
-    d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -4.0f, 4.0f) - d_sp_p_);
+    // 姿态内环目标角速度柔化前馈 (45ms LPF 滤除 100Hz 光流量化台阶噪，只加速 0.5-3Hz 真实指令)
+    const float a_ff = dt / (0.045f + dt);
+    d_sp_r_ += a_ff * (clampf((sp_roll - prev_sp_r_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_r_);
+    d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_p_);
     prev_sp_r_ = sp_roll;
     prev_sp_p_ = sp_pitch;
-    float sp_gr = kp_att * (sp_roll - s.roll) + 0.65f * d_sp_r_;
-    float sp_gp = kp_att_p * (sp_pitch - s.pitch) + 0.65f * d_sp_p_;
+    float sp_gr = kp_att * (sp_roll - s.roll) + 0.22f * d_sp_r_;
+    float sp_gp = kp_att_p * (sp_pitch - s.pitch) + 0.22f * d_sp_p_;
 
     // V3.5-final 黄金中心点 Smith 电机滞后内模预估器 (tau = 32 ms, k = 1.0)：兼顾高重心倒立摆刚度与 7-9Hz 彻底静音
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
