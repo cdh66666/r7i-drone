@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.1-hinf：基于实飞频响辨识的 H∞ 回路整形 + 纯 Smith 电机滞后内模控制 (PM=+48°, GM=7.8dB, |T|max=1.30, 零低频陷波相移)
+  // V3.2-diamond：串联双环带宽解耦 + 纯 Smith 电机滞后内模控制 (|T_att(1.56Hz)|=0.71, |T_rate|max=1.04, 兼杀 1.5Hz 慢摆与 8Hz 点颤)
   float kp_pos = 0.80f;
   float kp_vel = 14.0f * (3.14159265f / 180.0f);
   float ki_vel = 3.5f * (3.14159265f / 180.0f);
-  float kp_att = 6.8f;
-  float kp_rate = 0.36f, ki_rate = 0.28f, kd_rate = 0.0125f;
+  float kp_att = 6.5f;
+  float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0140f;
 
   CfState s;
 
@@ -594,7 +594,7 @@ class CfEkfController {
     // I 项严格跟踪真实角速度误差零稳态静差。
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
     const float gy_raw = gy_rps - s.gy_bias + trim_gy_;
-    constexpr float SMITH_K_RAD = 1.4f * (3.14159265f / 180.0f);
+    constexpr float SMITH_K_RAD = 1.0f * (3.14159265f / 180.0f);
     const float er_true = sp_gr - gx_raw;
     const float ep_true = sp_gp - gy_raw;
     const float er = er_true - SMITH_K_RAD * (last_uR_ - uR_lag_) * auth;
@@ -630,7 +630,7 @@ class CfEkfController {
 
     float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
     float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
-    const float a_lag = dt / (0.038f + dt);
+    const float a_lag = dt / (0.032f + dt);
     uR_lag_ += a_lag * (uR - uR_lag_);
     uP_lag_ += a_lag * (uP - uP_lag_);
     last_uR_ = uR;
