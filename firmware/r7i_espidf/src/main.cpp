@@ -567,21 +567,35 @@ static void init_camera_core0() {
   c.xclk_freq_hz = 20000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  c.pixel_format = PIXFORMAT_GRAYSCALE;  // Raw 160x120 8-bit grayscale for TRUE onboard ESP32-S3 vision!
-  c.frame_size = FRAMESIZE_QQVGA;
+  // 升级为 OV2640 硬件原生 320x240 彩色高清 JPEG（每帧 ~4-6 KB，画质相比旧版 64x44 4-bit 灰阶提升 25 倍+）
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size = FRAMESIZE_QVGA;
+  c.jpeg_quality = 16;
   c.fb_count = 2;
-  c.fb_location = CAMERA_FB_IN_DRAM;  // 38 KB in Internal SRAM -> ZERO PSRAM/Flash contention!
+  c.fb_location = CAMERA_FB_IN_DRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
   esp_err_t cerr = esp_camera_init(&c);
   g_camErr = (int)cerr;
   g_camOk = (cerr == ESP_OK);
+  if (g_camOk) {
+    sensor_t* s = esp_camera_sensor_get();
+    if (s) {
+      s->set_brightness(s, 1);
+      s->set_contrast(s, 1);
+      s->set_whitebal(s, 1);
+      s->set_awb_gain(s, 1);
+      s->set_exposure_ctrl(s, 1);
+      s->set_aec2(s, 1);
+      s->set_gain_ctrl(s, 1);
+    }
+  }
 }
 
-// Core 0: TRUE Onboard 20.0 Hz Sobel Edge Extraction + 2D SAD Block-Matching Visual Localization!
+// Core 0: 15 Hz 高清 320x240 彩色 JPEG 分片 UDP 图传（零阻塞、不占用飞控 Core 1）
 static void vision_task(void* arg) {
   TickType_t wake = xTaskGetTickCount();
   int64_t t_fps = esp_timer_get_time();
-  uint32_t f_cnt = 0, visionSeq = 0;
+  uint32_t f_cnt = 0;
   while (true) {
     if (g_chargeMode && !armed()) {
       vTaskDelay(pdMS_TO_TICKS(250));
@@ -590,62 +604,37 @@ static void vision_task(void* arg) {
     }
     if (g_camOk) {
       camera_fb_t* fb = esp_camera_fb_get();
-      if (fb && fb->len >= 160 * 120) {
+      if (fb && fb->len > 100) {
         int64_t tv0 = esp_timer_get_time();
-        const uint32_t stamp = (uint32_t)(fb->timestamp.tv_sec * 1000ULL + fb->timestamp.tv_usec / 1000);
-        memcpy(g_grayLatest, fb->buf, 160 * 120);
-        esp_camera_fb_return(fb);
-
-        auto nav = snapshot();
-        g_vio.processFrame(g_grayLatest, nav.s.px, nav.s.py, nav.s.pz, nav.s.yaw * 57.2958f, armed());
-        g_visDx = g_vio.visDx;
-        g_visDy = g_vio.visDy;
-        g_visConf = g_vio.visConf;
-        g_visEdges = g_vio.visEdges;
-        // Do not export a cached shift if this frame had no usable reference.
-        const float score = fmaxf(0.0f, fminf(100.0f, g_vio.visConf));
-        BbCamera capture{++visionSeq,
-                         stamp,
-                         (int16_t)(score > 0 ? lrintf(g_vio.visDx * 100) : 0),
-                         (int16_t)(score > 0 ? lrintf(g_vio.visDy * 100) : 0),
-                         (uint16_t)lrintf(score * 10),
-                         (uint16_t)g_vio.visEdges};
-        {
-          Lock l;
-          latestCamera = capture;
-        }
-        g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
         g_camFrames = g_camFrames + 1u;
-        // Heartbeat LED blink: 2Hz steady when disarmed, 5Hz fast when armed!
         uint32_t blinkDiv = armed() ? 2u : 5u;
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
-        // True 20.0 Hz SINGLE-PACKET UDP video push: 64x44 4-bit = 1408B = 1 UDP pkt/frame (zero
-        // fragmentation!)
         int64_t now = esp_timer_get_time();
-        if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
+        if (g_udpVidSock >= 0 && now < g_udpVidUntilUs && fb->len <= 32768) {
           uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
           g_udpFrameId = fid;
-          static uint8_t pkt[1416];
-          pkt[0] = 0x52;
-          pkt[1] = 0x37;  // 'R','7'
-          pkt[2] = (uint8_t)(fid & 0xFF);
-          pkt[3] = (uint8_t)(fid >> 8);
-          pkt[4] = 0;
-          pkt[5] = 1;
-          pkt[6] = 64;
-          pkt[7] = 44;  // 1 pkt/frame, 64x44 4-bit
-          uint8_t* out = pkt + 8;
-          for (int y = 0; y < 44; ++y) {
-            int sy = (y * 120) / 44;
-            const uint8_t* row = g_grayLatest + sy * 160;
-            for (int x = 0; x < 32; ++x) {
-              uint8_t p0 = row[(x * 2 * 160) / 64] >> 4;
-              uint8_t p1 = row[((x * 2 + 1) * 160) / 64] >> 4;
-              out[y * 32 + x] = (uint8_t)((p0 << 4) | (p1 & 0x0F));
-            }
+          constexpr size_t kChunk = 1280;
+          uint8_t total = (uint8_t)((fb->len + kChunk - 1) / kChunk);
+          static uint8_t pkt[8 + kChunk];
+          for (uint8_t idx = 0; idx < total; ++idx) {
+            size_t off = (size_t)idx * kChunk;
+            size_t n = fb->len - off;
+            if (n > kChunk) n = kChunk;
+            pkt[0] = 0x52;  // 'R'
+            pkt[1] = 0x37;  // '7'
+            pkt[2] = (uint8_t)(fid & 0xFF);
+            pkt[3] = (uint8_t)(fid >> 8);
+            pkt[4] = idx;
+            pkt[5] = total;
+            pkt[6] = 0xFE;  // 彩色 JPEG 分片标记
+            pkt[7] = 0xFF;
+            memcpy(pkt + 8, fb->buf + off, n);
+            sendto(g_udpVidSock, pkt, 8 + n, 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
+            if (idx + 1 < total) esp_rom_delay_us(350);  // 轻度平滑发包间距，避免挤占控制 UDP
           }
-          sendto(g_udpVidSock, pkt, sizeof(pkt), 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
         }
+        esp_camera_fb_return(fb);
+        g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
         f_cnt++;
         if (now - t_fps >= 1000000LL) {
           g_camFps = (float)f_cnt * 1000000.0f / (float)(now - t_fps);
@@ -656,7 +645,7 @@ static void vision_task(void* arg) {
         esp_camera_fb_return(fb);
       }
     }
-    xTaskDelayUntil(&wake, pdMS_TO_TICKS(50));  // Exact 20.0 Hz onboard vision!
+    xTaskDelayUntil(&wake, pdMS_TO_TICKS(66));  // 15 Hz 高清彩色图传，流畅且不抢遥控空口
   }
 }
 
@@ -742,7 +731,7 @@ static int telemetry(char* b, size_t len, bool full) {
   if (n <= 0 || (size_t)n + 2 > len) return -1;
   if (full) {
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v2.7-takeoff\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v2.8-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

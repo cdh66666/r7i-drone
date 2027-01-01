@@ -615,8 +615,10 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v2.7-takeoff"
-            ? "实机 · V2.7-takeoff"
+          ? st.ver === "r7i-hover-v2.8-pro"
+            ? "实机 · V2.8-pro"
+            : st.ver === "r7i-hover-v2.7-takeoff"
+              ? "实机 · V2.7-takeoff"
             : st.ver === "r7i-hover-v2.6-smooth"
               ? "实机 · V2.6-smooth"
             : st.ver === "r7i-hover-v2.5-link"

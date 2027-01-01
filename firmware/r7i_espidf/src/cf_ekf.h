@@ -491,10 +491,12 @@ class CfEkfController {
       // At a short target, place a share of the initial demand outside
       // the persistent trim, then release it with measured rise.
       const float pad_assist = 110.0f * fmaxf(0.45f - alt_ref_m_, 0.0f);
+      // 满电（vbat_comp_ < 1.0）时按倒数补回起飞初始推力与爬坡速度，避免满电起飞反而比半电慢吞吞贴地滑行
+      const float full_bat_boost = (vbat_comp_ < 1.0f) ? (1.0f / fmaxf(0.80f, vbat_comp_)) : 1.0f;
       if (!hover_prev_) {
         pad_level_ = clampf(s.pz, 0.010f, 0.060f);
         pad_frac_ = airborne_handover ? 0.0f : clampf((0.10f - s.pz) / 0.04f, 0.0f, 1.0f);
-        const float pad_est = clampf(360.0f - 220.0f * alt_err - pad_assist, 260.0f, 430.0f);
+        const float pad_est = clampf(360.0f * full_bat_boost - 220.0f * alt_err - pad_assist, 260.0f, 480.0f);
         hover_thr_est_ += pad_frac_ * (pad_est - hover_thr_est_);
       }
       if (airborne_handover) {
@@ -502,7 +504,7 @@ class CfEkfController {
         takeoff_ramp_ = 1.0f;
         hover_thr_est_ = clampf(last_eff_thr_ - alt_pd, 260.0f, 680.0f);
       }
-      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * 1.5f, 0.0f, 1.0f);
+      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (1.5f * full_bat_boost), 0.0f, 1.0f);
       // Leave the pad search once per launch. Never reapply the higher
       // search rate because of a low reading during an established hover.
       const float rise = clampf((s.pz - pad_level_ - 0.004f) / 0.03f, 0.0f, 1.0f);
@@ -545,8 +547,13 @@ class CfEkfController {
       const float pilot = stick2 / (stick2 + 0.001f * 0.001f);
       hold_x_ += pilot * (s.px - hold_x_);
       hold_y_ += pilot * (s.py - hold_y_);
-      float sp_vx = clampf(kp_pos * air * (hold_x_ + sp_px - s.px), -0.6f, 0.6f);
-      float sp_vy = clampf(kp_pos * air * (hold_y_ + sp_py - s.py), -0.6f, 0.6f);
+      // 打杆时直接映射为机体系目标平移速度（满杆 ~0.62 m/s），由速度环统一输出倾角，不再与刹车打架；松杆瞬间归零大力刹停
+      const float cmd_vf = -cmd_pitch_rad * 6.5f;
+      const float cmd_vr = cmd_roll_rad * 6.5f;
+      const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
+      const float cmd_vy = heading_y_ * cmd_vf + heading_x_ * cmd_vr;
+      float sp_vx = clampf(clampf(kp_pos * air * (hold_x_ + sp_px - s.px), -0.6f, 0.6f) + cmd_vx, -0.75f, 0.75f);
+      float sp_vy = clampf(clampf(kp_pos * air * (hold_y_ + sp_py - s.py), -0.6f, 0.6f) + cmd_vy, -0.75f, 0.75f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air * (1.0f - pilot);
@@ -564,8 +571,9 @@ class CfEkfController {
       ivy_ *= (1.0f - 4.0f * dt);
     }
 
-    float sp_pitch = clampf(pos_p + cmd_pitch_rad, -0.35f, 0.35f);
-    float sp_roll = clampf(pos_r + cmd_roll_rad, -0.35f, 0.35f);
+    const float direct_stick = use_pos_hold ? (1.0f - w_pos) : 1.0f;
+    float sp_pitch = clampf(pos_p + direct_stick * cmd_pitch_rad, -0.35f, 0.35f);
+    float sp_roll = clampf(pos_r + direct_stick * cmd_roll_rad, -0.35f, 0.35f);
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;

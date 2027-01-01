@@ -1138,7 +1138,8 @@ def background_http_allowed(station):
     # during its flight. Other versions still need the existing HTTP feed.
     with station.cv:
         return not (
-            station.extra.get("ver") in {"r7i-hover-v2.5-link", "r7i-hover-v2.6-smooth", "r7i-hover-v2.7-takeoff"}
+            station.extra.get("ver")
+            in {"r7i-hover-v2.5-link", "r7i-hover-v2.6-smooth", "r7i-hover-v2.7-takeoff", "r7i-hover-v2.8-pro"}
             and (station.controller or station.raw.get("arm") == 1)
         )
 
@@ -1157,6 +1158,7 @@ def video_loop(station):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(0.25)
             last_sub, count, begin = -10, 0, time.monotonic()
+            cur_fid, cur_total, cur_chunks = None, 0, {}
             while station.viewers > 0:
                 try:
                     now = time.monotonic()
@@ -1164,22 +1166,37 @@ def video_loop(station):
                         sock.sendto(b"SUB", peer)
                         last_sub = now
                     packet, source = sock.recvfrom(1500)
-                    if source != peer or len(packet) != 1416 or packet[:2] != b"R7" or packet[5] != 1:
+                    if source != peer or len(packet) < 9 or packet[:2] != b"R7":
                         continue
-                    pixels = np.frombuffer(packet[8:], dtype=np.uint8)
-                    gray = np.empty(64 * 44, dtype=np.uint8)
-                    gray[0::2] = (pixels >> 4) * 17
-                    gray[1::2] = (pixels & 15) * 17
-                    img = gray.reshape(44, 64)
-                    # 地面端自适应对比度增强 + 轻微锐化（零机载开销），提升室内低分辨率图传辨识度
-                    enhanced = clahe.apply(img)
-                    frame = cv2.resize(enhanced, (480, 330), interpolation=cv2.INTER_CUBIC)
-                    blur = cv2.GaussianBlur(frame, (0, 0), 1.2)
-                    frame = cv2.addWeighted(frame, 1.35, blur, -0.35, 0)
-                    ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-                    if ok:
+                    jpg_bytes = None
+                    if packet[6] == 0xFE and packet[7] == 0xFF:
+                        # 新版 320x240 彩色高清 JPEG 分片协议
+                        fid = packet[2] | (packet[3] << 8)
+                        idx, total = packet[4], packet[5]
+                        if total == 0 or idx >= total or total > 32:
+                            continue
+                        if fid != cur_fid:
+                            cur_fid, cur_total, cur_chunks = fid, total, {}
+                        cur_chunks[idx] = packet[8:]
+                        if len(cur_chunks) == cur_total:
+                            raw_jpg = b"".join(cur_chunks[i] for i in range(cur_total))
+                            if raw_jpg[:2] == b"\xff\xd8":
+                                jpg_bytes = raw_jpg
+                            cur_fid, cur_chunks = None, {}
+                    elif len(packet) == 1416 and packet[5] == 1:
+                        # 兼容旧版 64x44 4-bit 灰度单包协议
+                        pixels = np.frombuffer(packet[8:], dtype=np.uint8)
+                        gray = np.empty(64 * 44, dtype=np.uint8)
+                        gray[0::2] = (pixels >> 4) * 17
+                        gray[1::2] = (pixels & 15) * 17
+                        enhanced = clahe.apply(gray.reshape(44, 64))
+                        frame = cv2.resize(enhanced, (480, 330), interpolation=cv2.INTER_CUBIC)
+                        ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                        if ok:
+                            jpg_bytes = jpg.tobytes()
+                    if jpg_bytes:
                         with station.video:
-                            station.jpg = jpg.tobytes()
+                            station.jpg = jpg_bytes
                             station.frame_time = time.monotonic()
                             station.video_seq += 1
                             station.video.notify_all()
