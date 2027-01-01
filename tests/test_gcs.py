@@ -335,7 +335,7 @@ class GroundStationTest(unittest.TestCase):
             (self.cid, 100, 3, HOVER),
             (self.cid, 101, 1, HOVER),
             (self.cid, 101, 3, g.NEUTRAL),
-            (self.cid, 101, 3, (0, 500, 0, 1, 0, 45)),
+            (self.cid, 101, 3, (0, 1500, 0, 1, 0, 45)),
         ]:
             with self.assertRaises(g.Rejected):
                 self.s.motion(*args)

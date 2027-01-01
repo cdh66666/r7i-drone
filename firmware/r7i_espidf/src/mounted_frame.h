@@ -21,9 +21,9 @@ class R7iMountedController final : public CfEkfController {
 
   bool mixBody(float throttle, float gx, float gy, float dt, int out[4], float roll, float pitch, int mode,
                float yawRate, float gz, float targetZ, float spPx = 0.0f, float spPy = 0.0f, int trajMode = 0,
-               float ffVx = 0.0f, float ffVy = 0.0f) {
+               float ffVx = 0.0f, float ffVy = 0.0f, float ffAx = 0.0f, float ffAy = 0.0f) {
     return computeMixer(spPx, spPy, throttle, gx, gy, dt, out, -pitch, -roll, mode, yawRate, gz, targetZ, trajMode,
-                        ffVx, ffVy);
+                        ffVx, ffVy, ffAx, ffAy);
   }
 
   // Only this view leaves the estimator. The raw black-box IMU columns

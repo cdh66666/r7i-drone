@@ -33,16 +33,22 @@ static DShotRmt4 g_dshot;
 static R7iMountedController g_ekf;
 static MavlinkQgcUdp g_mav;
 static SensorsHw g_hw;
-// 路线 B：机载 ESP32-S3 INT8 TinyJEPA v2 + 32x32 2D 建图与 BFS 无碰撞安全返航
+// 路线 B：机载 ESP32-S3 INT8 TinyJEPA v5 + 48x48 A* 2D 建图与无碰撞安全返航
+// #088 使用 portMUX 自旋锁快照在 Core 0 与 Core 1 之间无撕裂共享 AI 状态
+struct AiSnap {
+  float jL = 1.0f, jC = 1.0f, jR = 1.0f, jColl = 0.0f;
+  float tgtX = 0.0f, tgtY = 0.0f, rthDistM = 0.0f;
+  uint8_t mapMode = 0;
+  uint32_t autoStartMs = 0;
+};
+static portMUX_TYPE mutexAi = portMUX_INITIALIZER_UNLOCKED;
+static AiSnap g_ai;
 static OnboardMapPlanner g_map;
-static volatile float g_jepaL = 1.0f, g_jepaC = 1.0f, g_jepaR = 1.0f, g_jepaColl = 0.0f;
-static volatile float g_mapTgtX = 0.0f, g_mapTgtY = 0.0f;
-static volatile uint8_t g_mapMode = 0;  // 0=探索, 1=BFS安全返航, 2=已回原点降落
-static uint32_t g_autoStartMs = 0;
 static float g_autoPx = 0.0f, g_autoPy = 0.0f, g_autoVx = 0.0f, g_autoVy = 0.0f, g_autoYaw = 0.0f, g_autoBias = 1.0f;
 static bool g_autoAvoidLatch = false;
 static float g_stuckRefX = 0.0f, g_stuckRefY = 0.0f;
 static uint32_t g_stuckMs = 0;
+static volatile bool g_otaConfirmed = false;
 
 // Single writer: core 1 owns the estimator; core 0 exchanges bounded snapshots.
 static portMUX_TYPE mutexFlight = portMUX_INITIALIZER_UNLOCKED;
@@ -291,45 +297,46 @@ static void ctrl_task(void* arg) {
       const int trajMode = (g_visMode == 4 && cmd.mode == 1) ? 1 : 0;
       float spPx = posMode ? (cmd.roll * 0.0025f) : 0.0f;
       float spPy = posMode ? (cmd.pitch * 0.0025f) : 0.0f;
-      float ffVx = 0.0f, ffVy = 0.0f;
+      float ffVx = 0.0f, ffVy = 0.0f, ffAx = 0.0f, ffAy = 0.0f;
       float yawInCmd = cmd.yaw * 0.001f;
       if (autoJepa) {
-        // V6.1-cinema-ai：电影级滑轨自主探索（速度前馈 + 迟滞防抖 + 柔和偏航<=0.42rad/s + 死角自动脱困）
+        // V6.2-pro：电影级滑轨自主探索（速度+加速度双前馈 + 施密特迟滞 + 柔和偏航 + 死角脱困）
+        AiSnap ai;
+        portENTER_CRITICAL(&mutexAi);
+        ai = g_ai;
+        portEXIT_CRITICAL(&mutexAi);
         const auto bs = g_ekf.bodyState();
         if (bs.pz < 0.25f) {
           g_autoPx = bs.px; g_autoPy = bs.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
           g_autoAvoidLatch = false;
           g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
         } else {
-          const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR;
-          const int32_t run_ms = (int32_t)(now_ms - g_autoStartMs);
+          const float jl = ai.jL, jc = ai.jC, jr = ai.jR;
+          const int32_t run_ms = (int32_t)(now_ms - ai.autoStartMs);
           float vxt = 0.0f, vyt = 0.0f, yr_t = 0.0f;
-          // 1. 起飞前 2.8s 柔和左右环视（<=0.42 rad/s，相机清晰不晃机身）
           if (run_ms >= 0 && run_ms < 2800) {
             yr_t = (run_ms < 1400) ? 0.40f : -0.40f;
             g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
           } else {
-            // 2. 施密特迟滞避障（<0.32m 触发，>0.44m 才解除），彻底杜绝边界反复横跳抖动！
             if (jc < 0.32f) g_autoAvoidLatch = true;
             else if (jc > 0.44f) g_autoAvoidLatch = false;
             const bool hard_avoid = g_autoAvoidLatch;
             const bool soft_avoid = (!hard_avoid && jc < 0.50f);
             if ((hard_avoid || soft_avoid) && fabsf(jl - jr) > 0.06f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
 
-            // 3. 死角自动脱困：若 3.5 秒内位移 < 15cm，柔和转向开阔侧脱困
             if (hypotf(bs.px - g_stuckRefX, bs.py - g_stuckRefY) > 0.15f) {
               g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
             }
-            const bool stuck_escape = ((int32_t)(now_ms - g_stuckMs) > 3500) && (g_mapMode == 0);
+            const bool stuck_escape = ((int32_t)(now_ms - g_stuckMs) > 3500) && (ai.mapMode == 0);
 
-            float dx_t = g_mapTgtX - bs.px, dy_t = g_mapTgtY - bs.py;
+            float dx_t = ai.tgtX - bs.px, dy_t = ai.tgtY - bs.py;
             float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
             float des_yaw = (dist_t > 0.22f) ? atan2f(dy_t, dx_t) : bs.yaw;
             float yerr = des_yaw - bs.yaw;
             while (yerr > 3.14159265f) yerr -= 6.28318531f;
             while (yerr < -3.14159265f) yerr += 6.28318531f;
 
-            if (g_mapMode == 2) {
+            if (ai.mapMode == 2) {
               vxt = (0.0f - bs.px) * 0.6f;
               vyt = (0.0f - bs.py) * 0.6f;
               yr_t = 0.0f;
@@ -359,10 +366,14 @@ static void ctrl_task(void* arg) {
               yr_t = 0.14f * g_autoBias;
             }
           }
-          // 电影级柔和加减速（0.28 m/s²，绝不猛点头！）+ 柔和偏航滤波
+          const float prev_vx = g_autoVx, prev_vy = g_autoVy;
           const float dv = 0.28f * dt_s;
           g_autoVx += fmaxf(-dv, fminf(dv, vxt - g_autoVx));
           g_autoVy += fmaxf(-dv, fminf(dv, vyt - g_autoVy));
+          // #001 计算精确平滑加速度前馈 (m/s^2)
+          const float inv_dt = 1.0f / fmaxf(dt_s, 0.0005f);
+          const float ax_b = (g_autoVx - prev_vx) * inv_dt;
+          const float ay_b = (g_autoVy - prev_vy) * inv_dt;
           g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 3.5f * dt_s);
           g_autoPx += g_autoVx * dt_s;
           g_autoPy += g_autoVy * dt_s;
@@ -373,8 +384,9 @@ static void ctrl_task(void* arg) {
             g_autoPy = bs.py + dy * (0.22f / lead);
           }
           yawInCmd = g_autoYaw;
+          ffAx = ay_b;
+          ffAy = ax_b;
         }
-        // mounted_frame.h 坐标交换：spPx/ffVx 对应 native X (= body Y)，spPy/ffVy 对应 native Y (= body X)
         spPx = g_autoPy;
         spPy = g_autoPx;
         ffVx = g_autoVy;
@@ -383,7 +395,7 @@ static void ctrl_task(void* arg) {
       const float cRoll = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.roll * 0.001f);
       const float cPitch = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.pitch * 0.001f);
       done = g_ekf.mixBody(cmd.thrust, rates[0], rates[1], dt_s, motors, cRoll,
-                           cPitch, cmd.mode, yawInCmd, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode, ffVx, ffVy);
+                           cPitch, cmd.mode, yawInCmd, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode, ffVx, ffVy, ffAx, ffAy);
     } else
       g_ekf.resetIntegrators();
     bool enabled;
@@ -648,8 +660,7 @@ static volatile float g_camFps = 0.0f;
 static volatile float g_visEnergy = 0.0f;
 static volatile float g_visDx = 0.0f, g_visDy = 0.0f, g_visConf = 0.0f, g_visMs = 0.0f;
 static volatile uint32_t g_visEdges = 0;
-
-static uint8_t g_grayLatest[160 * 120];
+// #092 已移除废弃的 19.2KB g_grayLatest 静态缓冲区，释放宝贵 RAM！
 
 static void init_camera_core0() {
   camera_config_t c = {};
@@ -692,6 +703,11 @@ static void init_camera_core0() {
       s->set_exposure_ctrl(s, 1);
       s->set_aec2(s, 1);
       s->set_gain_ctrl(s, 1);
+      // #033 室内逆光稳定性优化：压低 1 档曝光补偿并限制增益上限，防止对着窗户或白墙过曝发白
+      s->set_ae_level(s, -1);
+      s->set_gainceiling(s, GAINCEILING_4X);
+      s->set_bpc(s, 1);
+      s->set_wpc(s, 1);
     }
   }
 }
@@ -733,43 +749,59 @@ static void vision_task(void* arg) {
             }
           }
           const auto jp = tiny_jepa::infer(rgb_s3);
-          // 零样本物理兜底层（Zero-Shot Floor-Edge Guard）：哪怕遇到训练集从未见过的全新物体（人腿/水杯/背包/异形杂物），
-          // 只要在画面正前近距区(rows 8..13, cols 8..15)产生强烈高频结构边缘突变（与平滑地毯反光有本质区别），立刻保守压低正前净空！
+          // #030 零样本视觉扩张率（Looming/TTC）+ #031 过曝/全黑帧质量门控 + 高频结构边缘兜底
           int strong_edges = 0;
+          float lum_sum = 0.0f;
           for (int y = 8; y <= 13; ++y) {
             for (int x = 8; x <= 15; ++x) {
               float lum = 0.3f * rgb_s3[0][y][x] + 0.59f * rgb_s3[1][y][x] + 0.11f * rgb_s3[2][y][x];
               float lum_r = 0.3f * rgb_s3[0][y][x + 1] + 0.59f * rgb_s3[1][y][x + 1] + 0.11f * rgb_s3[2][y][x + 1];
               float lum_d = 0.3f * rgb_s3[0][y + 1][x] + 0.59f * rgb_s3[1][y + 1][x] + 0.11f * rgb_s3[2][y + 1][x];
+              lum_sum += lum;
               if (fabsf(lum - lum_r) + fabsf(lum - lum_d) > 0.24f) ++strong_edges;
             }
           }
-          float jc_fused = jp.clr_c;
-          if (strong_edges >= 18) jc_fused = fminf(jc_fused, 0.28f);  // >37% 强结构边缘 -> 必有未知近障，提前绕开！
-          // 三帧时域平滑滤波（EMA 0.45）：彻底消除单帧曝光/运动模糊毛刺，让避障决策丝滑无颤动！
-          g_jepaL = 0.55f * g_jepaL + 0.45f * jp.clr_l;
-          g_jepaC = 0.55f * g_jepaC + 0.45f * jc_fused;
-          g_jepaR = 0.55f * g_jepaR + 0.45f * jp.clr_r;
-          g_jepaColl = 0.55f * g_jepaColl + 0.45f * jp.coll;
-          g_visDx = g_jepaL;
-          g_visDy = g_jepaC;
-          g_visConf = g_jepaR;
+          const float mean_lum = lum_sum * (1.0f / 48.0f);
+          const bool frame_valid = (mean_lum > 0.07f && mean_lum < 0.94f);
+          static int prev_edges = 0;
+          const bool looming = (strong_edges >= 14 && (strong_edges - prev_edges) >= 7);
+          prev_edges = strong_edges;
+          g_visEdges = (uint32_t)strong_edges;
 
-          // 机载 32x32 2D 占据建图 + BFS 前沿/无碰撞安全返航（Core 0 实时更新，零阻塞飞控！）
+          float jc_fused = jp.clr_c;
+          if (strong_edges >= 18 || looming) jc_fused = fminf(jc_fused, 0.28f);
+
           Snapshot snap;
           { Lock l; snap = published; }
+          AiSnap ai_cur;
+          portENTER_CRITICAL(&mutexAi);
+          ai_cur = g_ai;
+          portEXIT_CRITICAL(&mutexAi);
+
+          if (frame_valid) {
+            ai_cur.jL = 0.55f * ai_cur.jL + 0.45f * jp.clr_l;
+            ai_cur.jC = 0.55f * ai_cur.jC + 0.45f * jc_fused;
+            ai_cur.jR = 0.55f * ai_cur.jR + 0.45f * jp.clr_r;
+            ai_cur.jColl = 0.55f * ai_cur.jColl + 0.45f * jp.coll;
+          }
+          g_visDx = ai_cur.jL;
+          g_visDy = ai_cur.jC;
+          g_visConf = ai_cur.jR;
+
           if (!armed()) {
             g_map.reset();
-            g_mapMode = 0;
-            g_mapTgtX = 0.0f;
-            g_mapTgtY = 0.0f;
-            g_autoStartMs = snap.ms;
-          } else if (snap.s.pz > 0.22f) {
-            g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, jp.clr_l, jp.clr_c, jp.clr_r);
-            int32_t elapsed_ms = (int32_t)(snap.ms - g_autoStartMs);
+            ai_cur.mapMode = 0;
+            ai_cur.tgtX = 0.0f;
+            ai_cur.tgtY = 0.0f;
+            ai_cur.rthDistM = 0.0f;
+            ai_cur.autoStartMs = snap.ms;
+          } else if (snap.s.pz > 0.22f && frame_valid) {
+            g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, ai_cur.jL, ai_cur.jC, ai_cur.jR);
+            int32_t elapsed_ms = (int32_t)(snap.ms - ai_cur.autoStartMs);
             if (elapsed_ms < 0) elapsed_ms = 0;
-            // 探索满 45s、或电量带载 < 3.35V、或全公司 5.5m 半径逛完时，自动切入 BFS 无碰撞安全返航原点！
-            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < 3.35f);
+            // #048 + #067 动态电量-返航距离预算：飞得越远越早触发 A* 无碰撞安全返航，保证 100% 飞回原点！
+            const float rth_v_thresh = fminf(3.52f, 3.38f + 0.015f * g_map.rth_dist_m);
+            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < rth_v_thresh);
             if (!want_home) {
               if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000) {
                 g_map.mode = 1;
@@ -780,9 +812,19 @@ static void vision_task(void* arg) {
               g_map.mode = 1;
               g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 5.8f);
             }
-            g_mapMode = g_map.mode;
-            g_mapTgtX = g_map.tgt_x;
-            g_mapTgtY = g_map.tgt_y;
+            ai_cur.mapMode = g_map.mode;
+            ai_cur.tgtX = g_map.tgt_x;
+            ai_cur.tgtY = g_map.tgt_y;
+            ai_cur.rthDistM = g_map.rth_dist_m;
+          }
+          portENTER_CRITICAL(&mutexAi);
+          g_ai = ai_cur;
+          portEXIT_CRITICAL(&mutexAi);
+
+          // #086 OTA 正式防变砖确认：必须安全跑满 5 秒且 IMU + 视觉均正常才取消自动回滚！
+          if (!g_otaConfirmed && g_camFrames > 15 && g_imuCnt > 1000 && esp_timer_get_time() > 5000000LL) {
+            esp_ota_mark_app_valid_cancel_rollback();
+            g_otaConfirmed = true;
           }
         }
         uint32_t blinkDiv = armed() ? 2u : 5u;
@@ -833,14 +875,7 @@ static void vision_task(void* arg) {
 }
 
 static esp_err_t vis_raw_handler(httpd_req_t* req) {
-  int fd = httpd_req_to_sockfd(req);
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  httpd_resp_set_type(req, "application/octet-stream");
-  httpd_resp_send_chunk(req, (const char*)g_grayLatest, sizeof(g_grayLatest));
-  return httpd_resp_send_chunk(req, nullptr, 0);
+  return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "use /mjpeg");
 }
 
 static esp_err_t cam_stream_handler(httpd_req_t* req) {
@@ -887,6 +922,12 @@ static int telemetry(char* b, size_t len, bool full) {
   const auto h = health(t, (uint32_t)esp_timer_get_time());
   const auto& s = t.s;
   const auto& f = t.raw;
+  AiSnap ai_t;
+  portENTER_CRITICAL(&mutexAi);
+  ai_t = g_ai;
+  portEXIT_CRITICAL(&mutexAi);
+  // #068 21700 锂电真实电量百分比估算 (3.30V=0% .. 4.15V=100%)
+  const float soc_pct = fmaxf(0.0f, fminf(100.0f, (s.vbat_filt - 3.30f) / (4.15f - 3.30f) * 100.0f));
   int n = snprintf(
       b, len,
       "{\"proto\":2,\"boot\":%lu,\"ms\":%lu,\"seq\":%lu,\"frame\":%lu,"
@@ -905,7 +946,7 @@ static int telemetry(char* b, size_t len, bool full) {
       f.status, (double)g_flowHz, (double)g_tofHz, f.dx, f.dy, f.fq, (double)t.trust, (double)s.px,
       (double)s.py, (double)s.vx, (double)s.vy, (double)s.vz, (int)lrintf(s.pz * 1000), s.roll * 57.29578,
       s.pitch * 57.29578, s.yaw * 57.29578, t.yawIn, t.yawRate, flight::milliVolts(s.vbat_filt), (int)t.eff,
-      t.m[0], t.m[1], t.m[2], t.m[3], (double)g_jepaColl, (double)g_autoPx, (double)g_autoPy,
+      t.m[0], t.m[1], t.m[2], t.m[3], (double)ai_t.jColl, (double)g_autoPx, (double)g_autoPy,
       (unsigned long)g_execMaxUs, h.drive, g_bb != nullptr, (int)(t.ref * 1000),
       flight::milliVolts(h.battery), flight::kStartAboveMv, flight::kStartMaxMv, t.bodyRollSp * 57.29578,
       t.bodyPitchSp * 57.29578, (unsigned long)t.imuReadUs, (unsigned long)t.controllerUs,
@@ -916,7 +957,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.1-cinema-ai\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.2-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
@@ -924,16 +965,16 @@ static int telemetry(char* b, size_t len, bool full) {
                      "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,"
                      "\"tofEvents\":%lu,\"tofDup\":%lu,\"tofErr\":%lu,\"tofCounter\":%d,"
                      "\"rangeMm\":%d,\"tofPin\":%d,\"tofPll\":%u,"
-                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d,\"vin\":%d,\"staRssi\":%d",
+                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d,\"vin\":%d,\"staRssi\":%d,\"socPct\":%.0f,\"mapMode\":%u,\"rthDistM\":%.2f",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
                      (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
-                     (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, (int)(g_jepaColl * 100.0f), g_visMode,
+                     (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, (int)(ai_t.jColl * 100.0f), g_visMode,
                      g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
                      (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
                      f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll, g_hw.baro_ok ? 1 : 0,
                      (double)g_baroTempC, (double)g_imuTempC, g_chargeMode ? 1 : 0, g_vinPlugged ? 1 : 0,
-                     staRssi);
+                     staRssi, (double)soc_pct, (unsigned)ai_t.mapMode, (double)ai_t.rthDistM);
     if (k <= 0 || (size_t)(n + k) + 2 > len) return -1;
     n += k;
   }
@@ -1177,6 +1218,25 @@ static esp_err_t scan_get_handler(httpd_req_t* req) {
   return httpd_resp_sendstr(req, out);
 }
 
+// #077 修复 URL 解码（支持 %40 -> @ 等特殊字符密码）+ #076 NVS 持久化保存 Wi-Fi 凭据
+static void url_decode_inplace(char* s) {
+  auto hexv = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  char* o = s;
+  for (const char* p = s; *p; ++p) {
+    if (*p == '%' && p[1] && p[2]) {
+      int hi = hexv(p[1]), lo = hexv(p[2]);
+      if (hi >= 0 && lo >= 0) { *o++ = (char)((hi << 4) | lo); p += 2; continue; }
+    } else if (*p == '+') { *o++ = ' '; continue; }
+    *o++ = *p;
+  }
+  *o = '\0';
+}
+
 static esp_err_t wifi_post_handler(httpd_req_t* req) {
   if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "armed");
   char body[160] = {};
@@ -1186,6 +1246,15 @@ static esp_err_t wifi_post_handler(httpd_req_t* req) {
   char ssid[36] = {}, pass[68] = {};
   httpd_query_key_value(body, "ssid", ssid, sizeof(ssid));
   httpd_query_key_value(body, "pass", pass, sizeof(pass));
+  url_decode_inplace(ssid);
+  url_decode_inplace(pass);
+  nvs_handle_t nh;
+  if (nvs_open("r7i_wifi", NVS_READWRITE, &nh) == ESP_OK) {
+    nvs_set_str(nh, "ssid", ssid);
+    nvs_set_str(nh, "pass", pass);
+    nvs_commit(nh);
+    nvs_close(nh);
+  }
   if (ssid[0] == '\0') {
     esp_wifi_disconnect();
     g_staIp[0] = '\0';
@@ -1276,6 +1345,8 @@ static void wifi_ip_event_handler(void* arg, esp_event_base_t base, int32_t id, 
     if (esp_wifi_get_channel(&primary, &second) == ESP_OK) g_apCh = primary;
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     g_staIp[0] = '\0';
+    // #079 未解锁时后台自动重连 STA，办公室跨 AP 漫游自动恢复
+    if (!armed()) esp_wifi_connect();
   }
 }
 
@@ -1300,26 +1371,30 @@ static void init_wifi_ap_low_latency() {
 
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
-  // 路线 A：开机自动连接 SCF-IoT-2G 2.4G 局域网（保留 R7i-Drone 热点双模兜底，全屋大范围可视化图传！）
+  // #076 优先从 NVS 读取已保存 Wi-Fi 凭据，若为空则回落 SCF-IoT-2G；#078 消除 AP/STA 信道冲突
   wifi_config_t sta_cfg = {};
-  strcpy((char*)sta_cfg.sta.ssid, "SCF-IoT-2G");
-  strcpy((char*)sta_cfg.sta.password, "SCFuture@8888");
+  bool has_sta = false;
+  nvs_handle_t nh;
+  if (nvs_open("r7i_wifi", NVS_READONLY, &nh) == ESP_OK) {
+    size_t sl = sizeof(sta_cfg.sta.ssid), pl = sizeof(sta_cfg.sta.password);
+    if (nvs_get_str(nh, "ssid", (char*)sta_cfg.sta.ssid, &sl) == ESP_OK && sta_cfg.sta.ssid[0] != '\0') {
+      nvs_get_str(nh, "pass", (char*)sta_cfg.sta.password, &pl);
+      has_sta = true;
+    }
+    nvs_close(nh);
+  }
+  if (!has_sta) {
+    strcpy((char*)sta_cfg.sta.ssid, "SCF-IoT-2G");
+    strcpy((char*)sta_cfg.sta.password, "SCFuture@8888");
+    has_sta = true;
+  }
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
   ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20));
   ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20));
   ESP_ERROR_CHECK(esp_wifi_start());
-  esp_wifi_connect();
+  if (has_sta) esp_wifi_connect();
   ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
   esp_wifi_set_max_tx_power(g_txPwrQ);
-
-  // Auto-scan 2.4GHz channels 1-13 and pick the cleanest channel on boot!
-  int scores[14], apCnt = 0;
-  uint8_t bestCh = scan_best_channel(scores, &apCnt);
-  if (bestCh >= 1 && bestCh <= 13) {
-    ap_cfg.ap.channel = bestCh;
-    esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
-    g_apCh = bestCh;
-  }
 }
 
 // Core 0: Ultra-low-latency UDP RC/Telemetry (port 14551) + UDP Video Subscriber (port 14552)
@@ -1372,7 +1447,7 @@ static void udp_fast_task(void* arg) {
 }
 
 extern "C" void app_main(void) {
-  esp_ota_mark_app_valid_cancel_rollback();
+  // #086 OTA 回滚保护：不再一启动就确认，改在 vision_task 稳定运行 5 秒且传感器均正常后才标记生效！
   esp_err_t ret = nvs_flash_init();
   if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     ESP_ERROR_CHECK(nvs_flash_erase());

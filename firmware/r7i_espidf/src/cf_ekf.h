@@ -182,9 +182,9 @@ class CfEkfController {
     const float alpha_att = dt * ((1.0f - w_air) * 3.584f + w_air * rate) * confidence;
     s.roll += alpha_att * er;
     s.pitch += alpha_att * ep;
-    // Bounded v12 Mahony residual, separate from the ground zero-rate calibration.
-    constexpr float max_trim = 0.02617994f;  // 1.5 deg/s
-    float ki = (0.080f + 0.120f * quiet) * dt * confidence * w_air;
+    // #016 修复持续悬停比力漂移：空中适度降低 Mahony 零偏积分增益，防止 CG 偏心倾角被误学成陀螺零偏导致 10 秒后慢漂
+    constexpr float max_trim = 0.02094395f;  // 1.2 deg/s
+    float ki = (0.045f + 0.065f * quiet) * dt * confidence * w_air;
     float decay = 1.0f - (1.0f - w_air) * dt * 4.0f;
     trim_gx_ = clampf(trim_gx_ * decay + ki * clampf(er, -0.5236f, 0.5236f), -max_trim, max_trim);
     trim_gy_ = clampf(trim_gy_ * decay + ki * clampf(ep, -0.5236f, 0.5236f), -max_trim, max_trim);
@@ -245,9 +245,10 @@ class CfEkfController {
     float dvx = vx - s.vx;
     float dvy = vy - s.vy;
 
-    // Continuous quality weight (0 when squal==0 so zero-quality frames NEVER inject phantom gyro velocity!)
+    // #018 低纹理地面降级保护：当 fq < 35 (q_w < 0.29) 时平滑收紧光流信任度，飞过白瓷砖/暗垫时用 IMU 惯性柔和滑行不乱甩
     float q_w = clampf(quality_0_1, 0.0f, 1.0f);
-    float q_soft = (q_w * q_w) / (q_w * q_w + 0.04f);  // smooth 0 at q=0, 0.5 at q=0.2, ~0.96 at q=1.0
+    float q_tex = clampf((q_w - 0.15f) / 0.22f, 0.0f, 1.0f);
+    float q_soft = q_tex * (q_w * q_w) / (q_w * q_w + 0.04f);
     float norm = sqrtf(dvx * dvx + dvy * dvy) * scale * r33 / z_eff;
     float huber = 1.0f / (1.0f + norm / 12.0f);
     float k_gain = 0.24f * q_soft * huber * liftConfidence;
@@ -321,6 +322,8 @@ class CfEkfController {
     s.vbat_filt += 0.02f * (vbat_v - s.vbat_filt);
     float v_clamped = fmaxf(2.65f, fminf(4.35f, s.vbat_filt));
     vbat_comp_ = powf(3.7f / v_clamped, 1.15f);
+    // #003 电压自适应内环 PID 增益调度：补偿低压电机响应变慢，保持 4.2V~3.4V 一致阻尼
+    rate_vcomp_ = powf(3.7f / v_clamped, 0.55f);
     return base_thr_pm * vbat_comp_;
   }
 
@@ -397,7 +400,7 @@ class CfEkfController {
   bool computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt,
                     int out[4], float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, int hover_mode = 0,
                     float cmd_yaw_rps = 0.0f, float gz_rps = 0.0f, float alt_sp_m = 0.45f, int traj_mode = 0,
-                    float ext_ff_vx = 0.0f, float ext_ff_vy = 0.0f) {
+                    float ext_ff_vx = 0.0f, float ext_ff_vy = 0.0f, float ext_ff_ax = 0.0f, float ext_ff_ay = 0.0f) {
     for (int i = 0; i < 4; ++i) out[i] = 0;
     if (!(dt > 0.0f && dt <= 0.02f) || !isfinite(s.roll) || !isfinite(s.pitch) || !isfinite(s.yaw) ||
         !isfinite(s.pz) || !isfinite(gx_rps) || !isfinite(gy_rps) || !isfinite(gz_rps) || !isfinite(s.px) ||
@@ -683,15 +686,20 @@ class CfEkfController {
         const float a_sp = dt / (0.065f + dt);
         sp_px_f_ += a_sp * (sp_px - sp_px_f_);
         sp_py_f_ += a_sp * (sp_py - sp_py_f_);
-        // V6.1-cinema-ai：支持机载自主巡航传入平滑速度前馈，消除“动起来滞后猛点头”！
+        // #001 传入速度前馈 + 加速度前馈，消除启停点头与刹车翘尾
         ff_vx = ext_ff_vx;
         ff_vy = ext_ff_vy;
+        ff_ax = ext_ff_ax;
+        ff_ay = ext_ff_ay;
       }
 
+      // #004 悬停与轨迹模式平滑增益插值（0.25s 柔顺过渡，消除模式切换刚度跳变）
+      const float tb_tgt = (traj_mode == 1) ? 1.0f : 0.0f;
+      traj_blend_ += clampf(tb_tgt - traj_blend_, -4.0f * dt, 4.0f * dt);
       const float ex_raw = hold_x_ + sp_px_f_ - s.px;
       const float ey_raw = hold_y_ + sp_py_f_ - s.py;
-      const float kp_p_eff = (traj_mode == 1) ? 2.65f : kp_pos;
-      const float kp_v_eff = (traj_mode == 1) ? (15.5f * 0.01745329f) : kp_vel;
+      const float kp_p_eff = kp_pos + traj_blend_ * (2.65f - kp_pos);
+      const float kp_v_eff = kp_vel + traj_blend_ * (15.5f * 0.01745329f - kp_vel);
       float sp_vx = clampf(clampf(kp_p_eff * air * ex_raw, -0.85f, 0.85f) + 1.05f * ff_vx * air + cmd_vx, -0.95f, 0.95f);
       float sp_vy = clampf(clampf(kp_p_eff * air * ey_raw, -0.85f, 0.85f) + 1.05f * ff_vy * air + cmd_vy, -0.95f, 0.95f);
       float evx = sp_vx - s.vx;
@@ -715,8 +723,14 @@ class CfEkfController {
     }
 
     const float direct_stick = use_pos_hold ? (1.0f - w_pos) : 1.0f;
-    float sp_pitch = clampf(pos_p + direct_stick * cmd_pitch_rad, -0.35f, 0.35f);
-    float sp_roll = clampf(pos_r + direct_stick * cmd_roll_rad, -0.35f, 0.35f);
+    float sp_pitch_raw = clampf(pos_p + direct_stick * cmd_pitch_rad, -0.35f, 0.35f);
+    float sp_roll_raw = clampf(pos_r + direct_stick * cmd_roll_rad, -0.35f, 0.35f);
+    // #002 外环目标倾角速率限幅（<= 48°/s = 0.84 rad/s），彻底杜绝任何阶跃指令引起的车身抽搐
+    const float max_d_tilt = (traj_mode == 1 ? 1.80f : 0.84f) * dt;
+    sp_roll_slew_ += clampf(sp_roll_raw - sp_roll_slew_, -max_d_tilt, max_d_tilt);
+    sp_pitch_slew_ += clampf(sp_pitch_raw - sp_pitch_slew_, -max_d_tilt, max_d_tilt);
+    float sp_roll = sp_roll_slew_;
+    float sp_pitch = sp_pitch_slew_;
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
@@ -726,9 +740,9 @@ class CfEkfController {
     d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_p_);
     prev_sp_r_ = sp_roll;
     prev_sp_p_ = sp_pitch;
-    const float ff_att_w = (traj_mode == 1) ? 0.22f : 0.0f;
-    const float kp_ar = (traj_mode == 1) ? 8.8f : kp_att;
-    const float kp_ap = (traj_mode == 1) ? 9.0f : kp_att_p;
+    const float ff_att_w = 0.22f * traj_blend_;
+    const float kp_ar = kp_att + traj_blend_ * (8.8f - kp_att);
+    const float kp_ap = kp_att_p + traj_blend_ * (9.0f - kp_att_p);
     float sp_gr = kp_ar * (sp_roll - s.roll) + ff_att_w * d_sp_r_;
     float sp_gp = kp_ap * (sp_pitch - s.pitch) + ff_att_w * d_sp_p_;
 
@@ -768,8 +782,11 @@ class CfEkfController {
     prev_gx_ = gr_f;
     prev_gy_ = gp_f;
 
-    float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
-    float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
+    // #003 电压自适应内环增益调度：低压时按 rate_vcomp_ 平滑补偿速率 P/D，不发软不发抖
+    const float kp_r_v = kp_rate * rate_vcomp_;
+    const float kd_r_v = kd_rate * rate_vcomp_;
+    float uR = (kp_r_v * er * 57.2958f + ir_ - kd_r_v * dr * 57.2958f) * auth;
+    float uP = (kp_r_v * ep * 57.2958f + ip_ - kd_r_v * dp * 57.2958f) * auth;
     const float a_lag = dt / (0.032f + dt);
     uR_lag_ += a_lag * (uR - uR_lag_);
     uP_lag_ += a_lag * (uP - uP_lag_);
@@ -791,7 +808,9 @@ class CfEkfController {
     float uY =
         clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -115.0f, 115.0f);
 
-    float thr = eff_thr_pm * vbat_comp_;
+    // #012 前倾推力余弦补偿：加速前飞倾斜时不掉高
+    const float tilt_cos = fmaxf(0.85f, cosf(s.roll) * cosf(s.pitch));
+    float thr = (eff_thr_pm / tilt_cos) * vbat_comp_;
     if (!isfinite(thr) || !isfinite(uR) || !isfinite(uP) || !isfinite(uY)) return true;
     // Mathematically solved from Flight 1 (M1>>M4 => -R,-P) & Flight 2 (M2>>M3 => -R,+P):
     // The right-positive diagonal matches the archived v12 mixer. Reversing
@@ -857,4 +876,7 @@ class CfEkfController {
   float px1_ = 0, px2_ = 0, py1_ = 0, py2_ = 0;
   float last_uR_ = 0, last_uP_ = 0, uR_lag_ = 0, uP_lag_ = 0;
   float cmd_vf_f_ = 0, cmd_vr_f_ = 0;
+  float rate_vcomp_ = 1.0f;
+  float traj_blend_ = 0.0f;
+  float sp_roll_slew_ = 0.0f, sp_pitch_slew_ = 0.0f;
 };
