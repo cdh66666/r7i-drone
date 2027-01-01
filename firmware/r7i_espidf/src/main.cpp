@@ -297,46 +297,51 @@ static void ctrl_task(void* arg) {
           g_autoStartMs = now_ms;
         } else {
           const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR, jcol = g_jepaColl;
-          const bool avoid = (jc < 0.56f || jcol > 0.50f);
-          if (avoid && fabsf(jl - jr) > 0.08f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
+          // 15cm 紧贴杂乱环境避障：仅正前 < 0.22m 或极高撞障风险(>0.82)才触发绕障，其余全程大胆巡航！
+          const bool avoid = (jc < 0.22f || jcol > 0.82f);
+          if (avoid && fabsf(jl - jr) > 0.06f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
           float dx_t = g_mapTgtX - bs.px, dy_t = g_mapTgtY - bs.py;
           float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
-          float des_yaw = (dist_t > 0.12f) ? atan2f(dy_t, dx_t) : bs.yaw;
+          float des_yaw = (dist_t > 0.20f) ? atan2f(dy_t, dx_t) : bs.yaw;
           float yerr = des_yaw - bs.yaw;
           while (yerr > 3.14159265f) yerr -= 6.28318531f;
           while (yerr < -3.14159265f) yerr += 6.28318531f;
           float vxt = 0.0f, vyt = 0.0f, yr_t = 0.0f;
           if (g_mapMode == 2) {
-            // 已沿安全路径回到原点 (0,0)，触发平稳自动降落
             vxt = (0.0f - bs.px) * 0.8f;
             vyt = (0.0f - bs.py) * 0.8f;
             yr_t = 0.0f;
           } else if (avoid) {
             const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-            const float vf_t = (jc < 0.36f || jcol > 0.65f) ? -0.05f : 0.09f;
-            const float vl_t = 0.09f * g_autoBias;
+            const float vf_t = (jc < 0.15f) ? -0.08f : 0.12f;
+            const float vl_t = 0.18f * g_autoBias;
             vxt = cy * vf_t - sy * vl_t;
             vyt = sy * vf_t + cy * vl_t;
-            yr_t = 0.60f * g_autoBias;
-          } else if (dist_t > 0.12f) {
-            const float spd = fminf(0.18f, dist_t * 0.8f);
+            yr_t = 0.72f * g_autoBias;
+          } else if (dist_t > 0.20f) {
+            // 0.38 m/s 大步丝滑全公司巡航（绝不在原地磨蹭晃动！）
+            const float spd = fminf(0.38f, fmaxf(0.24f, dist_t * 0.85f));
             vxt = (dx_t / dist_t) * spd;
             vyt = (dy_t / dist_t) * spd;
-            yr_t = fmaxf(-0.48f, fminf(0.48f, yerr * 0.85f));
+            yr_t = fmaxf(-0.55f, fminf(0.55f, yerr * 0.90f));
           } else {
-            yr_t = 0.35f * g_autoBias;
+            // 无前沿时沿着机头当前开阔方向直接 0.32 m/s 向前推进探索！
+            const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
+            vxt = cy * 0.32f;
+            vyt = sy * 0.32f;
+            yr_t = 0.18f * g_autoBias;
           }
-          const float dv = 0.35f * dt_s;
+          const float dv = 0.65f * dt_s;
           g_autoVx += fmaxf(-dv, fminf(dv, vxt - g_autoVx));
           g_autoVy += fmaxf(-dv, fminf(dv, vyt - g_autoVy));
-          g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 5.0f * dt_s);
+          g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 6.0f * dt_s);
           g_autoPx += g_autoVx * dt_s;
           g_autoPy += g_autoVy * dt_s;
           const float dx = g_autoPx - bs.px, dy = g_autoPy - bs.py;
           const float lead = sqrtf(dx * dx + dy * dy);
-          if (lead > 0.18f) {
-            g_autoPx = bs.px + dx * (0.18f / lead);
-            g_autoPy = bs.py + dy * (0.18f / lead);
+          if (lead > 0.35f) {
+            g_autoPx = bs.px + dx * (0.35f / lead);
+            g_autoPy = bs.py + dy * (0.35f / lead);
           }
           yawInCmd = g_autoYaw;
         }
@@ -715,17 +720,17 @@ static void vision_task(void* arg) {
           } else if (snap.s.pz > 0.22f) {
             g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, jp.clr_l, jp.clr_c, jp.clr_r);
             uint32_t elapsed_ms = snap.ms - g_autoStartMs;
-            // 探索满 30s、或电量带载 < 3.42V、或所有前沿逛完时，自动切入 BFS 无碰撞安全返航原点！
-            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 30000u) || (snap.s.vbat_filt < 3.42f);
+            // 探索满 45s、或电量带载 < 3.40V、或全公司 5.5m 半径逛完时，自动切入 BFS 无碰撞安全返航原点！
+            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 45000u) || (snap.s.vbat_filt < 3.40f);
             if (!want_home) {
-              if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 2.0f) && elapsed_ms > 10000u) {
+              if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000u) {
                 g_map.mode = 1;
                 want_home = true;
               }
             }
             if (want_home && g_map.mode < 2) {
               g_map.mode = 1;
-              g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 2.2f);
+              g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 5.8f);
             }
             g_mapMode = g_map.mode;
             g_mapTgtX = g_map.tgt_x;
@@ -863,7 +868,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v5.2-v3\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v5.3-office\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

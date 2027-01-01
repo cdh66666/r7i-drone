@@ -879,7 +879,7 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
 
 def run_onboard_jepa_viewer(duration_s=40.0):
     """路线 B 实机可视化模式：决策 100% 运行在 ESP32-S3 机载 TinyJEPA-S3 上（visMode=5），PC 只负责 1080x540 实时大脑建图与录像！"""
-    planner = JEPAFullExplorer(bound_radius_m=2.4, grid_res=0.08, scan_steps=1)
+    planner = JEPAFullExplorer(bound_radius_m=4.8, grid_res=0.14, scan_steps=1)
     st = http_get(f"/api/state?cid={CID}")
     if not st.get("online") or not st.get("canArm") or st.get("arm") != 0 or st.get("fault") != 0:
         raise RuntimeError(f"Real drone preflight failed: {st}")
@@ -991,9 +991,9 @@ def run_onboard_jepa_viewer(duration_s=40.0):
                 jl, jc, jr, jcoll = 1.0, 1.0, 1.0, float(s.get("obs") or 0.0)
             planner._update_map_from_jepa(px, py, yaw_rad, [jl, jc, jr])
             cov_pct, obs_cnt = planner.stats()
-            avoid = (jc < 0.62 or jcoll > 0.48)
+            avoid = (jc < 0.22 or jcoll > 0.82)
             side = "左" if jl >= jr else "右"
-            dec = f"机载 S3 避障！前方 {jc:.2f}m 障碍，纯机载决策向{side}画弧线绕开" if avoid else f"机载 S3 独立巡航中（前 {jc:.2f}m 安全，已探索 {cov_pct:.1f}%）"
+            dec = f"15cm 紧贴绕障！前方 {jc:.2f}m，向{side}画弧线穿过" if avoid else f"全公司机载巡航（前 {jc:.2f}m 安全，已飞离原点 {math.hypot(px,py):.2f}m）"
             cands = [0.1 if jl > 0.5 else 0.7, 0.2 if jl > 0.4 else 0.6, jcoll, 0.2 if jr > 0.4 else 0.6, 0.1 if jr > 0.5 else 0.7]
             chosen = (0 if jl >= jr else 4) if avoid else 2
             with state_lock:

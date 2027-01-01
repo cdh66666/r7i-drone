@@ -7,9 +7,9 @@
 
 class OnboardMapPlanner {
  public:
-  static constexpr int N = 32;
+  static constexpr int N = 48;
   static constexpr int HALF = N / 2;
-  static constexpr float RES = 0.15f;  // 每格 15cm，32格 = 4.8m x 4.8m
+  static constexpr float RES = 0.25f;  // 每格 25cm，48格 = 12m x 12m 全公司探索地图！
 
   // 0=未知, 1=自由可通行, 2=确认障碍物
   uint8_t grid[N][N];
@@ -56,19 +56,20 @@ class OnboardMapPlanner {
       float ang = yaw + offs[k];
       float ca = cosf(ang), sa = sinf(ang);
       float dm = dists[k];
-      float free_d = dm - 0.16f;
-      if (free_d > 1.50f) free_d = 1.50f;
-      for (float d = 0.12f; d < free_d; d += 0.10f) {
+      float free_d = dm - 0.15f;
+      if (free_d > 2.00f) free_d = 2.00f;
+      for (float d = 0.15f; d < free_d; d += 0.15f) {
         int gx = w2g(px + ca * d), gy = w2g(py + sa * d);
         int lo = (int)log_odds[gy][gx] - 3;
         if (lo < -25) lo = -25;
         log_odds[gy][gx] = (int8_t)lo;
         if (lo < 6) grid[gy][gx] = 1;
       }
-      if (dm < 0.90f) {
-        int ox = w2g(px + ca * (dm + 0.08f));
-        int oy = w2g(py + sa * (dm + 0.08f));
-        int lo = (int)log_odds[oy][ox] + 7;
+      // 仅 0.38m 以内实锤近距才标硬障碍，彻底放开杂乱环境穿行通道！
+      if (dm < 0.38f) {
+        int ox = w2g(px + ca * (dm + 0.06f));
+        int oy = w2g(py + sa * (dm + 0.06f));
+        int lo = (int)log_odds[oy][ox] + 8;
         if (lo > 30) lo = 30;
         log_odds[oy][ox] = (int8_t)lo;
         if (lo >= 10) grid[oy][ox] = 2;
@@ -145,14 +146,7 @@ class OnboardMapPlanner {
         if (nx < 0 || nx >= N || ny < 0 || ny >= N) continue;
         int ni = ny * N + nx;
         if (vis[ni] || grid[ny][nx] != 1) continue;
-        // 安全膨胀：返航/探索均避开紧贴障碍物的格子
-        bool near_obs = false;
-        for (int oy = -1; oy <= 1 && !near_obs; ++oy)
-          for (int ox = -1; ox <= 1; ++ox) {
-            int tx = nx + ox, ty = ny + oy;
-            if (tx >= 0 && tx < N && ty >= 0 && ty < N && grid[ty][tx] == 2) near_obs = true;
-          }
-        if (near_obs && !(nx == HALF && ny == HALF)) continue;
+        // 紧贴 15cm 穿行：不做过度膨胀，允许从椅脚/箱子间隙大胆穿过！
         float wx = g2w(nx), wy = g2w(ny);
         if (!returnHome && (wx * wx + wy * wy > r2max)) continue;
         vis[ni] = 1;
