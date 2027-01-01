@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.4-r7i (21700 重机专调)：双轴解耦宽裕度 Smith IMC (Roll GM>8.2dB 彻底绝杀全电量 6.8-8.8Hz 抖动) + 干脆垂直起飞 + 70ms 平移斜坡
+  // V3.5-final (21700 终极合体版)：V3.2 黄金 Smith IMC 内环(kp=0.42, kd=0.0145, Smith=1.0) + V3.4 21700 干脆垂直起飞(3.8s) + 70ms 平移斜坡 + 柔化偏航
   float kp_pos = 0.80f;
   float kp_vel = 14.0f * (3.14159265f / 180.0f);
   float ki_vel = 3.5f * (3.14159265f / 180.0f);
-  float kp_att = 6.0f;
-  float kp_rate = 0.40f, ki_rate = 0.17f, kd_rate = 0.0135f;
+  float kp_att = 6.5f;
+  float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0145f;
 
   CfState s;
 
@@ -594,16 +594,14 @@ class CfEkfController {
     float sp_gr = kp_att * (sp_roll - s.roll);
     float sp_gp = kp_att * (sp_pitch - s.pitch);
 
-    // V3.4-r7i 双轴解耦纯 Smith 电机滞后内模预估器 (tau = 32 ms)：
-    // 俯仰轴(uR/gx) k=1.20，高重心横滚轴(uP/gy) 强化至 k=1.65 & kp=0.34/kd=0.0125，将横滚幅值裕度推至 >8.2dB，全电量绝杀 6.8-8.8Hz 点颤！
+    // V3.5-final 黄金中心点 Smith 电机滞后内模预估器 (tau = 32 ms, k = 1.0)：兼顾高重心倒立摆刚度与 7-9Hz 彻底静音
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
     const float gy_raw = gy_rps - s.gy_bias + trim_gy_;
-    constexpr float SMITH_KR_RAD = 1.20f * (3.14159265f / 180.0f);
-    constexpr float SMITH_KP_RAD = 1.65f * (3.14159265f / 180.0f);
+    constexpr float SMITH_K_RAD = 1.0f * (3.14159265f / 180.0f);
     const float er_true = sp_gr - gx_raw;
     const float ep_true = sp_gp - gy_raw;
-    const float er = er_true - SMITH_KR_RAD * (last_uR_ - uR_lag_) * auth;
-    const float ep = ep_true - SMITH_KP_RAD * (last_uP_ - uP_lag_) * auth;
+    const float er = er_true - SMITH_K_RAD * (last_uR_ - uR_lag_) * auth;
+    const float ep = ep_true - SMITH_K_RAD * (last_uP_ - uP_lag_) * auth;
     // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
     // 贴地未离地（pad_frac_ > 0.5，离地 ~2 cm 内）抑制角速度积分 ir_/ip_ 顶着地板饱和，根治离地瞬间猛低头弹射漂移；
     // 一旦离开地板超过 ~2 cm 即恢复全额内环积分。
@@ -634,7 +632,7 @@ class CfEkfController {
     prev_gy_ = gp_f;
 
     float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
-    float uP = (0.34f * ep * 57.2958f + ip_ - 0.0125f * dp * 57.2958f) * auth;
+    float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
     const float a_lag = dt / (0.032f + dt);
     uR_lag_ += a_lag * (uR - uR_lag_);
     uP_lag_ += a_lag * (uP - uP_lag_);
