@@ -718,6 +718,7 @@ static void vision_task(void* arg) {
             g_mapMode = 0;
             g_mapTgtX = 0.0f;
             g_mapTgtY = 0.0f;
+            g_autoStartMs = snap.ms;
           } else if (snap.s.pz > 0.22f) {
             g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, jp.clr_l, jp.clr_c, jp.clr_r);
             uint32_t elapsed_ms = snap.ms - g_autoStartMs;
@@ -869,7 +870,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v5.4-fly\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v5.5-go\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
