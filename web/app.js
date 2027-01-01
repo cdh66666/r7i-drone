@@ -638,8 +638,8 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v3.7-dji-zen"
-            ? "实机 · V3.7-dji-zen"
+          ? st.ver === "r7i-hover-v3.8-cine"
+            ? "实机 · V3.8-cine"
             : st.ver === "r7i-hover-v2.13-silk"
             ? "实机 · V2.13-silk"
             : st.ver === "r7i-hover-v2.12-dji"

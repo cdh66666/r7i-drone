@@ -28,7 +28,7 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.7-dji-zen (大疆过阻尼死锁终极版)：零相移过阻尼死锁外环(1.25/15.5/5.0) + 黄金 Smith IMC 内环 + 3.25s 垂直无飘起飞 + 70ms 平移斜坡
+  // V3.8-cine (大疆电影级平稳版)：单段一气呵成起飞 + 干脆穿气垫不飘降落 + 140ms 电影级平移不晃 + 过阻尼死锁悬停 + Smith IMC
   float kp_pos = 1.25f;
   float kp_vel = 15.5f * (3.14159265f / 180.0f);
   float ki_vel = 5.0f * (3.14159265f / 180.0f);
@@ -436,9 +436,11 @@ class CfEkfController {
         const float descent_s = fmaxf(0.0f, land_t_ - brake_time);
         alt_ref_m_ = fmaxf(0.0f, land_start_z_ - descent_rate_ * descent_s);
         const float err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.0f);
-        // 参考高度归零后若受地面效应气垫托浮在 8.5 cm 内，加速柔和减推贴地，避免悬空磨蹭和触地大踢腿
-        const float cushion_gain = (alt_ref_m_ <= 0.005f && s.pz <= 0.085f) ? 240.0f : 110.0f;
-        hover_thr_est_ = clampf(hover_thr_est_ + cushion_gain * err * dt, 260.0f, 680.0f);
+        // 参考高度归零后若受地面效应气垫托浮在 9.5 cm 内，果断加速减推压穿气垫贴地，根治快落地时浮空侧飘
+        const bool in_cushion = (alt_ref_m_ <= 0.005f && s.pz <= 0.095f);
+        const float cushion_gain = in_cushion ? 520.0f : 110.0f;
+        const float cushion_push = in_cushion ? -45.0f : 0.0f;
+        hover_thr_est_ = clampf(hover_thr_est_ + (cushion_gain * err + cushion_push) * dt, 260.0f, 680.0f);
         // Transfer over at most two range-filter time constants. Release
         // the residual sooner when rising fast, with the same speed scale as
         // the trim correction above. Never exceed the last applied collective.
@@ -522,9 +524,9 @@ class CfEkfController {
       // integral still removes the steady altitude error.
       const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
       const float trend = clampf(vz - 0.05f, 0.0f, 1.0f);
-      // 21700 重机大疆式干脆垂直起飞：贴地搜索 240/s 快速破地 + 离地低速 2.4x 助推，1.5s 内垂直冲过地面效应区
-      const float stall_w = clampf((alt_err - 0.10f) / 0.10f, 0.0f, 1.0f) *
-                            clampf((0.15f - vz) / 0.15f, 0.0f, 1.0f) * (1.0f - pad_frac_);
+      // 单段一气呵成垂直起飞：将助推平滑延续至距目标 3cm 内（alt_err > 0.03m），彻底消除 38cm->45cm 两段式慢爬
+      const float stall_w = clampf((alt_err - 0.03f) / 0.10f, 0.0f, 1.0f) *
+                            clampf((0.18f - vz) / 0.18f, 0.0f, 1.0f) * (1.0f - pad_frac_);
       const float air_rate = 110.0f * (1.0f + 2.4f * stall_w) * (i_err - 0.75f * tracking * trend);
       const float i_rate = air_rate + pad_frac_ * speed * (240.0f - air_rate);
       hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
@@ -557,10 +559,10 @@ class CfEkfController {
       const float pilot = stick2 / (stick2 + 0.001f * 0.001f);
       hold_x_ += pilot * (s.px - hold_x_);
       hold_y_ += pilot * (s.py - hold_y_);
-      // 打杆速度目标经 70ms 电影级一阶平滑斜坡，起飞/加速/松杆刹停均丝滑不甩尾不点头
-      const float a_cmd = dt / (0.070f + dt);
-      cmd_vf_f_ += a_cmd * (-cmd_pitch_rad * 6.5f - cmd_vf_f_);
-      cmd_vr_f_ += a_cmd * (cmd_roll_rad * 6.5f - cmd_vr_f_);
+      // 大疆电影级 140ms 平移斜坡 + 温柔速度映射（5.2）：起步加速与松杆刹停均如滑轨般顺滑，彻底消除动起来时猛点头甩尾
+      const float a_cmd = dt / (0.140f + dt);
+      cmd_vf_f_ += a_cmd * (-cmd_pitch_rad * 5.2f - cmd_vf_f_);
+      cmd_vr_f_ += a_cmd * (cmd_roll_rad * 5.2f - cmd_vr_f_);
       const float cmd_vf = cmd_vf_f_;
       const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
