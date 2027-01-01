@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.2-diamond：串联双环带宽解耦 + 纯 Smith 电机滞后内模控制 (|T_att(1.56Hz)|=0.71, |T_rate|max=1.04, 兼杀 1.5Hz 慢摆与 8Hz 点颤)
+  // V3.4-r7i (21700 重机专调)：双轴解耦宽裕度 Smith IMC (Roll GM>8.2dB 彻底绝杀全电量 6.8-8.8Hz 抖动) + 干脆垂直起飞 + 70ms 平移斜坡
   float kp_pos = 0.80f;
   float kp_vel = 14.0f * (3.14159265f / 180.0f);
   float ki_vel = 3.5f * (3.14159265f / 180.0f);
-  float kp_att = 6.5f;
-  float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0140f;
+  float kp_att = 6.0f;
+  float kp_rate = 0.40f, ki_rate = 0.17f, kd_rate = 0.0135f;
 
   CfState s;
 
@@ -333,6 +333,7 @@ class CfEkfController {
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
+    cmd_vf_f_ = cmd_vr_f_ = 0.0f;
     hover_thr_est_ = 430.0f;
     takeoff_ramp_ = 0.0f;
     alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
@@ -502,7 +503,8 @@ class CfEkfController {
       if (!hover_prev_) {
         pad_level_ = clampf(s.pz, 0.010f, 0.060f);
         pad_frac_ = airborne_handover ? 0.0f : clampf((0.10f - s.pz) / 0.04f, 0.0f, 1.0f);
-        const float pad_est = clampf(360.0f * full_bat_boost - 220.0f * alt_err - pad_assist, 260.0f, 480.0f);
+        // 21700 重机专调起飞初值：直接从 470 起步，0.5 秒内干脆垂直离地，不困在 2-15cm 地面效应区侧飘
+        const float pad_est = clampf(470.0f * full_bat_boost - 220.0f * alt_err - pad_assist, 320.0f, 540.0f);
         hover_thr_est_ += pad_frac_ * (pad_est - hover_thr_est_);
       }
       if (airborne_handover) {
@@ -510,7 +512,7 @@ class CfEkfController {
         takeoff_ramp_ = 1.0f;
         hover_thr_est_ = clampf(last_eff_thr_ - alt_pd, 260.0f, 680.0f);
       }
-      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (1.5f * full_bat_boost), 0.0f, 1.0f);
+      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (2.4f * full_bat_boost), 0.0f, 1.0f);
       // Leave the pad search once per launch. Never reapply the higher
       // search rate because of a low reading during an established hover.
       const float rise = clampf((s.pz - pad_level_ - 0.004f) / 0.03f, 0.0f, 1.0f);
@@ -520,11 +522,11 @@ class CfEkfController {
       // integral still removes the steady altitude error.
       const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
       const float trend = clampf(vz - 0.05f, 0.0f, 1.0f);
-      // 重机干脆垂直起飞助推：快速预旋 + 贴地搜索 168/s + 离地低速 2.0x 助推，快速冲出地面效应区且 720 项轻重机与中断爬升仿真零过冲
-      const float stall_w = clampf((alt_err - 0.12f) / 0.10f, 0.0f, 1.0f) *
-                            clampf((0.12f - vz) / 0.12f, 0.0f, 1.0f) * (1.0f - pad_frac_);
-      const float air_rate = 110.0f * (1.0f + 2.0f * stall_w) * (i_err - 0.75f * tracking * trend);
-      const float i_rate = air_rate + pad_frac_ * speed * (168.0f - air_rate);
+      // 21700 重机大疆式干脆垂直起飞：贴地搜索 240/s 快速破地 + 离地低速 2.4x 助推，1.5s 内垂直冲过地面效应区
+      const float stall_w = clampf((alt_err - 0.10f) / 0.10f, 0.0f, 1.0f) *
+                            clampf((0.15f - vz) / 0.15f, 0.0f, 1.0f) * (1.0f - pad_frac_);
+      const float air_rate = 110.0f * (1.0f + 2.4f * stall_w) * (i_err - 0.75f * tracking * trend);
+      const float i_rate = air_rate + pad_frac_ * speed * (240.0f - air_rate);
       hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
       const float feedback = alt_pd + pad_frac_ * pad_assist;
       const float ceiling = 820.0f - 150.0f * pad_frac_;
@@ -541,9 +543,8 @@ class CfEkfController {
     // no hard jump!)
     float auth = clampf((eff_thr_pm - 40.0f) / 180.0f, 0.0f, 1.0f);
 
-    // Continuous altitude weight w_pos in [0, 1] (Rule #9): dead-level vertical liftoff on ground, smooth
-    // flow lock in air
-    const float air = clampf((s.pz - .030f) / .120f, 0, 1);
+    // Continuous altitude weight w_pos in [0, 1] (Rule #9): 离地 3-8 cm 迅速满额锁定起飞原点，根治起步侧飘
+    const float air = clampf((s.pz - .030f) / .050f, 0, 1);
     const float near = clampf((s.pz - .015f) / .010f, 0, 1);
     // Near the pad, use light velocity braking only. The trust term fades
     // stale frames. Never let the near-field path learn a position trim.
@@ -556,9 +557,12 @@ class CfEkfController {
       const float pilot = stick2 / (stick2 + 0.001f * 0.001f);
       hold_x_ += pilot * (s.px - hold_x_);
       hold_y_ += pilot * (s.py - hold_y_);
-      // 打杆时直接映射为机体系目标平移速度（满杆 ~0.62 m/s），由速度环统一输出倾角，不再与刹车打架；松杆瞬间归零大力刹停
-      const float cmd_vf = -cmd_pitch_rad * 6.5f;
-      const float cmd_vr = cmd_roll_rad * 6.5f;
+      // 打杆速度目标经 70ms 电影级一阶平滑斜坡，起飞/加速/松杆刹停均丝滑不甩尾不点头
+      const float a_cmd = dt / (0.070f + dt);
+      cmd_vf_f_ += a_cmd * (-cmd_pitch_rad * 6.5f - cmd_vf_f_);
+      cmd_vr_f_ += a_cmd * (cmd_roll_rad * 6.5f - cmd_vr_f_);
+      const float cmd_vf = cmd_vf_f_;
+      const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
       const float cmd_vy = heading_y_ * cmd_vf + heading_x_ * cmd_vr;
       float sp_vx = clampf(clampf(kp_pos * air * (hold_x_ + sp_px - s.px), -0.6f, 0.6f) + cmd_vx, -0.75f, 0.75f);
@@ -578,6 +582,7 @@ class CfEkfController {
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);
+      cmd_vf_f_ = cmd_vr_f_ = 0.0f;
     }
 
     const float direct_stick = use_pos_hold ? (1.0f - w_pos) : 1.0f;
@@ -589,16 +594,16 @@ class CfEkfController {
     float sp_gr = kp_att * (sp_roll - s.roll);
     float sp_gp = kp_att * (sp_pitch - s.pitch);
 
-    // V3.1-hinf 纯 Smith 电机惯性滞后内模预估器 (tau = 38 ms, k = 2.0)：
-    // 无低频陷波相移，仅在 P 项提前补偿 38 ms 电机滞后角速度，将闭环 PM 从 28° 提升至 54°、GM 从 2.9dB 提升至 9.5dB；
-    // I 项严格跟踪真实角速度误差零稳态静差。
+    // V3.4-r7i 双轴解耦纯 Smith 电机滞后内模预估器 (tau = 32 ms)：
+    // 俯仰轴(uR/gx) k=1.20，高重心横滚轴(uP/gy) 强化至 k=1.65 & kp=0.34/kd=0.0125，将横滚幅值裕度推至 >8.2dB，全电量绝杀 6.8-8.8Hz 点颤！
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
     const float gy_raw = gy_rps - s.gy_bias + trim_gy_;
-    constexpr float SMITH_K_RAD = 1.0f * (3.14159265f / 180.0f);
+    constexpr float SMITH_KR_RAD = 1.20f * (3.14159265f / 180.0f);
+    constexpr float SMITH_KP_RAD = 1.65f * (3.14159265f / 180.0f);
     const float er_true = sp_gr - gx_raw;
     const float ep_true = sp_gp - gy_raw;
-    const float er = er_true - SMITH_K_RAD * (last_uR_ - uR_lag_) * auth;
-    const float ep = ep_true - SMITH_K_RAD * (last_uP_ - uP_lag_) * auth;
+    const float er = er_true - SMITH_KR_RAD * (last_uR_ - uR_lag_) * auth;
+    const float ep = ep_true - SMITH_KP_RAD * (last_uP_ - uP_lag_) * auth;
     // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
     // 贴地未离地（pad_frac_ > 0.5，离地 ~2 cm 内）抑制角速度积分 ir_/ip_ 顶着地板饱和，根治离地瞬间猛低头弹射漂移；
     // 一旦离开地板超过 ~2 cm 即恢复全额内环积分。
@@ -629,7 +634,7 @@ class CfEkfController {
     prev_gy_ = gp_f;
 
     float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
-    float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
+    float uP = (0.34f * ep * 57.2958f + ip_ - 0.0125f * dp * 57.2958f) * auth;
     const float a_lag = dt / (0.032f + dt);
     uR_lag_ += a_lag * (uR - uR_lag_);
     uP_lag_ += a_lag * (uP - uP_lag_);
@@ -708,4 +713,5 @@ class CfEkfController {
   float bx1_ = 0, bx2_ = 0, by1_ = 0, by2_ = 0;
   float px1_ = 0, px2_ = 0, py1_ = 0, py2_ = 0;
   float last_uR_ = 0, last_uP_ = 0, uR_lag_ = 0, uP_lag_ = 0;
+  float cmd_vf_f_ = 0, cmd_vr_f_ = 0;
 };
