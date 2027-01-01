@@ -1022,6 +1022,14 @@ static esp_err_t wifi_post_handler(httpd_req_t* req) {
   return httpd_resp_sendstr(req, "{\"ok\":1,\"sta\":\"connecting\"}");
 }
 
+static esp_err_t reboot_post_handler(httpd_req_t* req) {
+  if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "disarm first");
+  httpd_resp_sendstr(req, "{\"ok\":1,\"reboot\":1}");
+  vTaskDelay(pdMS_TO_TICKS(150));
+  esp_restart();
+  return ESP_OK;
+}
+
 static void start_http_server() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.core_id = 0;
@@ -1047,6 +1055,7 @@ static void start_http_server() {
     httpd_uri_t u14 = {"/api/scan", HTTP_GET, scan_get_handler, nullptr};
     httpd_uri_t u15 = {"/api/wifi", HTTP_POST, wifi_post_handler, nullptr};
     httpd_uri_t u16 = {"/api/charge", HTTP_POST, charge_post_handler, nullptr};
+    httpd_uri_t u17 = {"/api/reboot", HTTP_POST, reboot_post_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -1058,6 +1067,7 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u9);
     httpd_register_uri_handler(srv, &u12);
     httpd_register_uri_handler(srv, &u13);
+    httpd_register_uri_handler(srv, &u17);
     httpd_register_uri_handler(srv, &u14);
     httpd_register_uri_handler(srv, &u15);
     httpd_register_uri_handler(srv, &u16);
