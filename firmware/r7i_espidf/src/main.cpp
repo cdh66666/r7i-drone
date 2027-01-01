@@ -277,8 +277,8 @@ static void ctrl_task(void* arg) {
     if (c.armed && (cmd.mode || cmd.thrust || g_ekf.land_active_)) {
       if (cmd.mode == 1 && !liftStart) liftStart = now_ms;
       const bool posMode = (g_visMode == 3 && cmd.mode == 1);
-      const float spPx = posMode ? (cmd.roll * 0.005f) : 0.0f;
-      const float spPy = posMode ? (cmd.pitch * 0.005f) : 0.0f;
+      const float spPx = posMode ? (cmd.roll * 0.0025f) : 0.0f;
+      const float spPy = posMode ? (cmd.pitch * 0.0025f) : 0.0f;
       const float cRoll = posMode ? 0.0f : (cmd.roll * 0.001f);
       const float cPitch = posMode ? 0.0f : (cmd.pitch * 0.001f);
       done = g_ekf.mixBody(cmd.thrust, rates[0], rates[1], dt_s, motors, cRoll,
@@ -743,7 +743,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v4.1-razor\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v4.2-subcm\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

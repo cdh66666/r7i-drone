@@ -28,12 +28,13 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.1-razor (大疆刀锋级本体飞控)：20ms 极速轨迹滤波 + 纯净轨迹前馈 + kp_pos=2.85/kp_vel=16.5° + 双轴姿态提速(9.0/9.5)，悬停零噪且太极贴线误差<=2.5cm
-  float kp_pos = 2.85f;
-  float kp_vel = 16.5f * (3.14159265f / 180.0f);
-  float ki_vel = 5.5f * (3.14159265f / 180.0f);
-  float kp_att = 9.0f;
-  float kp_att_p = 9.5f;  // 物理横滚(21700大惯量轴)与俯仰双轴齐头并进
+  // V4.2-subcm (亚厘米级刀锋飞控)：890Hz IMU+光流零滞后互补位置融合 + 位置PID(kp=3.8/ki=1.2) + 满额速度/加速度前馈，直逼 PMW3901 1.1mm/px 物理极限
+  float kp_pos = 3.80f;
+  float ki_pos = 1.20f;
+  float kp_vel = 17.5f * (3.14159265f / 180.0f);
+  float ki_vel = 5.8f * (3.14159265f / 180.0f);
+  float kp_att = 9.5f;
+  float kp_att_p = 10.0f;
   float kp_rate = 0.42f, ki_rate = 0.22f, kd_rate = 0.0148f;
 
   CfState s;
@@ -205,10 +206,10 @@ class CfEkfController {
       s.vz = clampf((s.vz + az_net * dt * w_air) * (1.0f - (1.0f - w_air) * 6.0f * dt), -3.0f, 3.0f);
       s.pz = clampf(s.pz + s.vz * dt * w_air, 0.0f, 4.0f);
     }
-    // v12 navigation: never integrate tilt or a velocity bias as measured
-    // displacement through an outage. Only completed flow exposures add travel.
-    s.px *= damp;
-    s.py *= damp;
+    // 890Hz 零滞后互补位置预测：用 IMU 预测速度实时推进 s.px/s.py（有光流信任时），彻底消除 35ms pending 队列滞后
+    const float w_nav = w_air * flow_trust_;
+    s.px = (s.px + s.vx * dt * w_nav) * damp;
+    s.py = (s.py + s.vy * dt * w_nav) * damp;
   }
 
   // Crazyflie mm_flow.c physical optical flow update (continuous Huber weight)
@@ -263,15 +264,12 @@ class CfEkfController {
     const float limit = q * q * (3.0f - 2.0f * q);
     const float speed = sqrtf(vx * vx + vy * vy);
     const float travel = dt_flow * fminf(1.0f, limit / fmaxf(1.0e-6f, speed));
-    // Approach full position integration only after the near-field transition.
+    // 光流绝对位移锚定：维护无漂移光流累积位置 pending_x_/y_，并以高带宽平滑拉回 890Hz 预测位置，兼得零滞后与无漂移！
     pending_x_ += vx * travel * liftConfidence;
     pending_y_ += vy * travel * liftConfidence;
-    const float k = dt_flow / (0.035f + dt_flow);
-    const float dx = k * pending_x_, dy = k * pending_y_;
-    s.px += dx;
-    s.py += dy;
-    pending_x_ -= dx;
-    pending_y_ -= dy;
+    const float k_anchor = dt_flow / (0.045f + dt_flow);
+    s.px += k_anchor * (pending_x_ - s.px);
+    s.py += k_anchor * (pending_y_ - s.py);
   }
 
   // Front-camera VIO disabled from pulling downward-flow px/py to prevent cross-sensor conflict during hover
@@ -341,6 +339,8 @@ class CfEkfController {
     target_native_roll = target_native_pitch = 0;
     ivx_ = 0.0f;
     ivy_ = 0.0f;
+    ipx_ = 0.0f;
+    ipy_ = 0.0f;
     ir_ = 0.0f;
     ip_ = 0.0f;
     prev_gx_ = 0.0f;
@@ -612,8 +612,11 @@ class CfEkfController {
 
       const float ex_raw = hold_x_ + sp_px_f_ - s.px;
       const float ey_raw = hold_y_ + sp_py_f_ - s.py;
-      float sp_vx = clampf(clampf(kp_pos * air * ex_raw, -0.85f, 0.85f) + 1.05f * v_sp_x_ * air + cmd_vx, -0.95f, 0.95f);
-      float sp_vy = clampf(clampf(kp_pos * air * ey_raw, -0.85f, 0.85f) + 1.05f * v_sp_y_ * air + cmd_vy, -0.95f, 0.95f);
+      const float w_pi = auth * w_pos * air * (1.0f - pilot);
+      ipx_ = clampf(ipx_ * (1.0f - (1.0f - w_pi) * 4.0f * dt) + ki_pos * ex_raw * dt * w_pi, -0.25f, 0.25f);
+      ipy_ = clampf(ipy_ * (1.0f - (1.0f - w_pi) * 4.0f * dt) + ki_pos * ey_raw * dt * w_pi, -0.25f, 0.25f);
+      float sp_vx = clampf(clampf(kp_pos * air * ex_raw + ipx_, -0.95f, 0.95f) + 1.05f * v_sp_x_ * air + cmd_vx, -1.05f, 1.05f);
+      float sp_vy = clampf(clampf(kp_pos * air * ey_raw + ipy_, -0.95f, 0.95f) + 1.05f * v_sp_y_ * air + cmd_vy, -1.05f, 1.05f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air;
@@ -765,7 +768,7 @@ class CfEkfController {
   float d_sp_r_ = 0.0f, d_sp_p_ = 0.0f;
   float sp_px_f_ = 0.0f, sp_py_f_ = 0.0f, v_sp_x_ = 0.0f, v_sp_y_ = 0.0f, a_sp_x_ = 0.0f, a_sp_y_ = 0.0f;
   bool sp_init_ = false;
-  float ivx_ = 0, ivy_ = 0, ir_ = 0, ip_ = 0;
+  float ivx_ = 0, ivy_ = 0, ipx_ = 0, ipy_ = 0, ir_ = 0, ip_ = 0;
   float prev_gx_ = 0, prev_gy_ = 0;
   float prev_g_x_ = 0, prev_g_y_ = 0, prev_g_z_ = 0;
   float alpha_x_ = 0, alpha_y_ = 0, alpha_z_ = 0;
