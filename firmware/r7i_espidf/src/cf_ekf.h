@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V2.13-silk 丝滑零抖动调参：回归 0.26° 原版低噪内环与平滑外环，降 D 项 + 60Hz 强力低通彻底消除 7Hz 电机抽搐
-  float kp_pos = 0.90f;
-  float kp_vel = 16.0f * (3.14159265f / 180.0f);
-  float ki_vel = 3.0f * (3.14159265f / 180.0f);
-  float kp_att = 6.0f;
-  float kp_rate = 0.40f, ki_rate = 0.20f, kd_rate = 0.0115f;
+  // V2.14-glass 玻璃定悬：硬静音内环（6.8/0.46 + 60Hz D-LPF 抗倒立摆且零 7Hz 抽搐）+ 温柔外环（拉开 5 倍带宽分离，消除 0.7Hz 慢摇摆）
+  float kp_pos = 0.80f;
+  float kp_vel = 14.0f * (3.14159265f / 180.0f);
+  float ki_vel = 3.5f * (3.14159265f / 180.0f);
+  float kp_att = 6.8f;
+  float kp_rate = 0.46f, ki_rate = 0.19f, kd_rate = 0.0145f;
 
   CfState s;
 
