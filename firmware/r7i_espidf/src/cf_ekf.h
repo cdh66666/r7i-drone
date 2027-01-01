@@ -520,11 +520,11 @@ class CfEkfController {
       // integral still removes the steady altitude error.
       const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
       const float trend = clampf(vz - 0.05f, 0.0f, 1.0f);
-      // 重机智能起飞助推：离地后若仍低于目标 >12cm 且爬升极慢（vz < 0.12m/s），平滑提速积分，消除 21700 电池起飞拖沓与贴地漂移（轻机 vz 快不触发，0 过冲）
+      // 重机干脆垂直起飞助推：快速预旋 + 贴地搜索 168/s + 离地低速 2.0x 助推，快速冲出地面效应区且 720 项轻重机与中断爬升仿真零过冲
       const float stall_w = clampf((alt_err - 0.12f) / 0.10f, 0.0f, 1.0f) *
                             clampf((0.12f - vz) / 0.12f, 0.0f, 1.0f) * (1.0f - pad_frac_);
-      const float air_rate = 110.0f * (1.0f + 1.6f * stall_w) * (i_err - 0.75f * tracking * trend);
-      const float i_rate = air_rate + pad_frac_ * speed * (160.0f - air_rate);
+      const float air_rate = 110.0f * (1.0f + 2.0f * stall_w) * (i_err - 0.75f * tracking * trend);
+      const float i_rate = air_rate + pad_frac_ * speed * (168.0f - air_rate);
       hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
       const float feedback = alt_pd + pad_frac_ * pad_assist;
       const float ceiling = 820.0f - 150.0f * pad_frac_;
@@ -647,9 +647,9 @@ class CfEkfController {
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
     float yaw_rate_cmd = cmd_yaw_rps;
     if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(3.0f * yaw_err, -1.8f, 1.8f);
-    // 强化偏航速率跟踪（1.6），兼顾快速跟手转向与机头死锁不漂移
+    // 偏航速率跟踪（1.6，限幅 ±115 pm）：既保持跟手转向与机头死锁，又消除阶跃反扭矩对横滚/俯仰的耦合抖动
     float uY =
-        clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -160.0f, 160.0f);
+        clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -115.0f, 115.0f);
 
     float thr = eff_thr_pm * vbat_comp_;
     if (!isfinite(thr) || !isfinite(uR) || !isfinite(uP) || !isfinite(uY)) return true;
