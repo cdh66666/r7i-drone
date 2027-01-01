@@ -29,7 +29,8 @@ from sim_env import IndoorDroneSim
 
 BASE = "http://127.0.0.1:8090"
 CID = "jepa_explorer"
-CKPT_PATH = r"D:\AI_Workspace\apps\r7i-hover\jepa\checkpoints\r7i_jepa_v1.pt"
+CKPT_V2 = r"D:\AI_Workspace\apps\r7i-hover\jepa\checkpoints\r7i_jepa_v2_real.pt"
+CKPT_PATH = CKPT_V2 if os.path.exists(CKPT_V2) else r"D:\AI_Workspace\apps\r7i-hover\jepa\checkpoints\r7i_jepa_v1.pt"
 VIDEO_DIR = r"D:\AI_Workspace\apps\r7i-hover\records\videos"
 
 
