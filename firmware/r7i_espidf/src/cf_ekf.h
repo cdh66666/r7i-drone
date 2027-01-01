@@ -28,14 +28,14 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.7-statue (雕塑级纯悬停静音版)：回归 V3.2-diamond 0.13° 黄金内环 + 悬停双区静音外环(偏出拉回/核心区零抽搐) + 18ms光流对齐 + ToF/az融合
-  float kp_pos = 1.25f;
+  // V4.8-zen (终极雕塑纯悬停版)：保留 V4.7 激光定高(±5mm)与无晃起步 + V4.3 黄金无马桶圈刚度(kp_pos=2.35/kp_vel=14.5°/kp_att=8.2,8.5) + 零姿态前馈
+  float kp_pos = 2.35f;
   float ki_pos = 0.0f;
-  float kp_vel = 12.5f * (3.14159265f / 180.0f);
-  float ki_vel = 4.2f * (3.14159265f / 180.0f);
-  float kp_att = 6.5f;
-  float kp_att_p = 6.8f;
-  float kp_rate = 0.40f, ki_rate = 0.19f, kd_rate = 0.0150f;
+  float kp_vel = 14.5f * (3.14159265f / 180.0f);
+  float ki_vel = 5.0f * (3.14159265f / 180.0f);
+  float kp_att = 8.2f;
+  float kp_att_p = 8.5f;
+  float kp_rate = 0.42f, ki_rate = 0.21f, kd_rate = 0.0148f;
 
   CfState s;
 
@@ -684,31 +684,18 @@ class CfEkfController {
 
       const float ex_raw = hold_x_ + sp_px_f_ - s.px;
       const float ey_raw = hold_y_ + sp_py_f_ - s.py;
-      // 悬停雕塑静音核（仅在无轨迹纯悬停时生效）：2cm 核心区内柔和软化，彻底消除光流 1px 量化微抽搐；偏出 3cm 立刻满额拉回
-      const float e_norm = sqrtf(ex_raw * ex_raw + ey_raw * ey_raw);
-      const float e_soft = (traj_mode == 1) ? 1.0f : (e_norm / (e_norm + 0.018f));
       const float kp_p_eff = (traj_mode == 1) ? 2.65f : kp_pos;
       const float kp_v_eff = (traj_mode == 1) ? (15.5f * 0.01745329f) : kp_vel;
-      float sp_vx = clampf(clampf(kp_p_eff * air * ex_raw * e_soft, -0.85f, 0.85f) + 1.05f * ff_vx * air + cmd_vx, -0.95f, 0.95f);
-      float sp_vy = clampf(clampf(kp_p_eff * air * ey_raw * e_soft, -0.85f, 0.85f) + 1.05f * ff_vy * air + cmd_vy, -0.95f, 0.95f);
+      float sp_vx = clampf(clampf(kp_p_eff * air * ex_raw, -0.85f, 0.85f) + 1.05f * ff_vx * air + cmd_vx, -0.95f, 0.95f);
+      float sp_vy = clampf(clampf(kp_p_eff * air * ey_raw, -0.85f, 0.85f) + 1.05f * ff_vy * air + cmd_vy, -0.95f, 0.95f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air;
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
-      // 雕塑级纯悬停静音：无轨迹时对速度误差比例项加 28ms 柔滑滤波，彻底滤除光流锯齿，让机身如凝固在空中！
-      const float raw_tx = kp_v_eff * evx;
-      const float raw_ty = kp_v_eff * evy;
-      if (traj_mode == 0 && pilot < 0.05f) {
-        const float a_zen = dt / (0.028f + dt);
-        zen_tx_ += a_zen * (raw_tx - zen_tx_);
-        zen_ty_ += a_zen * (raw_ty - zen_ty_);
-      } else {
-        zen_tx_ = raw_tx;
-        zen_ty_ = raw_ty;
-      }
-      const float tilt_x = zen_tx_ + ivx_ + 1.05f * (ff_ax / G) * air;
-      const float tilt_y = zen_ty_ + ivy_ + 1.05f * (ff_ay / G) * air;
+      // 无相位滞后零马桶圈：直接速度比例 + 积分 + 纯净轨迹加速度前馈
+      const float tilt_x = kp_v_eff * evx + ivx_ + 1.05f * (ff_ax / G) * air;
+      const float tilt_y = kp_v_eff * evy + ivy_ + 1.05f * (ff_ay / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
       // V4.7-statue 垂直导轨级零晃起步：离地 0-16cm 穿出地面效应涡流区时，柔和限制外环倾角(maxTilt <= 3.5°)，
