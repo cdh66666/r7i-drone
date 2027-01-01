@@ -228,8 +228,8 @@ class SensorsHw {
     if (!adc_) return 0;
     int raw = 0;
     if (adc_oneshot_read(adc_, ADC_CHANNEL_1, &raw) != ESP_OK) return 0;
-    // Approximate 12-bit 3.1V full-scale * 2.015 divider
-    return ((float)raw / 4095.0f) * 3.10f * 2.015f;
+    // 按 2027-01-01 万用表实测 4.14 V 校准（补偿 R17/R18=1M+1M 高阻分压与 ADC 输入阻抗约 12% 下拉误差）
+    return ((float)raw / 4095.0f) * 3.10f * 2.2583f;
   }
 
   // 读取 QMI8658A 片内温度（仅在 Core 1 持有 IMU 总线时低频调用）
