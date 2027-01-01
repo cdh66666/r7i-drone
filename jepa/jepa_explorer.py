@@ -82,6 +82,11 @@ class JEPAFullExplorer:
         self.escape_dir = 1
         self.bad_frontiers = set()
         self.last_infer_ms = 1.8
+        # 丝滑连续巡航动量状态（绝不走一步停一下）
+        self.v_fwd_smooth = 0.0
+        self.v_lat_smooth = 0.0
+        self.yaw_smooth = 0.0
+        self.turn_bias = 1.0
 
         # 5 条并行潜空间想象候选动作：[大左转, 轻左, 直行, 轻右, 大右转] (dyaw: 正=左, 负=右)
         self.cand_yaws = [0.65, 0.30, 0.0, -0.30, -0.65]
@@ -228,14 +233,17 @@ class JEPAFullExplorer:
                 "decision_cn": decision_cn,
             }
 
+        # 无“停下来看两眼”：仅起飞后极短 1 步柔和起航，立刻进入丝滑连续弧线巡航！
         if self.step_cnt <= self.scan_steps:
             self.prev_pos = (px, py)
             self.stuck_cnt = 0
-            self.last_cmd_moved = False
-            return 0.0, 0.0, 0.95, mk_info(
-                "SCAN_360",
-                0,
-                f"正在 360° 环视扫描建图（{self.step_cnt}/{self.scan_steps}），识别周边障碍与通道...",
+            self.last_cmd_moved = True
+            self.yaw_smooth = 0.35
+            self.v_fwd_smooth = 0.10 if cur_clr[1] > 0.55 else 0.03
+            return float(self.v_fwd_smooth), 0.0, float(self.yaw_smooth), mk_info(
+                "EXPLORE",
+                1,
+                "平滑起航弧线巡航，同步扫描周边环境并规划路线...",
             )
 
         if self.last_cmd_moved and self.prev_pos is not None and math.hypot(px - self.prev_pos[0], py - self.prev_pos[1]) < 0.03:
@@ -279,67 +287,83 @@ class JEPAFullExplorer:
         if self.mode == "DONE":
             return 0.0, 0.0, 0.0, mk_info("DONE", 2, "全图探索任务完成！已精准返回起飞原点并平稳降落")
 
+        # 如果暂时没找到新前沿，不原地傻转，保持柔和弧线滑行寻找通道
         if len(self.path) < 2:
-            return 0.0, 0.0, 0.65, mk_info(self.mode, 0, "正在旋转搜寻新的未知区域通道...")
+            target_yaw_r = 0.42 * (1.0 if cur_clr[0] >= cur_clr[2] else -1.0)
+            target_vf = 0.10 if cur_clr[1] > 0.55 else 0.02
+            self.v_fwd_smooth = 0.65 * self.v_fwd_smooth + 0.35 * target_vf
+            self.yaw_smooth = 0.60 * self.yaw_smooth + 0.40 * target_yaw_r
+            self.last_cmd_moved = True
+            return float(self.v_fwd_smooth), 0.0, float(self.yaw_smooth), mk_info(
+                self.mode, 1 if self.yaw_smooth > 0 else 3, "沿柔和弧线滑行，继续探索未知区域..."
+            )
 
-        while len(self.path) > 2:
+        # Pure-Pursuit 远前瞻点（4~5 格 = 40~50cm），切大弯丝滑巡航，绝不折线顿挫！
+        while len(self.path) > 3:
             wx, wy = self._g2w(*self.path[0])
-            if math.hypot(wx - px, wy - py) < 0.16:
+            if math.hypot(wx - px, wy - py) < 0.24:
                 self.path.pop(0)
             else:
                 break
 
-        look_idx = min(2, len(self.path) - 1)
+        look_idx = min(4, len(self.path) - 1)
         tx, ty = self._g2w(*self.path[look_idx])
         desired_yaw = math.atan2(ty - py, tx - px)
         yaw_err = (desired_yaw - yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
 
-        if abs(yaw_err) > 0.84:
-            dyaw = float(np.clip(yaw_err, -0.78, 0.78))
-            side = "左" if dyaw > 0 else "右"
-            return 0.0, 0.0, dyaw, mk_info(
-                self.mode,
-                0 if dyaw > 0 else 4,
-                f"正在向{side}转对准 BFS 规划的新未知前沿方向...",
-            )
+        # 势场丝滑避障 + Pure-Pursuit 连续过弯（永远不停下来看两眼！）
+        # 1. 根据左/右净空差与正前方风险计算平滑避障转向偏置
+        avoiding = False
+        avoid_yaw = 0.0
+        if cur_clr[1] < 0.62 or fwd_coll_p > 0.42:
+            avoiding = True
+            # 选择更开阔的一侧，并锁定防左右摇摆
+            if abs(cur_clr[0] - cur_clr[2]) > 0.12:
+                self.turn_bias = 1.0 if cur_clr[0] > cur_clr[2] else -1.0
+            urgency = float(np.clip((0.65 - cur_clr[1]) / 0.35, 0.25, 1.0))
+            avoid_yaw = 0.58 * urgency * self.turn_bias
+            if cur_clr[1] < 0.36 or fwd_coll_p > 0.60:
+                ox, oy = px + math.cos(yaw_rad) * max(0.22, float(cur_clr[1])), py + math.sin(yaw_rad) * max(0.22, float(cur_clr[1]))
+                ogx, ogy = self._w2g(ox, oy)
+                self.grid[ogy, ogx] = 2
+                self.log_odds[ogy, ogx] = 6.0
+                if self.path:
+                    self.bad_frontiers.add(self.path[-1])
+                self.path = []
 
-        if self.escape_steps > 0:
-            self.escape_steps -= 1
-            side = "左" if self.escape_dir > 0 else "右"
-            return 0.0, 0.0, 0.72 * self.escape_dir, mk_info(
-                "AVOID",
-                0 if self.escape_dir > 0 else 4,
-                f"主动避障中！向{side}绕开前方障碍物并重规划路径",
-            )
-
-        if cur_clr[1] < 0.38 or fwd_coll_p > 0.55:
-            ox, oy = px + math.cos(yaw_rad) * max(0.22, float(cur_clr[1])), py + math.sin(yaw_rad) * max(0.22, float(cur_clr[1]))
-            ogx, ogy = self._w2g(ox, oy)
-            self.grid[ogy, ogx] = 2
-            self.log_odds[ogy, ogx] = 6.0
-            if self.path:
-                self.bad_frontiers.add(self.path[-1])
-            self.path = []
-            self.escape_dir = 1 if cur_clr[0] >= cur_clr[2] else -1
-            self.escape_steps = 1
-            side = "左" if self.escape_dir > 0 else "右"
-            return 0.0, 0.0, 0.72 * self.escape_dir, mk_info(
-                "AVOID",
-                0 if self.escape_dir > 0 else 4,
-                f"警告：正前方 {cur_clr[1]:.2f}m 发现障碍（撞障风险 {fwd_coll_p*100:.0f}%），立即向{side}绕行！",
-            )
-
-        step_dist = min(0.24, math.hypot(tx - px, ty - py))
-        df = step_dist * math.cos(yaw_err)
-        dr = step_dist * math.sin(yaw_err) * 0.45
-        dyaw = float(np.clip(yaw_err * 0.90, -0.65, 0.65))
-        chosen = 2 if abs(dyaw) < 0.18 else (1 if dyaw > 0 else 3)
-        self.last_cmd_moved = True
-        if self.mode == "RETURN_HOME":
-            dec = f"未知区已全部逛完！正在沿最短无碰撞路径自主归巢（距原点 {math.hypot(px, py):.2f}m）"
+        # 2. 连续滑行速度：转弯时自然收一点油门（绝不刹停看两眼！），贴墙时柔和侧滑弧线脱开（绝不顶墙）
+        base_yaw = float(np.clip(yaw_err * 0.90, -0.58, 0.58))
+        target_yaw_r = float(np.clip(avoid_yaw if avoiding else base_yaw, -0.75, 0.75))
+        align = max(0.0, math.cos(yaw_err))
+        if avoiding and (cur_clr[1] < 0.42 or fwd_coll_p > 0.50):
+            target_vf = -0.05  # 遇墙柔和弧线侧滑脱开，绝不死顶墙面
+            target_yaw_r = 0.72 * self.turn_bias
+            target_vl = 0.10 * self.turn_bias
+        elif avoiding:
+            target_vf = 0.15 * max(0.40, min(1.0, (cur_clr[1] - 0.30) / 0.35))
+            target_vl = 0.08 * self.turn_bias
         else:
-            dec = f"前方净空 {cur_clr[1]:.2f}m 安全，沿 BFS 前沿路径深入探索未知区域..."
-        return float(df), float(dr), dyaw, mk_info(self.mode, chosen, dec)
+            target_vf = min(0.24, max(0.11, 0.24 * (0.42 + 0.58 * align)))
+            target_vl = float(np.clip(0.08 * math.sin(yaw_err), -0.08, 0.08))
+
+        # 一阶惯性动量滤波：让速度和转向像鸟一样顺滑连贯，零顿挫！
+        self.v_fwd_smooth = 0.55 * self.v_fwd_smooth + 0.45 * target_vf
+        self.v_lat_smooth = 0.55 * self.v_lat_smooth + 0.45 * target_vl
+        self.yaw_smooth = 0.55 * self.yaw_smooth + 0.45 * target_yaw_r
+
+        chosen = 2 if abs(self.yaw_smooth) < 0.14 else (0 if self.yaw_smooth > 0.35 else (1 if self.yaw_smooth > 0 else (4 if self.yaw_smooth < -0.35 else 3)))
+        self.last_cmd_moved = True
+        if avoiding:
+            side = "左" if self.turn_bias > 0 else "右"
+            dec = f"丝滑绕障！前方 {cur_clr[1]:.2f}m 发现障碍，保持速度向{side}画弧线流畅绕开"
+            mode_out = "AVOID"
+        elif self.mode == "RETURN_HOME":
+            dec = f"未知区探索完成！正沿平滑最短弧线自主归巢（距原点 {math.hypot(px, py):.2f}m）"
+            mode_out = "RETURN_HOME"
+        else:
+            dec = f"前方净空 {cur_clr[1]:.2f}m，丝滑巡航深入未知区域（覆盖 {cov_pct:.1f}%）"
+            mode_out = "EXPLORE"
+        return float(self.v_fwd_smooth), float(self.v_lat_smooth), float(self.yaw_smooth), mk_info(mode_out, chosen, dec)
 
 
 def draw_jepa_dashboard(
@@ -552,7 +576,7 @@ def run_sim_demo(save_video=True, max_steps=900, seed=2027):
     sim = IndoorDroneSim(img_size=64, seed=seed)
     obs = sim.reset()
     sx0, sy0 = sim.x, sim.y
-    planner = JEPAFullExplorer(bound_radius_m=4.2, grid_res=0.10, scan_steps=6)
+    planner = JEPAFullExplorer(bound_radius_m=4.2, grid_res=0.10, scan_steps=2)
 
     os.makedirs(VIDEO_DIR, exist_ok=True)
     out_mp4 = os.path.join(VIDEO_DIR, "jepa_exploration_sim_demo.mp4")
@@ -635,7 +659,7 @@ def http_post(path, timeout=2.0):
 
 def run_real_drone(duration_s=50.0, bound_r=1.20):
     """实机完整任务部署：R7i-JEPA v2 + 1080x540 中文大脑实时可视化 + BFS 全局前沿探索 + 自动归巢降落"""
-    planner = JEPAFullExplorer(bound_radius_m=bound_r, grid_res=0.08, scan_steps=5)
+    planner = JEPAFullExplorer(bound_radius_m=bound_r, grid_res=0.08, scan_steps=2)
     st = http_get(f"/api/state?cid={CID}")
     if not st.get("online") or not st.get("canArm") or st.get("arm") != 0 or st.get("fault") != 0:
         raise RuntimeError(f"Real drone preflight failed: {st}")
