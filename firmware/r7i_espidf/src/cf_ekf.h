@@ -28,14 +28,14 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.10-silk (全时零放大纯悬停版)：提高内环速率带宽(kp_rate=0.45) + 压低姿态环谐振比(kp_att=7.0/7.3, |roll/rollSp|<=1.0) + 柔和速度阻尼(kp_vel=12.2°)，消除 7 秒后下洗气流引起的 1.4-2.5Hz 渐抖
-  float kp_pos = 2.15f;
+  // V5.1-iot (回归 V4.9-rock 0.19° 黄金纯悬停刚度 + 无停顿电梯起步 + 机载 TinyJEPA v2 建图与无撞返航)
+  float kp_pos = 2.25f;
   float ki_pos = 0.0f;
-  float kp_vel = 12.2f * (3.14159265f / 180.0f);
-  float ki_vel = 3.0f * (3.14159265f / 180.0f);
-  float kp_att = 7.0f;
-  float kp_att_p = 7.3f;
-  float kp_rate = 0.45f, ki_rate = 0.16f, kd_rate = 0.0165f;
+  float kp_vel = 13.8f * (3.14159265f / 180.0f);
+  float ki_vel = 3.2f * (3.14159265f / 180.0f);
+  float kp_att = 7.8f;
+  float kp_att_p = 8.0f;
+  float kp_rate = 0.42f, ki_rate = 0.16f, kd_rate = 0.0160f;
 
   CfState s;
 

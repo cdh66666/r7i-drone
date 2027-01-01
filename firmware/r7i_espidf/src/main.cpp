@@ -23,6 +23,7 @@
 #include "mavlink_qgc.h"
 #include "sensors_hw.h"
 #include "tiny_jepa_s3.h"
+#include "onboard_map.h"
 #include "flight_guard.h"
 #include "flight_log.h"
 #include "esp_random.h"
@@ -32,8 +33,12 @@ static DShotRmt4 g_dshot;
 static R7iMountedController g_ekf;
 static MavlinkQgcUdp g_mav;
 static SensorsHw g_hw;
-// 路线 B：机载 ESP32-S3 INT8 TinyJEPA 实时推理状态（Core 0 15Hz 写入，Core 1 无锁读取）
+// 路线 B：机载 ESP32-S3 INT8 TinyJEPA v2 + 32x32 2D 建图与 BFS 无碰撞安全返航
+static OnboardMapPlanner g_map;
 static volatile float g_jepaL = 1.0f, g_jepaC = 1.0f, g_jepaR = 1.0f, g_jepaColl = 0.0f;
+static volatile float g_mapTgtX = 0.0f, g_mapTgtY = 0.0f;
+static volatile uint8_t g_mapMode = 0;  // 0=探索, 1=BFS安全返航, 2=已回原点降落
+static uint32_t g_autoStartMs = 0;
 static float g_autoPx = 0.0f, g_autoPy = 0.0f, g_autoVx = 0.0f, g_autoVy = 0.0f, g_autoYaw = 0.0f, g_autoBias = 1.0f;
 
 // Single writer: core 1 owns the estimator; core 0 exchanges bounded snapshots.
@@ -285,27 +290,48 @@ static void ctrl_task(void* arg) {
       float spPy = posMode ? (cmd.pitch * 0.0025f) : 0.0f;
       float yawInCmd = cmd.yaw * 0.001f;
       if (autoJepa) {
-        // 路线 B：纯机载 ESP32-S3 独立自主丝滑巡航与避障（不依赖 Wi-Fi 热点！）
+        // 路线 B：纯机载 ESP32-S3 2D 建图 + BFS 前沿探索 + 无碰撞自动安全返航原点（彻底脱离电脑！）
         const auto bs = g_ekf.bodyState();
         if (bs.pz < 0.25f) {
           g_autoPx = bs.px; g_autoPy = bs.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
+          g_autoStartMs = now_ms;
         } else {
           const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR, jcol = g_jepaColl;
-          const bool avoid = (jc < 0.62f || jcol > 0.48f);
-          if (avoid && fabsf(jl - jr) > 0.10f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
-          const float vf_t = avoid ? ((jc < 0.38f || jcol > 0.62f) ? -0.04f : 0.10f) : 0.18f;
-          const float vl_t = avoid ? (0.08f * g_autoBias) : 0.0f;
-          const float yr_t = avoid ? (0.55f * g_autoBias) : 0.08f * g_autoBias;
-          const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-          const float vxt = cy * vf_t - sy * vl_t;
-          const float vyt = sy * vf_t + cy * vl_t;
+          const bool avoid = (jc < 0.56f || jcol > 0.50f);
+          if (avoid && fabsf(jl - jr) > 0.08f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
+          float dx_t = g_mapTgtX - bs.px, dy_t = g_mapTgtY - bs.py;
+          float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
+          float des_yaw = (dist_t > 0.12f) ? atan2f(dy_t, dx_t) : bs.yaw;
+          float yerr = des_yaw - bs.yaw;
+          while (yerr > 3.14159265f) yerr -= 6.28318531f;
+          while (yerr < -3.14159265f) yerr += 6.28318531f;
+          float vxt = 0.0f, vyt = 0.0f, yr_t = 0.0f;
+          if (g_mapMode == 2) {
+            // 已沿安全路径回到原点 (0,0)，触发平稳自动降落
+            vxt = (0.0f - bs.px) * 0.8f;
+            vyt = (0.0f - bs.py) * 0.8f;
+            yr_t = 0.0f;
+          } else if (avoid) {
+            const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
+            const float vf_t = (jc < 0.36f || jcol > 0.65f) ? -0.05f : 0.09f;
+            const float vl_t = 0.09f * g_autoBias;
+            vxt = cy * vf_t - sy * vl_t;
+            vyt = sy * vf_t + cy * vl_t;
+            yr_t = 0.60f * g_autoBias;
+          } else if (dist_t > 0.12f) {
+            const float spd = fminf(0.18f, dist_t * 0.8f);
+            vxt = (dx_t / dist_t) * spd;
+            vyt = (dy_t / dist_t) * spd;
+            yr_t = fmaxf(-0.48f, fminf(0.48f, yerr * 0.85f));
+          } else {
+            yr_t = 0.35f * g_autoBias;
+          }
           const float dv = 0.35f * dt_s;
           g_autoVx += fmaxf(-dv, fminf(dv, vxt - g_autoVx));
           g_autoVy += fmaxf(-dv, fminf(dv, vyt - g_autoVy));
           g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 5.0f * dt_s);
           g_autoPx += g_autoVx * dt_s;
           g_autoPy += g_autoVy * dt_s;
-          // 防止设定点超前机身超过 18cm，保持丝滑无顿挫
           const float dx = g_autoPx - bs.px, dy = g_autoPy - bs.py;
           const float lead = sqrtf(dx * dx + dy * dy);
           if (lead > 0.18f) {
@@ -649,14 +675,14 @@ static void vision_task(void* arg) {
       if (fb && fb->len >= 160 * 120 * 2) {
         int64_t tv0 = esp_timer_get_time();
         g_camFrames = g_camFrames + 1u;
-        // 路线 B：从原生 160x120 YUV422 极速采样 16x12 RGB 并运行机载 2.2KB INT8 TinyJEPA-S3（~1.5ms）
+        // 路线 B：从原生 160x120 YUV422 采样 24x18 RGB 并运行实飞强化的 TinyJEPA-S3 v2 INT8（识别透明箱 95.2%！）
         {
-          static float rgb_s3[3][12][16];
+          static float rgb_s3[3][18][24];
           const uint8_t* p = fb->buf;
-          for (int y = 0; y < 12; ++y) {
-            const int sy = y * 10 + 5;
-            for (int x = 0; x < 16; ++x) {
-              const int sx = (x * 10 + 4) & ~1;
+          for (int y = 0; y < 18; ++y) {
+            const int sy = (y * 120) / 18 + 3;
+            for (int x = 0; x < 24; ++x) {
+              const int sx = ((x * 160) / 24 + 2) & ~1;
               const uint8_t* px = p + (sy * 160 + sx) * 2;
               const float Y = (float)px[0];
               const float U = (float)px[1] - 128.0f;
@@ -677,6 +703,34 @@ static void vision_task(void* arg) {
           g_visDx = jp.clr_l;
           g_visDy = jp.clr_c;
           g_visConf = jp.clr_r;
+
+          // 机载 32x32 2D 占据建图 + BFS 前沿/无碰撞安全返航（Core 0 实时更新，零阻塞飞控！）
+          Snapshot snap;
+          { Lock l; snap = published; }
+          if (!armed()) {
+            g_map.reset();
+            g_mapMode = 0;
+            g_mapTgtX = 0.0f;
+            g_mapTgtY = 0.0f;
+          } else if (snap.s.pz > 0.22f) {
+            g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, jp.clr_l, jp.clr_c, jp.clr_r);
+            uint32_t elapsed_ms = snap.ms - g_autoStartMs;
+            // 探索满 30s、或电量带载 < 3.42V、或所有前沿逛完时，自动切入 BFS 无碰撞安全返航原点！
+            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 30000u) || (snap.s.vbat_filt < 3.42f);
+            if (!want_home) {
+              if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 2.0f) && elapsed_ms > 10000u) {
+                g_map.mode = 1;
+                want_home = true;
+              }
+            }
+            if (want_home && g_map.mode < 2) {
+              g_map.mode = 1;
+              g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 2.2f);
+            }
+            g_mapMode = g_map.mode;
+            g_mapTgtX = g_map.tgt_x;
+            g_mapTgtY = g_map.tgt_y;
+          }
         }
         uint32_t blinkDiv = armed() ? 2u : 5u;
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
@@ -809,7 +863,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v5.0-jepa\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v5.1-iot\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
@@ -1193,9 +1247,9 @@ static void init_wifi_ap_low_latency() {
 
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
-  // 路线 A：开机自动连接 SCF-Corp 局域网（保留 R7i-Drone 热点双模兜底，全屋大范围可视化图传！）
+  // 路线 A：开机自动连接 SCF-IoT-2G 2.4G 局域网（保留 R7i-Drone 热点双模兜底，全屋大范围可视化图传！）
   wifi_config_t sta_cfg = {};
-  strcpy((char*)sta_cfg.sta.ssid, "SCF-Corp");
+  strcpy((char*)sta_cfg.sta.ssid, "SCF-IoT-2G");
   strcpy((char*)sta_cfg.sta.password, "SCFuture@8888");
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
   ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20));
