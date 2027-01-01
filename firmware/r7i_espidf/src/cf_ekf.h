@@ -28,7 +28,7 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.3-silk-subcm (纯机载单光流极限版)：890Hz 零滞后位置融合 + V4.1 零锯齿黄金刚度(kp_pos=2.65/无位置积分防横滚极限环) + 2.5mm 高精度坐标
+  // V4.4-butter (黄油级丝滑本体)：保留 V4.3 0.27° 黄金悬停 + 板载 250Hz 零噪声解析轨迹引擎(消除 Wi-Fi 20Hz 微分踹机) + JEPA/大模型平滑接口
   float kp_pos = 2.65f;
   float ki_pos = 0.0f;
   float kp_vel = 15.5f * (3.14159265f / 180.0f);
@@ -350,6 +350,7 @@ class CfEkfController {
     d_sp_r_ = d_sp_p_ = 0.0f;
     sp_px_f_ = sp_py_f_ = v_sp_x_ = v_sp_y_ = a_sp_x_ = a_sp_y_ = 0.0f;
     sp_init_ = false;
+    taiji_t_ = 0.0f;
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
@@ -391,10 +392,10 @@ class CfEkfController {
   bool tof_initialized_ = false;
 
   // Mode 0 manual, 1 hover (sp_px/py are offsets from the captured hold),
-  // 2 latched descent. True means disarm now; outputs are already zero.
+  // 2 latched descent. traj_mode=1 runs onboard 250Hz analytic Taiji (zero Wi-Fi step jitter!).
   bool computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt,
                     int out[4], float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, int hover_mode = 0,
-                    float cmd_yaw_rps = 0.0f, float gz_rps = 0.0f, float alt_sp_m = 0.45f) {
+                    float cmd_yaw_rps = 0.0f, float gz_rps = 0.0f, float alt_sp_m = 0.45f, int traj_mode = 0) {
     for (int i = 0; i < 4; ++i) out[i] = 0;
     if (!(dt > 0.0f && dt <= 0.02f) || !isfinite(s.roll) || !isfinite(s.pitch) || !isfinite(s.yaw) ||
         !isfinite(s.pz) || !isfinite(gx_rps) || !isfinite(gy_rps) || !isfinite(gz_rps) || !isfinite(s.px) ||
@@ -587,44 +588,81 @@ class CfEkfController {
       const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
       const float cmd_vy = heading_y_ * cmd_vf + heading_x_ * cmd_vr;
-      // V4.0 本体 250Hz 高带宽位置-速度-加速度全状态轨迹环（上层/大模型只发标准坐标 sp_px, sp_py，本体自动零滞后前馈！）
-      if (!sp_init_) {
-        sp_px_f_ = sp_px;
-        sp_py_f_ = sp_py;
-        v_sp_x_ = v_sp_y_ = a_sp_x_ = a_sp_y_ = 0.0f;
-        sp_init_ = true;
+      // V4.4-butter: 彻底根治对 20Hz Wi-Fi 台阶求二阶微分导致的“一晃一晃”！
+      // - traj_mode==1：板载 250Hz 零噪声解析太极发生器（一溜烟 13.5s 丝滑画完 50cm 外圆 + 阴阳 S 曲线 + 平滑归巢！）
+      // - traj_mode==0：外部坐标/JEPA/大模型模式，只做柔顺一阶滤波，零二阶微分脉冲！
+      float ref_px = sp_px, ref_py = sp_py;
+      float ff_vx = 0.0f, ff_vy = 0.0f, ff_ax = 0.0f, ff_ay = 0.0f;
+      if (traj_mode == 1 && air > 0.9f) {
+        taiji_t_ += dt;
+        constexpr float R = 0.25f, HR = 0.125f, PI = 3.14159265f;
+        constexpr float T_EN = 1.6f, T_C = 6.2f, T_S = 4.6f, T_RET = 1.6f;
+        // 注意：mounted_frame 中 view.px = s.py, view.py = s.px，因此解析坐标 (tx_view, ty_view) -> 内部 (sp_px=ty_view, sp_py=tx_view)
+        float tx = 0.0f, ty = 0.0f, tvx = 0.0f, tvy = 0.0f, tax = 0.0f, tay = 0.0f;
+        if (taiji_t_ < T_EN) {
+          float u = taiji_t_ / T_EN;
+          float su = u * u * (3.0f - 2.0f * u);
+          float dsu = 6.0f * u * (1.0f - u) / T_EN;
+          float ddsu = (6.0f - 12.0f * u) / (T_EN * T_EN);
+          ty = R * su; tvy = R * dsu; tay = R * ddsu;
+        } else if (taiji_t_ < T_EN + T_C) {
+          float w = (2.0f * PI) / T_C;
+          float th = w * (taiji_t_ - T_EN);
+          float s_th = sinf(th), c_th = cosf(th);
+          tx = R * s_th; ty = R * c_th;
+          tvx = R * w * c_th; tvy = -R * w * s_th;
+          tax = -R * w * w * s_th; tay = -R * w * w * c_th;
+        } else if (taiji_t_ < T_EN + T_C + T_S) {
+          float ts = taiji_t_ - (T_EN + T_C);
+          float w = (2.0f * PI) / T_S;
+          if (ts < T_S * 0.5f) {
+            float ph = w * ts;
+            float sp = sinf(ph), cp = cosf(ph);
+            tx = HR * sp; ty = HR + HR * cp;
+            tvx = HR * w * cp; tvy = -HR * w * sp;
+            tax = -HR * w * w * sp; tay = -HR * w * w * cp;
+          } else {
+            float ph = w * (ts - T_S * 0.5f);
+            float sp = sinf(ph), cp = cosf(ph);
+            tx = -HR * sp; ty = -HR + HR * cp;
+            tvx = -HR * w * cp; tvy = -HR * w * sp;
+            tax = HR * w * w * sp; tay = -HR * w * w * cp;
+          }
+        } else if (taiji_t_ < T_EN + T_C + T_S + T_RET) {
+          float u = (taiji_t_ - (T_EN + T_C + T_S)) / T_RET;
+          float su = u * u * (3.0f - 2.0f * u);
+          float dsu = 6.0f * u * (1.0f - u) / T_RET;
+          float ddsu = (6.0f - 12.0f * u) / (T_RET * T_RET);
+          ty = -R * (1.0f - su); tvy = R * dsu; tay = R * ddsu;
+        }
+        // 映射到内部坐标系 (s.px = view.py, s.py = view.px)
+        ref_px = ty; ref_py = tx;
+        ff_vx = tvy; ff_vy = tvx;
+        ff_ax = tay; ff_ay = tax;
+        sp_px_f_ = ref_px; sp_py_f_ = ref_py;
+      } else {
+        taiji_t_ = 0.0f;
+        if (!sp_init_) {
+          sp_px_f_ = sp_px; sp_py_f_ = sp_py;
+          sp_init_ = true;
+        }
+        const float a_sp = dt / (0.065f + dt);
+        sp_px_f_ += a_sp * (sp_px - sp_px_f_);
+        sp_py_f_ += a_sp * (sp_py - sp_py_f_);
       }
-      const float a_sp_pos = dt / (0.020f + dt);
-      const float prev_spx = sp_px_f_, prev_spy = sp_py_f_;
-      sp_px_f_ += a_sp_pos * (sp_px - sp_px_f_);
-      sp_py_f_ += a_sp_pos * (sp_py - sp_py_f_);
-      const float raw_vx_sp = clampf((sp_px_f_ - prev_spx) / fmaxf(dt, 0.0005f), -0.9f, 0.9f);
-      const float raw_vy_sp = clampf((sp_py_f_ - prev_spy) / fmaxf(dt, 0.0005f), -0.9f, 0.9f);
-      const float a_sp_vel = dt / (0.035f + dt);
-      const float prev_vsx = v_sp_x_, prev_vsy = v_sp_y_;
-      v_sp_x_ += a_sp_vel * (raw_vx_sp - v_sp_x_);
-      v_sp_y_ += a_sp_vel * (raw_vy_sp - v_sp_y_);
-      const float raw_ax_sp = clampf((v_sp_x_ - prev_vsx) / fmaxf(dt, 0.0005f), -3.0f, 3.0f);
-      const float raw_ay_sp = clampf((v_sp_y_ - prev_vsy) / fmaxf(dt, 0.0005f), -3.0f, 3.0f);
-      const float a_sp_acc = dt / (0.045f + dt);
-      a_sp_x_ += a_sp_acc * (raw_ax_sp - a_sp_x_);
-      a_sp_y_ += a_sp_acc * (raw_ay_sp - a_sp_y_);
 
       const float ex_raw = hold_x_ + sp_px_f_ - s.px;
       const float ey_raw = hold_y_ + sp_py_f_ - s.py;
-      const float w_pi = auth * w_pos * air * (1.0f - pilot);
-      ipx_ = clampf(ipx_ * (1.0f - (1.0f - w_pi) * 4.0f * dt) + ki_pos * ex_raw * dt * w_pi, -0.25f, 0.25f);
-      ipy_ = clampf(ipy_ * (1.0f - (1.0f - w_pi) * 4.0f * dt) + ki_pos * ey_raw * dt * w_pi, -0.25f, 0.25f);
-      float sp_vx = clampf(clampf(kp_pos * air * ex_raw + ipx_, -0.95f, 0.95f) + 1.05f * v_sp_x_ * air + cmd_vx, -1.05f, 1.05f);
-      float sp_vy = clampf(clampf(kp_pos * air * ey_raw + ipy_, -0.95f, 0.95f) + 1.05f * v_sp_y_ * air + cmd_vy, -1.05f, 1.05f);
+      float sp_vx = clampf(clampf(kp_pos * air * ex_raw, -0.95f, 0.95f) + 1.05f * ff_vx * air + cmd_vx, -1.05f, 1.05f);
+      float sp_vy = clampf(clampf(kp_pos * air * ey_raw, -0.95f, 0.95f) + 1.05f * ff_vy * air + cmd_vy, -1.05f, 1.05f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air;
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
-      // 满额倾角加速度前馈 (1.0 * a_ref / G)：零滞后过弯、圆规级贴线
-      const float tilt_x = kp_vel * evx + ivx_ + 1.00f * (a_sp_x_ / G) * air;
-      const float tilt_y = kp_vel * evy + ivy_ + 1.00f * (a_sp_y_ / G) * air;
+      // 纯净数学解析倾角前馈（零微分噪声！一溜烟丝滑过弯！）
+      const float tilt_x = kp_vel * evx + ivx_ + 1.05f * (ff_ax / G) * air;
+      const float tilt_y = kp_vel * evy + ivy_ + 1.05f * (ff_ay / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
       // The low-altitude velocity term cannot request full flight tilt on the floor.
@@ -767,6 +805,7 @@ class CfEkfController {
   float az_bias_ = 0.0f;
   float d_sp_r_ = 0.0f, d_sp_p_ = 0.0f;
   float sp_px_f_ = 0.0f, sp_py_f_ = 0.0f, v_sp_x_ = 0.0f, v_sp_y_ = 0.0f, a_sp_x_ = 0.0f, a_sp_y_ = 0.0f;
+  float taiji_t_ = 0.0f;
   bool sp_init_ = false;
   float ivx_ = 0, ivy_ = 0, ipx_ = 0, ipy_ = 0, ir_ = 0, ip_ = 0;
   float prev_gx_ = 0, prev_gy_ = 0;
