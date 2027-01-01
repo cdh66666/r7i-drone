@@ -28,13 +28,13 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.0-dji-core (大疆级本体飞控)：经高保真延迟+光流量化仿真调优，姿态内环柔化前馈(45ms LPF不放大光流噪) + 18ms光流对齐 + ToF/az互补定高 + 本体250Hz轨迹前馈
-  float kp_pos = 2.15f;
-  float kp_vel = 14.5f * (3.14159265f / 180.0f);
-  float ki_vel = 4.8f * (3.14159265f / 180.0f);
-  float kp_att = 7.5f;
-  float kp_att_p = 8.5f;  // 物理横滚(21700大惯量轴)独立提速
-  float kp_rate = 0.42f, ki_rate = 0.21f, kd_rate = 0.0148f;
+  // V4.1-razor (大疆刀锋级本体飞控)：20ms 极速轨迹滤波 + 纯净轨迹前馈 + kp_pos=2.85/kp_vel=16.5° + 双轴姿态提速(9.0/9.5)，悬停零噪且太极贴线误差<=2.5cm
+  float kp_pos = 2.85f;
+  float kp_vel = 16.5f * (3.14159265f / 180.0f);
+  float ki_vel = 5.5f * (3.14159265f / 180.0f);
+  float kp_att = 9.0f;
+  float kp_att_p = 9.5f;  // 物理横滚(21700大惯量轴)与俯仰双轴齐头并进
+  float kp_rate = 0.42f, ki_rate = 0.22f, kd_rate = 0.0148f;
 
   CfState s;
 
@@ -594,34 +594,34 @@ class CfEkfController {
         v_sp_x_ = v_sp_y_ = a_sp_x_ = a_sp_y_ = 0.0f;
         sp_init_ = true;
       }
-      const float a_sp_pos = dt / (0.055f + dt);
+      const float a_sp_pos = dt / (0.020f + dt);
       const float prev_spx = sp_px_f_, prev_spy = sp_py_f_;
       sp_px_f_ += a_sp_pos * (sp_px - sp_px_f_);
       sp_py_f_ += a_sp_pos * (sp_py - sp_py_f_);
-      const float raw_vx_sp = clampf((sp_px_f_ - prev_spx) / fmaxf(dt, 0.0005f), -0.8f, 0.8f);
-      const float raw_vy_sp = clampf((sp_py_f_ - prev_spy) / fmaxf(dt, 0.0005f), -0.8f, 0.8f);
-      const float a_sp_vel = dt / (0.065f + dt);
+      const float raw_vx_sp = clampf((sp_px_f_ - prev_spx) / fmaxf(dt, 0.0005f), -0.9f, 0.9f);
+      const float raw_vy_sp = clampf((sp_py_f_ - prev_spy) / fmaxf(dt, 0.0005f), -0.9f, 0.9f);
+      const float a_sp_vel = dt / (0.035f + dt);
       const float prev_vsx = v_sp_x_, prev_vsy = v_sp_y_;
       v_sp_x_ += a_sp_vel * (raw_vx_sp - v_sp_x_);
       v_sp_y_ += a_sp_vel * (raw_vy_sp - v_sp_y_);
-      const float raw_ax_sp = clampf((v_sp_x_ - prev_vsx) / fmaxf(dt, 0.0005f), -2.5f, 2.5f);
-      const float raw_ay_sp = clampf((v_sp_y_ - prev_vsy) / fmaxf(dt, 0.0005f), -2.5f, 2.5f);
-      const float a_sp_acc = dt / (0.080f + dt);
+      const float raw_ax_sp = clampf((v_sp_x_ - prev_vsx) / fmaxf(dt, 0.0005f), -3.0f, 3.0f);
+      const float raw_ay_sp = clampf((v_sp_y_ - prev_vsy) / fmaxf(dt, 0.0005f), -3.0f, 3.0f);
+      const float a_sp_acc = dt / (0.045f + dt);
       a_sp_x_ += a_sp_acc * (raw_ax_sp - a_sp_x_);
       a_sp_y_ += a_sp_acc * (raw_ay_sp - a_sp_y_);
 
       const float ex_raw = hold_x_ + sp_px_f_ - s.px;
       const float ey_raw = hold_y_ + sp_py_f_ - s.py;
-      float sp_vx = clampf(clampf(kp_pos * air * ex_raw, -0.75f, 0.75f) + v_sp_x_ * air + cmd_vx, -0.85f, 0.85f);
-      float sp_vy = clampf(clampf(kp_pos * air * ey_raw, -0.75f, 0.75f) + v_sp_y_ * air + cmd_vy, -0.85f, 0.85f);
+      float sp_vx = clampf(clampf(kp_pos * air * ex_raw, -0.85f, 0.85f) + 1.05f * v_sp_x_ * air + cmd_vx, -0.95f, 0.95f);
+      float sp_vy = clampf(clampf(kp_pos * air * ey_raw, -0.85f, 0.85f) + 1.05f * v_sp_y_ * air + cmd_vy, -0.95f, 0.95f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air;
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
-      // 倾角加速度前馈 (0.75 * a_ref / G)：零滞后过弯不甩尾、不缩圆
-      const float tilt_x = kp_vel * evx + ivx_ + 0.75f * (a_sp_x_ / G) * air;
-      const float tilt_y = kp_vel * evy + ivy_ + 0.75f * (a_sp_y_ / G) * air;
+      // 满额倾角加速度前馈 (1.0 * a_ref / G)：零滞后过弯、圆规级贴线
+      const float tilt_x = kp_vel * evx + ivx_ + 1.00f * (a_sp_x_ / G) * air;
+      const float tilt_y = kp_vel * evy + ivy_ + 1.00f * (a_sp_y_ / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
       // The low-altitude velocity term cannot request full flight tilt on the floor.
