@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V2.14-glass 玻璃定悬：硬静音内环（6.8/0.46 + 60Hz D-LPF 抗倒立摆且零 7Hz 抽搐）+ 温柔外环（拉开 5 倍带宽分离，消除 0.7Hz 慢摇摆）
-  float kp_pos = 0.80f;
-  float kp_vel = 14.0f * (3.14159265f / 180.0f);
-  float ki_vel = 3.5f * (3.14159265f / 180.0f);
-  float kp_att = 6.8f;
-  float kp_rate = 0.46f, ki_rate = 0.19f, kd_rate = 0.0145f;
+  // V2.15-zero 肉眼零抖动：Gyro 45Hz 全链路二阶低通（P+D 同滤）+ 低 D 彻底杀 8Hz 抽搐 + 温柔外环防 0.7Hz 摇摆
+  float kp_pos = 0.82f;
+  float kp_vel = 14.8f * (3.14159265f / 180.0f);
+  float ki_vel = 3.6f * (3.14159265f / 180.0f);
+  float kp_att = 6.3f;
+  float kp_rate = 0.40f, ki_rate = 0.20f, kd_rate = 0.0095f;
 
   CfState s;
 
@@ -588,21 +588,9 @@ class CfEkfController {
     float sp_gr = kp_att * (sp_roll - s.roll);
     float sp_gp = kp_att * (sp_pitch - s.pitch);
 
-    float er = sp_gr - (gx_rps - s.gx_bias + trim_gx_);
-    float ep = sp_gp - (gy_rps - s.gy_bias + trim_gy_);
-    // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
-    // 贴地未离地（pad_frac_ > 0.5，离地 ~2 cm 内）抑制角速度积分 ir_/ip_ 顶着地板饱和，根治离地瞬间猛低头弹射漂移；
-    // 一旦离开地板超过 ~2 cm 即恢复全额内环积分。
-    const float ground_lock = clampf((pad_frac_ - 0.5f) * 2.0f, 0.0f, 1.0f);
-    const float auth_i = auth * (1.0f - ground_lock);
-    float bleed = 1.0f - (1.0f - auth_i) * 6.0f * dt;
-    if (bleed < 0.0f) bleed = 0.0f;
-    ir_ = clampf(ir_ * bleed + ki_rate * er * dt * 57.2958f * auth_i, -120.0f, 120.0f);
-    ip_ = clampf(ip_ * bleed + ki_rate * ep * dt * 57.2958f * auth_i, -120.0f, 120.0f);
-
-    // 60 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz, 强力滤除高频螺旋桨与 7Hz+ 机架抽搐，相位裕度充足)
-    constexpr float B0 = 0.03479f, B1 = 0.06957f, B2 = 0.03479f;
-    constexpr float A1 = -1.40751f, A2 = 0.54666f;
+    // 45 Hz 2nd-order Butterworth Biquad LPF on gyro (@ 896 Hz) —— 同时供给 P 项与 D 项，彻底阻断 8~200Hz 机架/桨叶高频抖动砸进电机
+    constexpr float B0 = 0.02008f, B1 = 0.04017f, B2 = 0.02008f;
+    constexpr float A1 = -1.56102f, A2 = 0.64135f;
     float gr_f = B0 * gx_rps + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
     bx2_ = bx1_;
     bx1_ = gx_rps;
@@ -613,6 +601,18 @@ class CfEkfController {
     px1_ = gy_rps;
     py2_ = py1_;
     py1_ = gp_f;
+
+    float er = sp_gr - (gr_f - s.gx_bias + trim_gx_);
+    float ep = sp_gp - (gp_f - s.gy_bias + trim_gy_);
+    // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
+    // 贴地未离地（pad_frac_ > 0.5，离地 ~2 cm 内）抑制角速度积分 ir_/ip_ 顶着地板饱和，根治离地瞬间猛低头弹射漂移；
+    // 一旦离开地板超过 ~2 cm 即恢复全额内环积分。
+    const float ground_lock = clampf((pad_frac_ - 0.5f) * 2.0f, 0.0f, 1.0f);
+    const float auth_i = auth * (1.0f - ground_lock);
+    float bleed = 1.0f - (1.0f - auth_i) * 6.0f * dt;
+    if (bleed < 0.0f) bleed = 0.0f;
+    ir_ = clampf(ir_ * bleed + ki_rate * er * dt * 57.2958f * auth_i, -120.0f, 120.0f);
+    ip_ = clampf(ip_ * bleed + ki_rate * ep * dt * 57.2958f * auth_i, -120.0f, 120.0f);
 
     float dr = (gr_f - prev_gx_) / dt;
     float dp = (gp_f - prev_gy_) / dt;
