@@ -744,7 +744,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v4.8-zen\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v4.9-rock\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

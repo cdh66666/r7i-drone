@@ -28,14 +28,14 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.8-zen (终极雕塑纯悬停版)：保留 V4.7 激光定高(±5mm)与无晃起步 + V4.3 黄金无马桶圈刚度(kp_pos=2.35/kp_vel=14.5°/kp_att=8.2,8.5) + 零姿态前馈
-  float kp_pos = 2.35f;
+  // V4.9-rock (黄金刚度防渐晃 + 无停顿电梯起步)：保留 V4.8 强抓地刚度(kp_pos=2.25/kp_vel=13.8°/kp_att=7.8,8.0) + 降内环积分相位滞后(ki_rate=0.16, kd=0.0160, ki_vel=3.2°)消除 2.1Hz 渐晃
+  float kp_pos = 2.25f;
   float ki_pos = 0.0f;
-  float kp_vel = 14.5f * (3.14159265f / 180.0f);
-  float ki_vel = 5.0f * (3.14159265f / 180.0f);
-  float kp_att = 8.2f;
-  float kp_att_p = 8.5f;
-  float kp_rate = 0.42f, ki_rate = 0.21f, kd_rate = 0.0148f;
+  float kp_vel = 13.8f * (3.14159265f / 180.0f);
+  float ki_vel = 3.2f * (3.14159265f / 180.0f);
+  float kp_att = 7.8f;
+  float kp_att_p = 8.0f;
+  float kp_rate = 0.42f, ki_rate = 0.16f, kd_rate = 0.0160f;
 
   CfState s;
 
@@ -521,14 +521,14 @@ class CfEkfController {
       const float i_err = alt_err - fminf(fmaxf(0.0f, alt_err), 0.50f * excess);
       // At a short target, place a share of the initial demand outside
       // the persistent trim, then release it with measured rise.
-      const float pad_assist = 110.0f * fmaxf(0.45f - alt_ref_m_, 0.0f);
+      const float pad_assist = 145.0f * fmaxf(0.45f - alt_ref_m_, 0.0f);
       // 满电（vbat_comp_ < 1.0）时按倒数补回起飞初始推力与爬坡速度，避免满电起飞反而比半电慢吞吞贴地滑行
       const float full_bat_boost = (vbat_comp_ < 1.0f) ? (1.0f / fmaxf(0.80f, vbat_comp_)) : 1.0f;
       if (!hover_prev_) {
         pad_level_ = clampf(s.pz, 0.010f, 0.060f);
         pad_frac_ = airborne_handover ? 0.0f : clampf((0.10f - s.pz) / 0.04f, 0.0f, 1.0f);
-        // 21700 重机专调起飞初值：直接从 470 起步，0.5 秒内干脆垂直离地，不困在 2-15cm 地面效应区侧飘
-        const float pad_est = clampf(470.0f * full_bat_boost - 220.0f * alt_err - pad_assist, 320.0f, 540.0f);
+        // V4.9-rock 干脆电梯起步：初值更贴近真实悬停油门，消除离地 12cm 处因 alt_pd 速度阻尼掉油门导致的 1 秒停顿与侧飘
+        const float pad_est = clampf(575.0f * full_bat_boost - 120.0f * alt_err - pad_assist, 420.0f, 610.0f);
         hover_thr_est_ += pad_frac_ * (pad_est - hover_thr_est_);
       }
       if (airborne_handover) {
@@ -536,7 +536,7 @@ class CfEkfController {
         takeoff_ramp_ = 1.0f;
         hover_thr_est_ = clampf(last_eff_thr_ - alt_pd, 260.0f, 680.0f);
       }
-      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (2.4f * full_bat_boost), 0.0f, 1.0f);
+      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (3.2f * full_bat_boost), 0.0f, 1.0f);
       // Leave the pad search once per launch. Never reapply the higher
       // search rate because of a low reading during an established hover.
       const float rise = clampf((s.pz - pad_level_ - 0.004f) / 0.03f, 0.0f, 1.0f);
@@ -579,8 +579,10 @@ class CfEkfController {
       // the newly captured point, rather than flying back to the arm origin.
       const float stick2 = cmd_roll_rad * cmd_roll_rad + cmd_pitch_rad * cmd_pitch_rad;
       const float pilot = stick2 / (stick2 + 0.001f * 0.001f);
-      hold_x_ += pilot * (s.px - hold_x_);
-      hold_y_ += pilot * (s.py - hold_y_);
+      // 离地 <4.5cm 脚架擦地阶段平滑重置锚点，避免擦地微滑变成离地瞬间的弹弓回扯
+      const float slip_reset = (s.pz < 0.045f) ? 1.0f : pilot;
+      hold_x_ += slip_reset * (s.px - hold_x_);
+      hold_y_ += slip_reset * (s.py - hold_y_);
       // 大疆电影级 140ms 平移斜坡 + 温柔速度映射（5.2）：起步加速与松杆刹停均如滑轨般顺滑，彻底消除动起来时猛点头甩尾
       const float a_cmd = dt / (0.140f + dt);
       cmd_vf_f_ += a_cmd * (-cmd_pitch_rad * 5.2f - cmd_vf_f_);
@@ -698,10 +700,8 @@ class CfEkfController {
       const float tilt_y = kp_v_eff * evy + ivy_ + 1.05f * (ff_ay / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
-      // V4.7-statue 垂直导轨级零晃起步：离地 0-16cm 穿出地面效应涡流区时，柔和限制外环倾角(maxTilt <= 3.5°)，
-      // 防止近地光流近场瞬态猛踹机身；超过 16cm 后平滑开放满额控制
-      const float launch_smooth = clampf((s.pz - 0.03f) / 0.14f, 0.0f, 1.0f);
-      const float maxTilt = .018f + .042f * air + .100f * launch_smooth;
+      // V4.9-rock 离地 3-8cm 立即释放充足速度阻尼倾角(3.5°->9.2°)，彻底杜绝地效区侧漂与 16cm 解锁回扯
+      const float maxTilt = .060f + .100f * air;
       pos_p = clampf((-forward + s.dob_p) * w_pos, -maxTilt, maxTilt);
       pos_r = clampf((right + s.dob_r) * w_pos, -maxTilt, maxTilt);
     } else {
