@@ -567,13 +567,13 @@ static void init_camera_core0() {
   c.xclk_freq_hz = 20000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  // 升级为 OV2640 硬件原生 320x240 彩色高清 JPEG（每帧 ~4-6 KB，画质相比旧版 64x44 4-bit 灰阶提升 25 倍+）
+  // 升级为 OV2640 硬件原生 320x240 彩色高清 JPEG（DRAM 无 PSRAM 模式下须 fb_count=1 + GRAB_WHEN_EMPTY 避免 GDMA 阻塞）
   c.pixel_format = PIXFORMAT_JPEG;
   c.frame_size = FRAMESIZE_QVGA;
-  c.jpeg_quality = 16;
-  c.fb_count = 2;
+  c.jpeg_quality = 18;
+  c.fb_count = 1;
   c.fb_location = CAMERA_FB_IN_DRAM;
-  c.grab_mode = CAMERA_GRAB_LATEST;
+  c.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
   esp_err_t cerr = esp_camera_init(&c);
   g_camErr = (int)cerr;
   g_camOk = (cerr == ESP_OK);
