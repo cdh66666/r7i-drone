@@ -28,10 +28,10 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // Retain the hover and attitude gains from the ESP-IDF handoff.
-  float kp_pos = 0.90f;
-  float kp_vel = 15.5f * (3.14159265f / 180.0f);  // 配合降噪后的光流速度环，兼顾抗扰与平滑
-  float ki_vel = 4.5f * (3.14159265f / 180.0f);   // 加快横向重心/装配静差配平收敛
+  // 大疆级定点锁定：高阻尼比外环（强速度刹车 kp_vel + 适度位置回中 kp_pos），配合干净高刚度内环
+  float kp_pos = 1.00f;
+  float kp_vel = 17.5f * (3.14159265f / 180.0f);  // 强化速度刹车阻尼，压死横滚/俯仰漂移
+  float ki_vel = 4.6f * (3.14159265f / 180.0f);   // 加快横向重心/装配静差配平收敛
   float kp_att = 6.8f;                            // 强化内环姿态刚度，消除高重心电池倒立摆横滚滞后
   float kp_rate = 0.46f, ki_rate = 0.19f, kd_rate = 0.015f;
 
