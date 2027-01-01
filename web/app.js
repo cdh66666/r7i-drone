@@ -29,6 +29,7 @@ let notice = "",
   hold = null,
   cam = false,
   camUserChoice = false,
+  boost = false,
   busyRec = false;
 const turn = new TurnInput();
 let originYaw = null;
@@ -207,7 +208,18 @@ async function command() {
     seq = session;
   const rx = direction("d", "a"),
     py = direction("s", "w");
-  const stickAmp = rx && py ? 67 : 95;
+  // 普通档 95（斜向 67），按住 Shift 加速档 148（斜向 105）
+  const stickAmp = boost ? (rx && py ? 105 : 148) : (rx && py ? 67 : 95);
+  const rawYaw = turn.tick(
+    st.yaw,
+    clock(),
+    flying() && !document.hidden && st.imuAge <= 15 && clock() - seen < 210,
+  );
+  // 提升长按持续偏航手感：普通档 680 mrad/s，按住 Shift 加速至 800 mrad/s；点按 10° 自动保持精准
+  const yawCmd =
+    turn.target === null && rawYaw !== 0
+      ? Math.sign(rawYaw) * (boost ? 800 : 680)
+      : rawYaw;
   const q = new URLSearchParams({
     cid,
     seq,
@@ -218,11 +230,7 @@ async function command() {
     a: goal,
     r: !flying() ? 0 : stickAmp * rx,
     p: !flying() ? 0 : stickAmp * py,
-    y: turn.tick(
-      st.yaw,
-      clock(),
-      flying() && !document.hidden && st.imuAge <= 15 && clock() - seen < 210,
-    ),
+    y: yawCmd,
   });
   try {
     await request("/api/thr?" + q, true, 300);
@@ -314,6 +322,13 @@ window.addEventListener("keydown", (e) => {
     if (!e.repeat) emergency();
     return;
   }
+  if (e.key === "Shift") {
+    if (!boost) {
+      boost = true;
+      if (mine() && (keys.size || turn.dir)) command();
+    }
+    return;
+  }
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || tab !== "flight") return;
   const k = keyName(e);
   if ("wasdqe".split("").includes(k)) {
@@ -331,11 +346,19 @@ window.addEventListener("keydown", (e) => {
   }
 });
 window.addEventListener("keyup", (e) => {
+  if (e.key === "Shift") {
+    if (boost) {
+      boost = false;
+      if (mine() && (keys.size || turn.dir)) command();
+    }
+    return;
+  }
   if (e.key === "Enter") cancelHold();
   key(keyName(e), false);
 });
 function neutral() {
   cancelHold();
+  boost = false;
   keys.clear();
   turn.clear();
   if (mine()) command();
@@ -615,8 +638,10 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v2.8-pro"
-            ? "实机 · V2.8-pro"
+          ? st.ver === "r7i-hover-v2.9-dji"
+            ? "实机 · V2.9-dji"
+            : st.ver === "r7i-hover-v2.8-pro"
+              ? "实机 · V2.8-pro"
             : st.ver === "r7i-hover-v2.7-takeoff"
               ? "实机 · V2.7-takeoff"
             : st.ver === "r7i-hover-v2.6-smooth"

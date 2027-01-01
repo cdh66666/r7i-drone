@@ -32,8 +32,8 @@ class CfEkfController {
   float kp_pos = 0.90f;
   float kp_vel = 15.5f * (3.14159265f / 180.0f);  // 配合降噪后的光流速度环，兼顾抗扰与平滑
   float ki_vel = 4.5f * (3.14159265f / 180.0f);   // 加快横向重心/装配静差配平收敛
-  float kp_att = 6.0f;                            // rad/s per rad
-  float kp_rate = 0.42f, ki_rate = 0.20f, kd_rate = 0.013f;
+  float kp_att = 6.8f;                            // 强化内环姿态刚度，消除高重心电池倒立摆横滚滞后
+  float kp_rate = 0.46f, ki_rate = 0.19f, kd_rate = 0.015f;
 
   CfState s;
 
@@ -431,7 +431,9 @@ class CfEkfController {
         const float descent_s = fmaxf(0.0f, land_t_ - brake_time);
         alt_ref_m_ = fmaxf(0.0f, land_start_z_ - descent_rate_ * descent_s);
         const float err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.0f);
-        hover_thr_est_ = clampf(hover_thr_est_ + 110.0f * err * dt, 260.0f, 680.0f);
+        // 参考高度归零后若受地面效应气垫托浮在 8.5 cm 内，加速柔和减推贴地，避免悬空磨蹭和触地大踢腿
+        const float cushion_gain = (alt_ref_m_ <= 0.005f && s.pz <= 0.085f) ? 240.0f : 110.0f;
+        hover_thr_est_ = clampf(hover_thr_est_ + cushion_gain * err * dt, 260.0f, 680.0f);
         // Transfer over at most two range-filter time constants. Release
         // the residual sooner when rising fast, with the same speed scale as
         // the trim correction above. Never exceed the last applied collective.
@@ -624,10 +626,10 @@ class CfEkfController {
     while (yaw_err > 3.14159265f) yaw_err -= 6.28318531f;
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
     float yaw_rate_cmd = cmd_yaw_rps;
-    if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(2.0f * yaw_err, -1.5f, 1.5f);
-    // 收敛偏航速率增益（1.8 -> 1.2），压低对角电机高频振动，同时保持零滞后阻尼与抗扰
+    if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(3.0f * yaw_err, -1.8f, 1.8f);
+    // 强化偏航速率跟踪（1.6），兼顾快速跟手转向与机头死锁不漂移
     float uY =
-        clampf(1.2f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -140.0f, 140.0f);
+        clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -160.0f, 160.0f);
 
     float thr = eff_thr_pm * vbat_comp_;
     if (!isfinite(thr) || !isfinite(uR) || !isfinite(uP) || !isfinite(uY)) return true;

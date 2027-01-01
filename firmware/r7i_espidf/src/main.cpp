@@ -567,8 +567,8 @@ static void init_camera_core0() {
   c.xclk_freq_hz = 20000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  // 使用 100% 实机验证稳跑的 QQVGA (160x120) DRAM 采集 + 彩色 RGB565 -> fmt2jpg 压缩，绕开无 PSRAM 硬件 JPEG DMA 阻塞
-  c.pixel_format = PIXFORMAT_RGB565;
+  // 改用 OV2640 原生 YUV422 彩色采集 + frame2jpg，彻底消除 RGB565 字节序错乱花屏
+  c.pixel_format = PIXFORMAT_YUV422;
   c.frame_size = FRAMESIZE_QQVGA;
   c.fb_count = 1;
   c.fb_location = CAMERA_FB_IN_DRAM;
@@ -738,7 +738,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v2.8-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v2.9-dji\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

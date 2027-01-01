@@ -1139,7 +1139,13 @@ def background_http_allowed(station):
     with station.cv:
         return not (
             station.extra.get("ver")
-            in {"r7i-hover-v2.5-link", "r7i-hover-v2.6-smooth", "r7i-hover-v2.7-takeoff", "r7i-hover-v2.8-pro"}
+            in {
+                "r7i-hover-v2.5-link",
+                "r7i-hover-v2.6-smooth",
+                "r7i-hover-v2.7-takeoff",
+                "r7i-hover-v2.8-pro",
+                "r7i-hover-v2.9-dji",
+            }
             and (station.controller or station.raw.get("arm") == 1)
         )
 
