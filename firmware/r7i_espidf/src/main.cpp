@@ -22,7 +22,7 @@
 #include "mounted_frame.h"
 #include "mavlink_qgc.h"
 #include "sensors_hw.h"
-#include "onboard_vio.h"
+#include "tiny_jepa_s3.h"
 #include "flight_guard.h"
 #include "flight_log.h"
 #include "esp_random.h"
@@ -32,7 +32,9 @@ static DShotRmt4 g_dshot;
 static R7iMountedController g_ekf;
 static MavlinkQgcUdp g_mav;
 static SensorsHw g_hw;
-static OnboardVio g_vio;
+// 路线 B：机载 ESP32-S3 INT8 TinyJEPA 实时推理状态（Core 0 15Hz 写入，Core 1 无锁读取）
+static volatile float g_jepaL = 1.0f, g_jepaC = 1.0f, g_jepaR = 1.0f, g_jepaColl = 0.0f;
+static float g_autoPx = 0.0f, g_autoPy = 0.0f, g_autoVx = 0.0f, g_autoVy = 0.0f, g_autoYaw = 0.0f, g_autoBias = 1.0f;
 
 // Single writer: core 1 owns the estimator; core 0 exchanges bounded snapshots.
 static portMUX_TYPE mutexFlight = portMUX_INITIALIZER_UNLOCKED;
@@ -277,13 +279,48 @@ static void ctrl_task(void* arg) {
     if (c.armed && (cmd.mode || cmd.thrust || g_ekf.land_active_)) {
       if (cmd.mode == 1 && !liftStart) liftStart = now_ms;
       const bool posMode = (g_visMode == 3 && cmd.mode == 1);
+      const bool autoJepa = (g_visMode == 5 && cmd.mode == 1);
       const int trajMode = (g_visMode == 4 && cmd.mode == 1) ? 1 : 0;
-      const float spPx = posMode ? (cmd.roll * 0.0025f) : 0.0f;
-      const float spPy = posMode ? (cmd.pitch * 0.0025f) : 0.0f;
-      const float cRoll = (posMode || trajMode) ? 0.0f : (cmd.roll * 0.001f);
-      const float cPitch = (posMode || trajMode) ? 0.0f : (cmd.pitch * 0.001f);
+      float spPx = posMode ? (cmd.roll * 0.0025f) : 0.0f;
+      float spPy = posMode ? (cmd.pitch * 0.0025f) : 0.0f;
+      float yawInCmd = cmd.yaw * 0.001f;
+      if (autoJepa) {
+        // 路线 B：纯机载 ESP32-S3 独立自主丝滑巡航与避障（不依赖 Wi-Fi 热点！）
+        const auto bs = g_ekf.bodyState();
+        if (bs.pz < 0.25f) {
+          g_autoPx = bs.px; g_autoPy = bs.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
+        } else {
+          const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR, jcol = g_jepaColl;
+          const bool avoid = (jc < 0.62f || jcol > 0.48f);
+          if (avoid && fabsf(jl - jr) > 0.10f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
+          const float vf_t = avoid ? ((jc < 0.38f || jcol > 0.62f) ? -0.04f : 0.10f) : 0.18f;
+          const float vl_t = avoid ? (0.08f * g_autoBias) : 0.0f;
+          const float yr_t = avoid ? (0.55f * g_autoBias) : 0.08f * g_autoBias;
+          const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
+          const float vxt = cy * vf_t - sy * vl_t;
+          const float vyt = sy * vf_t + cy * vl_t;
+          const float dv = 0.35f * dt_s;
+          g_autoVx += fmaxf(-dv, fminf(dv, vxt - g_autoVx));
+          g_autoVy += fmaxf(-dv, fminf(dv, vyt - g_autoVy));
+          g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 5.0f * dt_s);
+          g_autoPx += g_autoVx * dt_s;
+          g_autoPy += g_autoVy * dt_s;
+          // 防止设定点超前机身超过 18cm，保持丝滑无顿挫
+          const float dx = g_autoPx - bs.px, dy = g_autoPy - bs.py;
+          const float lead = sqrtf(dx * dx + dy * dy);
+          if (lead > 0.18f) {
+            g_autoPx = bs.px + dx * (0.18f / lead);
+            g_autoPy = bs.py + dy * (0.18f / lead);
+          }
+          yawInCmd = g_autoYaw;
+        }
+        spPx = g_autoPx;
+        spPy = g_autoPy;
+      }
+      const float cRoll = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.roll * 0.001f);
+      const float cPitch = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.pitch * 0.001f);
       done = g_ekf.mixBody(cmd.thrust, rates[0], rates[1], dt_s, motors, cRoll,
-                           cPitch, cmd.mode, cmd.yaw * 0.001f, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode);
+                           cPitch, cmd.mode, yawInCmd, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode);
     } else
       g_ekf.resetIntegrators();
     bool enabled;
@@ -612,6 +649,35 @@ static void vision_task(void* arg) {
       if (fb && fb->len >= 160 * 120 * 2) {
         int64_t tv0 = esp_timer_get_time();
         g_camFrames = g_camFrames + 1u;
+        // 路线 B：从原生 160x120 YUV422 极速采样 16x12 RGB 并运行机载 2.2KB INT8 TinyJEPA-S3（~1.5ms）
+        {
+          static float rgb_s3[3][12][16];
+          const uint8_t* p = fb->buf;
+          for (int y = 0; y < 12; ++y) {
+            const int sy = y * 10 + 5;
+            for (int x = 0; x < 16; ++x) {
+              const int sx = (x * 10 + 4) & ~1;
+              const uint8_t* px = p + (sy * 160 + sx) * 2;
+              const float Y = (float)px[0];
+              const float U = (float)px[1] - 128.0f;
+              const float V = (float)px[3] - 128.0f;
+              float r = (Y + 1.402f * V) * (1.0f / 255.0f);
+              float g = (Y - 0.344f * U - 0.714f * V) * (1.0f / 255.0f);
+              float b = (Y + 1.772f * U) * (1.0f / 255.0f);
+              rgb_s3[0][y][x] = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+              rgb_s3[1][y][x] = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
+              rgb_s3[2][y][x] = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
+            }
+          }
+          const auto jp = tiny_jepa::infer(rgb_s3);
+          g_jepaL = jp.clr_l;
+          g_jepaC = jp.clr_c;
+          g_jepaR = jp.clr_r;
+          g_jepaColl = jp.coll;
+          g_visDx = jp.clr_l;
+          g_visDy = jp.clr_c;
+          g_visConf = jp.clr_r;
+        }
         uint32_t blinkDiv = armed() ? 2u : 5u;
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
         int64_t now = esp_timer_get_time();
@@ -667,7 +733,6 @@ static esp_err_t vis_raw_handler(httpd_req_t* req) {
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_type(req, "application/octet-stream");
   httpd_resp_send_chunk(req, (const char*)g_grayLatest, sizeof(g_grayLatest));
-  httpd_resp_send_chunk(req, (const char*)g_vio.curEdge(), OnboardVio::N);
   return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
@@ -733,7 +798,7 @@ static int telemetry(char* b, size_t len, bool full) {
       f.status, (double)g_flowHz, (double)g_tofHz, f.dx, f.dy, f.fq, (double)t.trust, (double)s.px,
       (double)s.py, (double)s.vx, (double)s.vy, (double)s.vz, (int)lrintf(s.pz * 1000), s.roll * 57.29578,
       s.pitch * 57.29578, s.yaw * 57.29578, t.yawIn, t.yawRate, flight::milliVolts(s.vbat_filt), (int)t.eff,
-      t.m[0], t.m[1], t.m[2], t.m[3], (double)g_vio.obsSteer, (double)g_vio.tgtX, (double)g_vio.tgtY,
+      t.m[0], t.m[1], t.m[2], t.m[3], (double)g_jepaColl, (double)g_autoPx, (double)g_autoPy,
       (unsigned long)g_execMaxUs, h.drive, g_bb != nullptr, (int)(t.ref * 1000),
       flight::milliVolts(h.battery), flight::kStartAboveMv, flight::kStartMaxMv, t.bodyRollSp * 57.29578,
       t.bodyPitchSp * 57.29578, (unsigned long)t.imuReadUs, (unsigned long)t.controllerUs,
@@ -744,7 +809,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v4.10-silk\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v5.0-jepa\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
@@ -756,7 +821,7 @@ static int telemetry(char* b, size_t len, bool full) {
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
                      (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
-                     (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, g_vio.kfCount, g_visMode,
+                     (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, (int)(g_jepaColl * 100.0f), g_visMode,
                      g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
                      (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
                      f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll, g_hw.baro_ok ? 1 : 0,
@@ -956,7 +1021,7 @@ static esp_err_t mode_post_handler(httpd_req_t* req) {
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
       httpd_query_key_value(q, "m", v, sizeof(v)) == ESP_OK) {
     int m = atoi(v);
-    if (m >= 0 && m <= 4) g_visMode = (uint8_t)m;
+    if (m >= 0 && m <= 5) g_visMode = (uint8_t)m;
   }
   char out[48];
   snprintf(out, sizeof(out), "{\"ok\":1,\"visMode\":%u}", (unsigned)g_visMode);
@@ -1128,9 +1193,15 @@ static void init_wifi_ap_low_latency() {
 
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+  // 路线 A：开机自动连接 SCF-Corp 局域网（保留 R7i-Drone 热点双模兜底，全屋大范围可视化图传！）
+  wifi_config_t sta_cfg = {};
+  strcpy((char*)sta_cfg.sta.ssid, "SCF-Corp");
+  strcpy((char*)sta_cfg.sta.password, "SCFuture@8888");
+  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
   ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20));
   ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20));
   ESP_ERROR_CHECK(esp_wifi_start());
+  esp_wifi_connect();
   ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
   esp_wifi_set_max_tx_power(g_txPwrQ);
 

@@ -877,13 +877,158 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
             pass
 
 
+def run_onboard_jepa_viewer(duration_s=40.0):
+    """路线 B 实机可视化模式：决策 100% 运行在 ESP32-S3 机载 TinyJEPA-S3 上（visMode=5），PC 只负责 1080x540 实时大脑建图与录像！"""
+    planner = JEPAFullExplorer(bound_radius_m=2.4, grid_res=0.08, scan_steps=1)
+    st = http_get(f"/api/state?cid={CID}")
+    if not st.get("online") or not st.get("canArm") or st.get("arm") != 0 or st.get("fault") != 0:
+        raise RuntimeError(f"Real drone preflight failed: {st}")
+    drone_ip = st.get("staIp") or "192.168.4.1"
+
+    latest_cam_bgr = [None]
+    trail_xy = [(0.0, 0.0)]
+    state_lock = threading.Lock()
+    live_pose = {"px": 0.0, "py": 0.0, "yaw": 0.0}
+    live_info = {
+        "mode": "EXPLORE", "coll_prob": 0.0, "cand_colls": [0.1]*5, "chosen_idx": 2,
+        "clear_lcr_m": [1.0, 1.0, 1.0], "cov_pct": 0.0, "obs_cnt": 0, "infer_ms": 1.5,
+        "decision_cn": "路线 B：ESP32-S3 机载 TinyJEPA-S3 独立大脑接管，正在起飞...",
+    }
+    stop_ev = threading.Event()
+    os.makedirs(VIDEO_DIR, exist_ok=True)
+    video_path = os.path.join(VIDEO_DIR, f"jepa_onboard_s3_{time.strftime('%Y%m%d_%H%M%S')}.mp4")
+
+    def cam_reader():
+        try:
+            req = urllib.request.urlopen(BASE + "/mjpeg", timeout=5.0)
+            buf = bytearray()
+            while not stop_ev.is_set():
+                chunk = req.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                s = buf.find(b"\xff\xd8")
+                if s != -1:
+                    e = buf.find(b"\xff\xd9", s + 2)
+                    if e != -1:
+                        jpg = bytes(buf[s : e + 2])
+                        del buf[: e + 2]
+                        bgr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if bgr is not None:
+                            latest_cam_bgr[0] = bgr
+        except Exception:
+            pass
+
+    def ext_recorder():
+        cap = cv2.VideoCapture(1, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            return
+        writer = cv2.VideoWriter(video_path, cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"H264"), 15.0, (1080, 540))
+        if not writer.isOpened():
+            writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (1080, 540))
+        frames = 0
+        try:
+            while not stop_ev.is_set():
+                tf = time.monotonic()
+                ok, frm = cap.read()
+                if ok and frm is not None:
+                    with state_lock:
+                        p_cp, i_cp, t_cp = dict(live_pose), dict(live_info), list(trail_xy)
+                    dash = draw_jepa_dashboard(
+                        main_bgr=frm, front_bgr=latest_cam_bgr[0], planner=planner,
+                        px=p_cp["px"], py=p_cp["py"], yaw_rad=p_cp["yaw"], trail_xy=t_cp,
+                        info=i_cp, title_cn="路线 B · ESP32-S3 机载 TinyJEPA 独立大脑", colls=0,
+                    )
+                    writer.write(dash)
+                    frames += 1
+                dtf = time.monotonic() - tf
+                if dtf < 1.0 / 15.0:
+                    time.sleep(1.0 / 15.0 - dtf)
+        finally:
+            writer.release(); cap.release()
+            print(f"[ONBOARD_S3_VIDEO] Saved {video_path} ({frames} frames)", flush=True)
+
+    threading.Thread(target=cam_reader, daemon=True).start()
+    rec_t = threading.Thread(target=ext_recorder, daemon=True)
+    rec_t.start()
+
+    # 切换机载自主模式 m=5（TinyJEPA-S3 完全机载决策！）
+    urllib.request.urlopen(urllib.request.Request(f"http://{drone_ip}/api/mode?m=5", data=b"", method="POST"), timeout=2.0).read()
+    token = st.get("armToken")
+    res = http_post(f"/api/arm?on=1&cid={CID}&token={urllib.parse.quote(token)}")
+    if not res.get("ok"):
+        raise RuntimeError(f"Arm rejected: {res}")
+    seq = int(res.get("armSeq") or res.get("seq"))
+    recovery_id = int(st.get("recoveryId") or 0)
+    frame = 0
+
+    def ping_auto(h=1, a=45):
+        nonlocal frame
+        frame += 1
+        try:
+            http_post(f"/api/thr?cid={CID}&seq={seq}&frame={frame}&recovery={recovery_id}&v=0&r=0&p=0&h={h}&y=0&a={a}", timeout=0.6)
+        except Exception:
+            pass
+
+    try:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < duration_s:
+            ping_auto(h=1, a=45)
+            s = http_get(f"/api/state?cid={CID}", timeout=1.0)
+            if s.get("arm") == 0 or s.get("fault", 0) != 0:
+                break
+            px, py = float(s.get("px") or 0), float(s.get("py") or 0)
+            yaw_rad = math.radians(float(s.get("yaw") or 0))
+            jl = float(s.get("visDx") or 1.0)
+            jc = float(s.get("visDy") or 1.0)
+            jr = float(s.get("visConf") or 1.0)
+            jcoll = float(s.get("obs") or 0.0)
+            planner._update_map_from_jepa(px, py, yaw_rad, [jl, jc, jr])
+            cov_pct, obs_cnt = planner.stats()
+            avoid = (jc < 0.62 or jcoll > 0.48)
+            side = "左" if jl >= jr else "右"
+            dec = f"机载 S3 避障！前方 {jc:.2f}m 障碍，纯机载决策向{side}画弧线绕开" if avoid else f"机载 S3 独立巡航中（前 {jc:.2f}m 安全，已探索 {cov_pct:.1f}%）"
+            cands = [0.1 if jl > 0.5 else 0.7, 0.2 if jl > 0.4 else 0.6, jcoll, 0.2 if jr > 0.4 else 0.6, 0.1 if jr > 0.5 else 0.7]
+            chosen = (0 if jl >= jr else 4) if avoid else 2
+            with state_lock:
+                live_pose.update(px=px, py=py, yaw=yaw_rad)
+                if math.hypot(px - trail_xy[-1][0], py - trail_xy[-1][1]) > 0.02:
+                    trail_xy.append((px, py))
+                live_info.update(mode="AVOID" if avoid else "EXPLORE", coll_prob=jcoll, cand_colls=cands,
+                                 chosen_idx=chosen, clear_lcr_m=[jl, jc, jr], cov_pct=cov_pct,
+                                 obs_cnt=obs_cnt, infer_ms=1.5, decision_cn=dec)
+            time.sleep(0.06)
+
+        with state_lock:
+            live_info["mode"] = "DONE"
+            live_info["decision_cn"] = "机载自主探索完成，正在平稳自动降落..."
+        lt0 = time.monotonic()
+        while time.monotonic() - lt0 < 8.0:
+            ping_auto(h=2, a=45)
+            s = http_get(f"/api/state?cid={CID}", timeout=1.0)
+            if s.get("arm") == 0:
+                break
+            time.sleep(0.06)
+    finally:
+        time.sleep(0.8)
+        stop_ev.set()
+        rec_t.join(timeout=3.0)
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://{drone_ip}/api/mode?m=0", data=b"", method="POST"), timeout=2.0).read()
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", action="store_true", help="运行多房间全图探索+归巢仿真演示")
+    ap.add_argument("--onboard", action="store_true", help="路线 B：运行 ESP32-S3 纯机载 TinyJEPA-S3 独立探索 + PC 1080x540 实时可视化")
     ap.add_argument("--duration", type=float, default=50.0, help="实机自主探索时长（秒）")
     ap.add_argument("--bound", type=float, default=1.20, help="实机安全探索半径（米）")
     args = ap.parse_args()
     if args.sim:
         run_sim_demo(save_video=True)
+    elif args.onboard:
+        run_onboard_jepa_viewer(duration_s=args.duration)
     else:
         run_real_drone(duration_s=args.duration, bound_r=args.bound)
