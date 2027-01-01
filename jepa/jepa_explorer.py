@@ -47,10 +47,10 @@ class JEPAFullExplorer:
         self.res = grid_res
         self.half_cells = int(math.ceil((bound_radius_m + 0.4) / grid_res))
         self.size = self.half_cells * 2 + 1
-        # 地图状态：0=未知, 1=自由可通行(已见), 2=障碍物
+        # 地图状态：0=未知, 1=自由可通行, 2=确认障碍物；使用 log_odds 概率融合避免远距误封通道
         self.grid = np.zeros((self.size, self.size), dtype=np.uint8)
         self.visited = np.zeros((self.size, self.size), dtype=np.bool_)
-        self.obs_hits = np.zeros((self.size, self.size), dtype=np.int16)
+        self.log_odds = np.zeros((self.size, self.size), dtype=np.float32)
 
         self.path = []          # 当前 BFS 全局路径 [(gx, gy), ...]
         self.mode = "EXPLORE"   # EXPLORE -> RETURN_HOME -> DONE
@@ -59,6 +59,10 @@ class JEPAFullExplorer:
         self.step_cnt = 0
         self.prev_pos = None
         self.stuck_cnt = 0
+        self.last_cmd_moved = False
+        self.escape_steps = 0
+        self.escape_dir = 1
+        self.bad_frontiers = set()
 
         # 用于 JEPA 潜空间前瞻碰撞检查的动作张量（直行前进）
         self.fwd_seq = torch.tensor([[[0.20 / 0.25, 0.0, 0.0]]], dtype=torch.float32, device=self.device)
@@ -76,45 +80,36 @@ class JEPAFullExplorer:
         return (wx * wx + wy * wy) <= (self.bound_r * self.bound_r)
 
     def _update_map_from_jepa(self, px, py, yaw_rad, clear_lcr_m):
-        """用 JEPA 预测的三向净空沿射线更新 2D 占据地图：近处自由区标 1，障碍末端累积标 2"""
-        # 1. 机身所在半径 0.28m 内必定自由且已访问
+        """Log-Odds 概率占据建图：自由射线快速清空误报，只有近距多次实锤命中的墙体才标硬障碍"""
         gx0, gy0 = self._w2g(px, py)
         for dy in range(-2, 3):
             for dx in range(-2, 3):
                 nx, ny = gx0 + dx, gy0 + dy
-                if 0 <= nx < self.size and 0 <= ny < self.size:
-                    if dx * dx + dy * dy <= 5:
-                        self.visited[ny, nx] = True
-                        if self.grid[ny, nx] == 0:
-                            self.grid[ny, nx] = 1
-                    if dx * dx + dy * dy <= 2:
-                        # 实际飞到的地方一定不是障碍
-                        self.grid[ny, nx] = 1
-                        self.obs_hits[ny, nx] = 0
+                if 0 <= nx < self.size and 0 <= ny < self.size and dx * dx + dy * dy <= 5:
+                    self.visited[ny, nx] = True
+                    self.log_odds[ny, nx] = max(-5.0, self.log_odds[ny, nx] - 2.0)
+                    self.grid[ny, nx] = 1
 
-        # 2. 沿左(+26°)、中(0°)、右(-26°)三条射线做光栅化建图
+        # 沿左(+26°)、中(0°)、右(-26°)三条射线做概率建图
         for ang_off, dist_m in ((0.45, clear_lcr_m[0]), (0.0, clear_lcr_m[1]), (-0.45, clear_lcr_m[2])):
             ang = yaw_rad + ang_off
             ca, sa = math.cos(ang), math.sin(ang)
-            free_d = max(0.0, min(dist_m - 0.16, 1.45))
-            n_steps = int(free_d / (self.res * 0.6))
+            free_d = max(0.0, min(dist_m - 0.14, 1.65))
+            n_steps = int(free_d / (self.res * 0.65))
             for k in range(1, n_steps + 1):
-                d = k * self.res * 0.6
+                d = k * self.res * 0.65
                 gx, gy = self._w2g(px + ca * d, py + sa * d)
-                if self.grid[gy, gx] == 0:
+                self.log_odds[gy, gx] = max(-4.0, self.log_odds[gy, gx] - 0.85)
+                if self.log_odds[gy, gx] < 1.2:
                     self.grid[gy, gx] = 1
-                elif self.grid[gy, gx] == 2 and self.obs_hits[gy, gx] > 0:
-                    self.obs_hits[gy, gx] -= 1
-                    if self.obs_hits[gy, gx] <= 0:
-                        self.grid[gy, gx] = 1
 
-            # 末端障碍物标记（距离 < 1.35m 才认为是真实障碍而非最大量程）
-            if dist_m < 1.35:
-                ox = px + ca * (dist_m + 0.05)
-                oy = py + sa * (dist_m + 0.05)
+            # 末端障碍物仅在近距 (< 0.95m) 加正权重
+            if dist_m < 0.95:
+                ox = px + ca * (dist_m + 0.06)
+                oy = py + sa * (dist_m + 0.06)
                 ogx, ogy = self._w2g(ox, oy)
-                self.obs_hits[ogy, ogx] = min(6, self.obs_hits[ogy, ogx] + 2)
-                if self.obs_hits[ogy, ogx] >= 2:
+                self.log_odds[ogy, ogx] = min(6.0, self.log_odds[ogy, ogx] + 1.4)
+                if self.log_odds[ogy, ogx] >= 2.2:
                     self.grid[ogy, ogx] = 2
 
     def _inflated_obstacles(self):
@@ -132,63 +127,52 @@ class JEPAFullExplorer:
         - 若 goal_g is None：自动寻找最近的可达“前沿格（已知自由格且邻接未知格，或未访问的自由格）”
         - 若 goal_g 指定（如回原点归巢）：寻找通往 goal_g 的最短无碰撞路径
         """
-        inf = self._inflated_obstacles()
-        sx, sy = start_g
-        # 确保起点自身可出发
-        inf[sy, sx] = False
-
-        q = collections.deque([(sx, sy)])
-        parent = {(sx, sy): None}
-        dirs = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
-        target = None
-
-        while q:
-            cx, cy = q.popleft()
-            if goal_g is not None:
-                if abs(cx - goal_g[0]) <= 1 and abs(cy - goal_g[1]) <= 1:
-                    target = (cx, cy)
-                    break
-            else:
-                # 判定是否为有效前沿：距离起点 >= 2 格且（邻接未知格 或 尚未亲自飞到过）
-                if (cx - sx) ** 2 + (cy - sy) ** 2 >= 4:
-                    is_frontier = False
-                    if not self.visited[cy, cx]:
-                        is_frontier = True
-                    else:
-                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                            nx, ny = cx + dx, cy + dy
-                            if 0 <= nx < self.size and 0 <= ny < self.size:
-                                if self.grid[ny, nx] == 0 and self._in_bound(nx, ny):
-                                    is_frontier = True
-                                    break
-                    if is_frontier:
+        # BFS 全局前沿搜索：若膨胀图无路可走，自动降级为非膨胀图脱困（绝不把自己困死）
+        for use_inf in (True, False):
+            inf = self._inflated_obstacles() if use_inf else (self.grid == 2)
+            sx, sy = start_g
+            inf[sy, sx] = False
+            q = collections.deque([(sx, sy)])
+            parent = {(sx, sy): None}
+            dirs = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+            target = None
+            while q:
+                cx, cy = q.popleft()
+                if goal_g is not None:
+                    if abs(cx - goal_g[0]) <= 1 and abs(cy - goal_g[1]) <= 1:
                         target = (cx, cy)
                         break
-
-            for dx, dy in dirs:
-                nx, ny = cx + dx, cy + dy
-                if (nx, ny) in parent:
-                    continue
-                if not (0 <= nx < self.size and 0 <= ny < self.size):
-                    continue
-                if not self._in_bound(nx, ny):
-                    continue
-                if inf[ny, nx]:
-                    continue
-                if self.grid[ny, nx] == 1:
-                    parent[(nx, ny)] = (cx, cy)
-                    q.append((nx, ny))
-
-        if target is None:
-            return []
-
-        path = []
-        cur = target
-        while cur is not None:
-            path.append(cur)
-            cur = parent[cur]
-        path.reverse()
-        return path
+                else:
+                    if (cx - sx) ** 2 + (cy - sy) ** 2 >= 4 and (cx, cy) not in self.bad_frontiers:
+                        is_frontier = not self.visited[cy, cx]
+                        if not is_frontier:
+                            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                                nx, ny = cx + dx, cy + dy
+                                if 0 <= nx < self.size and 0 <= ny < self.size:
+                                    if self.grid[ny, nx] == 0 and self._in_bound(nx, ny):
+                                        is_frontier = True
+                                        break
+                        if is_frontier:
+                            target = (cx, cy)
+                            break
+                for dx, dy in dirs:
+                    nx, ny = cx + dx, cy + dy
+                    if (nx, ny) in parent or not (0 <= nx < self.size and 0 <= ny < self.size):
+                        continue
+                    if not self._in_bound(nx, ny) or inf[ny, nx]:
+                        continue
+                    if self.grid[ny, nx] == 1:
+                        parent[(nx, ny)] = (cx, cy)
+                        q.append((nx, ny))
+            if target is not None:
+                path = []
+                cur = target
+                while cur is not None:
+                    path.append(cur)
+                    cur = parent[cur]
+                path.reverse()
+                return path
+        return []
 
     @torch.no_grad()
     def plan_step(self, rgb_01_hwc, px, py, yaw_rad):
@@ -206,28 +190,32 @@ class JEPAFullExplorer:
         # 更新 2D 占据地图
         self._update_map_from_jepa(px, py, yaw_rad, cur_clr)
 
-        # 卡住检测：如果撞到未建图障碍物导致停滞，立刻在正前方标障碍并重规划
-        if self.prev_pos is not None and math.hypot(px - self.prev_pos[0], py - self.prev_pos[1]) < 0.03:
-            self.stuck_cnt += 1
-        else:
-            self.stuck_cnt = 0
-        self.prev_pos = (px, py)
-
-        if self.stuck_cnt >= 2:
-            ox, oy = px + math.cos(yaw_rad) * 0.25, py + math.sin(yaw_rad) * 0.25
-            ogx, ogy = self._w2g(ox, oy)
-            self.grid[ogy, ogx] = 2
-            self.obs_hits[ogy, ogx] = 6
-            self.path = []
-
-        # 开局前 6 步先原地旋转扫描 360° 建立初始周边全景认知
+        # 开局前 8 步先原地旋转扫描 360° 建立初始周边全景认知（绝不触发卡住误判！）
         if self.step_cnt <= 8:
+            self.prev_pos = (px, py)
+            self.stuck_cnt = 0
+            self.last_cmd_moved = False
             return 0.0, 0.0, 0.78, {
                 "mode": "SCAN_360",
                 "coll_prob": fwd_coll_p,
                 "clear_lcr_m": cur_clr.tolist(),
                 "path_len": 0,
             }
+
+        # 仅当上一步发了前进指令但实际位移 < 3cm 时才判定撞障卡住
+        if self.last_cmd_moved and self.prev_pos is not None and math.hypot(px - self.prev_pos[0], py - self.prev_pos[1]) < 0.03:
+            self.stuck_cnt += 1
+        else:
+            self.stuck_cnt = 0
+        self.prev_pos = (px, py)
+        self.last_cmd_moved = False
+
+        if self.stuck_cnt >= 2:
+            ox, oy = px + math.cos(yaw_rad) * 0.25, py + math.sin(yaw_rad) * 0.25
+            ogx, ogy = self._w2g(ox, oy)
+            self.grid[ogy, ogx] = 2
+            self.log_odds[ogy, ogx] = 6.0
+            self.path = []
 
         start_g = self._w2g(px, py)
         home_g = self._w2g(*self.home_xy)
@@ -286,9 +274,9 @@ class JEPAFullExplorer:
         desired_yaw = math.atan2(ty - py, tx - px)
         yaw_err = (desired_yaw - yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
 
-        # 1. 若机头朝向与路径夹角 > 38°，先快速对准方向（让前摄始终看清前进方向！）
-        if abs(yaw_err) > 0.66:
-            dyaw = float(np.clip(yaw_err, -0.70, 0.70))
+        # 1. 若机头朝向与路径夹角 > 48°，先快速对准方向；否则边走边转丝滑巡航
+        if abs(yaw_err) > 0.84:
+            dyaw = float(np.clip(yaw_err, -0.78, 0.78))
             return 0.0, 0.0, dyaw, {
                 "mode": self.mode,
                 "coll_prob": fwd_coll_p,
@@ -296,26 +284,40 @@ class JEPAFullExplorer:
                 "path_len": len(self.path),
             }
 
-        # 2. JEPA 实时安全护栏：若正前方净空 < 0.42m 或 JEPA 预测撞墙风险高，立刻减速转向重规划
-        if cur_clr[1] < 0.42 or fwd_coll_p > 0.45:
+        # 若正在执行单向脱困转向，坚决保持同一方向转完，绝不原地左右来回晃！
+        if self.escape_steps > 0:
+            self.escape_steps -= 1
+            return 0.0, 0.0, 0.72 * self.escape_dir, {
+                "mode": self.mode,
+                "coll_prob": fwd_coll_p,
+                "clear_lcr_m": cur_clr.tolist(),
+                "path_len": len(self.path),
+            }
+
+        # 2. JEPA 实时安全护栏：若正前方净空 < 0.36m 或 JEPA 预测撞墙风险高，拉黑当前目标前沿并单向转 2 步脱困重规划
+        if cur_clr[1] < 0.36 or fwd_coll_p > 0.55:
             ox, oy = px + math.cos(yaw_rad) * max(0.22, float(cur_clr[1])), py + math.sin(yaw_rad) * max(0.22, float(cur_clr[1]))
             ogx, ogy = self._w2g(ox, oy)
             self.grid[ogy, ogx] = 2
-            self.obs_hits[ogy, ogx] = 6
+            self.log_odds[ogy, ogx] = 6.0
+            if self.path:
+                self.bad_frontiers.add(self.path[-1])
             self.path = []
-            turn = 0.62 if cur_clr[0] >= cur_clr[2] else -0.62
-            return 0.0, 0.0, turn, {
+            self.escape_dir = 1 if cur_clr[0] >= cur_clr[2] else -1
+            self.escape_steps = 1
+            return 0.0, 0.0, 0.72 * self.escape_dir, {
                 "mode": self.mode,
                 "coll_prob": fwd_coll_p,
                 "clear_lcr_m": cur_clr.tolist(),
                 "path_len": 0,
             }
 
-        # 3. 连续流畅沿路径前进 + 轻微偏航修正
-        step_dist = min(0.20, math.hypot(tx - px, ty - py))
+        # 3. 连续流畅沿路径前进 + 轻微偏航修正（巡航步长 0.24m，全程连贯不卡顿）
+        step_dist = min(0.24, math.hypot(tx - px, ty - py))
         df = step_dist * math.cos(yaw_err)
-        dr = step_dist * math.sin(yaw_err) * 0.4
-        dyaw = float(np.clip(yaw_err * 0.85, -0.55, 0.55))
+        dr = step_dist * math.sin(yaw_err) * 0.45
+        dyaw = float(np.clip(yaw_err * 0.90, -0.65, 0.65))
+        self.last_cmd_moved = True
         return float(df), float(dr), dyaw, {
             "mode": self.mode,
             "coll_prob": fwd_coll_p,
@@ -324,12 +326,12 @@ class JEPAFullExplorer:
         }
 
 
-def run_sim_demo(save_video=True, max_steps=480, seed=2027):
+def run_sim_demo(save_video=True, max_steps=900, seed=2027):
     """完整多房间未知区域探索 + 自动归巢仿真演示"""
     sim = IndoorDroneSim(img_size=64, seed=seed)
     obs = sim.reset()
     sx0, sy0 = sim.x, sim.y
-    planner = JEPAFullExplorer(bound_radius_m=3.4, grid_res=0.10)
+    planner = JEPAFullExplorer(bound_radius_m=4.2, grid_res=0.10)
 
     os.makedirs(VIDEO_DIR, exist_ok=True)
     out_mp4 = os.path.join(VIDEO_DIR, "jepa_exploration_sim_demo.mp4")
@@ -403,7 +405,7 @@ def run_sim_demo(save_video=True, max_steps=480, seed=2027):
         frame = np.hstack([cam_vis, m_vis])
         if writer is not None:
             writer.write(frame)
-        if step in (45, 140, 260) or info["mode"] == "DONE":
+        if step in (80, 260, 480) or info["mode"] == "DONE":
             snaps.append(frame.copy())
         if info["mode"] == "DONE":
             for _ in range(20):
