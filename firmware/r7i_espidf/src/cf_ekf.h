@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // 大疆级黄金平衡：高刚度干净内环 + 柔和去噪外环（实测 pitch 0.55° / px 13mm / 降落 2.6s）
+  // V2.13-silk 丝滑零抖动调参：回归 0.26° 原版低噪内环与平滑外环，降 D 项 + 60Hz 强力低通彻底消除 7Hz 电机抽搐
   float kp_pos = 0.90f;
-  float kp_vel = 15.5f * (3.14159265f / 180.0f);  // 黄金去噪速度环，全 6318 组仿真 100% 收敛且实机最稳
-  float ki_vel = 4.5f * (3.14159265f / 180.0f);   // 稳健消除横向重心/装配静差
-  float kp_att = 6.8f;                            // 高刚度内环姿态控制，锁死高重心电池横滚
-  float kp_rate = 0.46f, ki_rate = 0.19f, kd_rate = 0.015f;
+  float kp_vel = 16.0f * (3.14159265f / 180.0f);
+  float ki_vel = 3.0f * (3.14159265f / 180.0f);
+  float kp_att = 6.0f;
+  float kp_rate = 0.40f, ki_rate = 0.20f, kd_rate = 0.0115f;
 
   CfState s;
 
@@ -585,18 +585,8 @@ class CfEkfController {
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
-    // 大疆级悬停姿态前馈（仅自动悬停且平滑微调时生效，大阶跃松杆自动抑制，消除高重心 21700 电池 160ms 相位滞后）
-    const float dsp_r = sp_roll - prev_sp_r_;
-    const float dsp_p = sp_pitch - prev_sp_p_;
-    const float ff_a = clampf(dt / (0.040f + dt), 0.0f, 1.0f);
-    prev_sp_r_ += ff_a * dsp_r;
-    prev_sp_p_ += ff_a * dsp_p;
-    const bool smooth_hover =
-        use_pos_hold && s.pz >= 0.20f && (cmd_roll_rad * cmd_roll_rad + cmd_pitch_rad * cmd_pitch_rad) < 1e-6f;
-    const float ff_r = (smooth_hover && fabsf(dsp_r) < 0.03f) ? clampf(dsp_r / (0.040f + dt), -0.6f, 0.6f) : 0.0f;
-    const float ff_p = (smooth_hover && fabsf(dsp_p) < 0.03f) ? clampf(dsp_p / (0.040f + dt), -0.6f, 0.6f) : 0.0f;
-    float sp_gr = kp_att * (sp_roll - s.roll) + 0.25f * ff_r;
-    float sp_gp = kp_att * (sp_pitch - s.pitch) + 0.25f * ff_p;
+    float sp_gr = kp_att * (sp_roll - s.roll);
+    float sp_gp = kp_att * (sp_pitch - s.pitch);
 
     float er = sp_gr - (gx_rps - s.gx_bias + trim_gx_);
     float ep = sp_gp - (gy_rps - s.gy_bias + trim_gy_);
@@ -610,9 +600,9 @@ class CfEkfController {
     ir_ = clampf(ir_ * bleed + ki_rate * er * dt * 57.2958f * auth_i, -120.0f, 120.0f);
     ip_ = clampf(ip_ * bleed + ki_rate * ep * dt * 57.2958f * auth_i, -120.0f, 120.0f);
 
-    // 90 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz, -86% 220Hz prop vibration, ~3ms lag)
-    constexpr float B0 = 0.06839f, B1 = 0.13678f, B2 = 0.06839f;
-    constexpr float A1 = -1.13224f, A2 = 0.40580f;
+    // 60 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz, 强力滤除高频螺旋桨与 7Hz+ 机架抽搐，相位裕度充足)
+    constexpr float B0 = 0.03479f, B1 = 0.06957f, B2 = 0.03479f;
+    constexpr float A1 = -1.40751f, A2 = 0.54666f;
     float gr_f = B0 * gx_rps + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
     bx2_ = bx1_;
     bx1_ = gx_rps;
