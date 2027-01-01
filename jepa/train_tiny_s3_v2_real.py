@@ -99,6 +99,7 @@ def extract_real_room_samples():
     real_colls = []
     test_box_frame = None
     test_open_frame = None
+    test_chair_frame = None
 
     patterns = [
         os.path.join(VIDEO_DIR, "jepa_onboard_s3_*.mp4"),
@@ -130,9 +131,12 @@ def extract_real_room_samples():
                 continue
             if pip.size == 0:
                 continue
-            # 刚才 201314 录像中飞机面对的正是开阔灰地毯（人工强纠偏为开阔负样本，彻底根治把地毯当墙！）
+            # 刚才 201314 录像中飞机面对的正是开阔灰地毯；203248 结尾 78%~95% 是贴近银色转椅腿（强标注近距障碍！）
             if "jepa_onboard_s3_20270101_201314" in vp:
                 clrs = [1.25, 1.35, 1.25]
+            elif "jepa_onboard_s3_20270101_203248" in vp and idx >= int(total * 0.78):
+                clrs = estimate_real_floor_clearance(pip)
+                clrs = [min(clrs[0], 0.40), min(clrs[1], 0.22), min(clrs[2], 0.28)]
             else:
                 clrs = estimate_real_floor_clearance(pip)
             rgb = cv2.cvtColor(cv2.resize(pip, (24, 18), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
@@ -143,10 +147,12 @@ def extract_real_room_samples():
                 test_box_frame = (np.transpose(rgb, (2, 0, 1)), clrs)
             if "jepa_onboard_s3_20270101_201314" in vp and abs(idx - int(total * 0.50)) <= 2:
                 test_open_frame = (np.transpose(rgb, (2, 0, 1)), clrs)
+            if "jepa_onboard_s3_20270101_203248" in vp and abs(idx - int(total * 0.88)) <= 2:
+                test_chair_frame = (np.transpose(rgb, (2, 0, 1)), clrs)
         cap.release()
 
     print(f"[REAL DATA] Extracted {len(real_imgs)} real OV2640 room frames from {len(vids)} flight videos!")
-    return np.array(real_imgs, dtype=np.float32), np.array(real_clrs, dtype=np.float32), np.array(real_colls, dtype=np.float32), test_box_frame, test_open_frame
+    return np.array(real_imgs, dtype=np.float32), np.array(real_clrs, dtype=np.float32), np.array(real_colls, dtype=np.float32), test_box_frame, test_open_frame, test_chair_frame
 
 
 def collect_sim_data_with_translucent(n_samples=16000):
@@ -327,7 +333,7 @@ inline Pred infer(const float rgb[3][18][24]) {{
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    real_x, real_clr, real_coll, test_box, test_open = extract_real_room_samples()
+    real_x, real_clr, real_coll, test_box, test_open, test_chair = extract_real_room_samples()
     sim_x, sim_clr, sim_coll = collect_sim_data_with_translucent(n_samples=16000)
 
     # 真实实飞数据上采样 12x 强化权重，让模型死死记住你房间里的透明箱、纸箱、转椅与灰地毯！
@@ -400,6 +406,11 @@ def main():
         with torch.no_grad():
             tp = m_cpu(torch.from_numpy(to_x[None])).numpy()[0]
         print(f"[EXAM 2 - OPEN GREY CARPET] Pred: L={tp[0]*2:.2f}m C={tp[1]*2:.2f}m R={tp[2]*2:.2f}m Coll={tp[3]:.2f}")
+    if test_chair is not None:
+        tc_x, tc_gt = test_chair
+        with torch.no_grad():
+            tp = m_cpu(torch.from_numpy(tc_x[None])).numpy()[0]
+        print(f"[EXAM 3 - SILVER CHAIR LEGS] Pred: L={tp[0]*2:.2f}m C={tp[1]*2:.2f}m R={tp[2]*2:.2f}m Coll={tp[3]:.2f}")
 
     torch.save({"model": m_cpu.state_dict()}, OUT_CKPT)
     export_header_v2(q_params, OUT_HEADER)

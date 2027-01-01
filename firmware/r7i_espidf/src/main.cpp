@@ -295,42 +295,56 @@ static void ctrl_task(void* arg) {
         if (bs.pz < 0.25f) {
           g_autoPx = bs.px; g_autoPy = bs.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
         } else {
-          const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR, jcol = g_jepaColl;
-          // 15cm 紧贴杂乱环境避障：仅以正前实测净空 < 0.22m 为准（绝不被噪声碰撞头误锁在原地！）
-          const bool avoid = (jc < 0.22f);
-          if (avoid && fabsf(jl - jr) > 0.06f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
-          float dx_t = g_mapTgtX - bs.px, dy_t = g_mapTgtY - bs.py;
-          float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
-          float des_yaw = (dist_t > 0.20f) ? atan2f(dy_t, dx_t) : bs.yaw;
-          float yerr = des_yaw - bs.yaw;
-          while (yerr > 3.14159265f) yerr -= 6.28318531f;
-          while (yerr < -3.14159265f) yerr += 6.28318531f;
+          const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR;
+          const int32_t run_ms = (int32_t)(now_ms - g_autoStartMs);
+          // 1. 起飞后前 2.6 秒先原地柔和左右环视（左看 1.3s + 右看 1.3s），建好周边全景图再出发，绝不盲飞！
           float vxt = 0.0f, vyt = 0.0f, yr_t = 0.0f;
-          if (g_mapMode == 2) {
-            vxt = (0.0f - bs.px) * 0.8f;
-            vyt = (0.0f - bs.py) * 0.8f;
-            yr_t = 0.0f;
-          } else if (avoid) {
-            const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-            const float vf_t = (jc < 0.15f) ? -0.08f : 0.12f;
-            const float vl_t = 0.18f * g_autoBias;
-            vxt = cy * vf_t - sy * vl_t;
-            vyt = sy * vf_t + cy * vl_t;
-            yr_t = 0.72f * g_autoBias;
-          } else if (dist_t > 0.20f) {
-            // 0.38 m/s 大步丝滑全公司巡航（绝不在原地磨蹭晃动！）
-            const float spd = fminf(0.38f, fmaxf(0.24f, dist_t * 0.85f));
-            vxt = (dx_t / dist_t) * spd;
-            vyt = (dy_t / dist_t) * spd;
-            yr_t = fmaxf(-0.55f, fminf(0.55f, yerr * 0.90f));
+          if (run_ms >= 0 && run_ms < 2600) {
+            vxt = 0.0f;
+            vyt = 0.0f;
+            yr_t = (run_ms < 1300) ? 0.65f : -0.65f;
           } else {
-            // 无前沿时沿着机头当前开阔方向直接 0.32 m/s 向前推进探索！
-            const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-            vxt = cy * 0.32f;
-            vyt = sy * 0.32f;
-            yr_t = 0.18f * g_autoBias;
+            // 2. 分级丝滑避障：<0.34m 强弧线绕开（不擦椅腿），0.34~0.48m 提前轻打舵绕行，>0.48m 0.32m/s 大胆巡航！
+            const bool hard_avoid = (jc < 0.34f);
+            const bool soft_avoid = (!hard_avoid && jc < 0.48f);
+            if ((hard_avoid || soft_avoid) && fabsf(jl - jr) > 0.05f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
+            float dx_t = g_mapTgtX - bs.px, dy_t = g_mapTgtY - bs.py;
+            float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
+            float des_yaw = (dist_t > 0.20f) ? atan2f(dy_t, dx_t) : bs.yaw;
+            float yerr = des_yaw - bs.yaw;
+            while (yerr > 3.14159265f) yerr -= 6.28318531f;
+            while (yerr < -3.14159265f) yerr += 6.28318531f;
+            if (g_mapMode == 2) {
+              vxt = (0.0f - bs.px) * 0.8f;
+              vyt = (0.0f - bs.py) * 0.8f;
+              yr_t = 0.0f;
+            } else if (hard_avoid) {
+              const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
+              const float vf_t = (jc < 0.22f) ? -0.06f : 0.04f;
+              const float vl_t = 0.16f * g_autoBias;
+              vxt = cy * vf_t - sy * vl_t;
+              vyt = sy * vf_t + cy * vl_t;
+              yr_t = 0.72f * g_autoBias;
+            } else if (soft_avoid) {
+              const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
+              const float vf_t = 0.22f;
+              const float vl_t = 0.08f * g_autoBias;
+              vxt = cy * vf_t - sy * vl_t;
+              vyt = sy * vf_t + cy * vl_t;
+              yr_t = 0.36f * g_autoBias;
+            } else if (dist_t > 0.20f) {
+              const float spd = fminf(0.32f, fmaxf(0.22f, dist_t * 0.80f));
+              vxt = (dx_t / dist_t) * spd;
+              vyt = (dy_t / dist_t) * spd;
+              yr_t = fmaxf(-0.52f, fminf(0.52f, yerr * 0.85f));
+            } else {
+              const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
+              vxt = cy * 0.28f;
+              vyt = sy * 0.28f;
+              yr_t = 0.16f * g_autoBias;
+            }
           }
-          const float dv = 0.65f * dt_s;
+          const float dv = 0.58f * dt_s;
           g_autoVx += fmaxf(-dv, fminf(dv, vxt - g_autoVx));
           g_autoVy += fmaxf(-dv, fminf(dv, vyt - g_autoVy));
           g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 6.0f * dt_s);
@@ -338,9 +352,9 @@ static void ctrl_task(void* arg) {
           g_autoPy += g_autoVy * dt_s;
           const float dx = g_autoPx - bs.px, dy = g_autoPy - bs.py;
           const float lead = sqrtf(dx * dx + dy * dy);
-          if (lead > 0.35f) {
-            g_autoPx = bs.px + dx * (0.35f / lead);
-            g_autoPy = bs.py + dy * (0.35f / lead);
+          if (lead > 0.32f) {
+            g_autoPx = bs.px + dx * (0.32f / lead);
+            g_autoPy = bs.py + dy * (0.32f / lead);
           }
           yawInCmd = g_autoYaw;
         }
@@ -870,7 +884,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v5.6-unleashed\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v5.7-smart\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
