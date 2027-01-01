@@ -28,10 +28,10 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.9-dji-honey (大疆强过阻尼蜂蜜悬停)：强速度阻尼(19°)+温柔位置(0.90)+1.5cm 平滑软化彻底根治 0.8Hz 晃脖子 + 黄金 Smith 内环 + 单段起飞 + 干脆降落
-  float kp_pos = 0.90f;
-  float kp_vel = 19.0f * (3.14159265f / 180.0f);
-  float ki_vel = 3.8f * (3.14159265f / 180.0f);
+  // V3.10-taiji (大疆太极丝滑版)：黄金阻尼外环(1.05/14.5°/4.2°)抹平 1.0Hz 呼吸感 + 1.5cm 悬停软化 + 黄金 Smith 内环 + 单段起飞 + 干脆降落
+  float kp_pos = 1.05f;
+  float kp_vel = 14.5f * (3.14159265f / 180.0f);
+  float ki_vel = 4.2f * (3.14159265f / 180.0f);
   float kp_att = 6.5f;
   float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0148f;
 
