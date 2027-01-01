@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.6-dji-lock (大疆级死锁悬停)：强力死锁外环(1.65/17.0/7.5) + 45ms 悬停姿态目标静音低通(削 85% 光流毛刺) + 黄金 Smith IMC 内环 + 3.3s 干脆垂直起飞
-  float kp_pos = 1.65f;
-  float kp_vel = 17.0f * (3.14159265f / 180.0f);
-  float ki_vel = 7.5f * (3.14159265f / 180.0f);
+  // V3.7-dji-zen (大疆过阻尼死锁终极版)：零相移过阻尼死锁外环(1.25/15.5/5.0) + 黄金 Smith IMC 内环 + 3.25s 垂直无飘起飞 + 70ms 平移斜坡
+  float kp_pos = 1.25f;
+  float kp_vel = 15.5f * (3.14159265f / 180.0f);
+  float ki_vel = 5.0f * (3.14159265f / 180.0f);
   float kp_att = 6.5f;
-  float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0150f;
+  float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0148f;
 
   CfState s;
 
@@ -334,7 +334,6 @@ class CfEkfController {
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
     cmd_vf_f_ = cmd_vr_f_ = 0.0f;
-    pos_p_f_ = pos_r_f_ = 0.0f;
     hover_thr_est_ = 430.0f;
     takeoff_ramp_ = 0.0f;
     alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
@@ -578,20 +577,12 @@ class CfEkfController {
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
       // The low-altitude velocity term cannot request full flight tilt on the floor.
       const float maxTilt = .025f + .135f * air;
-      const float raw_p = clampf((-forward + s.dob_p) * w_pos, -maxTilt, maxTilt);
-      const float raw_r = clampf((right + s.dob_r) * w_pos, -maxTilt, maxTilt);
-      // 45ms 悬停外环姿态目标静音低通：削减 85% 光流 1px 量化毛刺灌入内环，高刚度死锁定点且机身丝滑静止；打杆时自动放宽至 12ms 零拖泥带水
-      const float sp_tau = 0.045f - 0.033f * pilot;
-      const float a_sp = dt / (sp_tau + dt);
-      pos_p_f_ += a_sp * (raw_p - pos_p_f_);
-      pos_r_f_ += a_sp * (raw_r - pos_r_f_);
-      pos_p = pos_p_f_;
-      pos_r = pos_r_f_;
+      pos_p = clampf((-forward + s.dob_p) * w_pos, -maxTilt, maxTilt);
+      pos_r = clampf((right + s.dob_r) * w_pos, -maxTilt, maxTilt);
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);
       cmd_vf_f_ = cmd_vr_f_ = 0.0f;
-      pos_p_f_ = pos_r_f_ = 0.0f;
     }
 
     const float direct_stick = use_pos_hold ? (1.0f - w_pos) : 1.0f;
@@ -721,5 +712,4 @@ class CfEkfController {
   float px1_ = 0, px2_ = 0, py1_ = 0, py2_ = 0;
   float last_uR_ = 0, last_uP_ = 0, uR_lag_ = 0, uP_lag_ = 0;
   float cmd_vf_f_ = 0, cmd_vr_f_ = 0;
-  float pos_p_f_ = 0, pos_r_f_ = 0;
 };
