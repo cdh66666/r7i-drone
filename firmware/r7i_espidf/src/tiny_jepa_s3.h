@@ -34,7 +34,7 @@ struct Pred {
 };
 
 inline Pred infer(const float rgb[3][18][24]) {
-  float h1[10][9][12];
+  static float h1[10][9][12];
   for (int oc = 0; oc < 10; ++oc) {
     const float b = C1_B[oc];
     for (int y = 0; y < 9; ++y) {
@@ -58,7 +58,7 @@ inline Pred infer(const float rgb[3][18][24]) {
     }
   }
 
-  float h2[16][5][6];
+  static float h2[16][5][6];
   for (int oc = 0; oc < 16; ++oc) {
     const float b = C2_B[oc];
     for (int y = 0; y < 5; ++y) {

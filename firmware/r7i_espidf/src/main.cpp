@@ -1348,7 +1348,7 @@ extern "C" void app_main(void) {
   xTaskCreatePinnedToCore(ctrl_task, "ctrlImu", 6144, nullptr, configMAX_PRIORITIES - 1, nullptr, 1);
   // Core 0: Async sensors + MAVLink v2 UDP + Web Debug Console
   xTaskCreatePinnedToCore(sensor_task, "sens100", 4096, nullptr, 8, nullptr, 0);
-  xTaskCreatePinnedToCore(vision_task, "vis20", 4096, nullptr, 6, nullptr, 0);
+  xTaskCreatePinnedToCore(vision_task, "vis20", 8192, nullptr, 6, nullptr, 0);
   xTaskCreatePinnedToCore(wifi_mavlink_task, "mav_qgc", 4096, nullptr, 5, nullptr, 0);
   xTaskCreatePinnedToCore(udp_fast_task, "udp_fast", 6144, nullptr, 7, nullptr, 0);
 }
