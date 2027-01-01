@@ -991,7 +991,7 @@ def run_onboard_jepa_viewer(duration_s=40.0):
                 jl, jc, jr, jcoll = 1.0, 1.0, 1.0, float(s.get("obs") or 0.0)
             planner._update_map_from_jepa(px, py, yaw_rad, [jl, jc, jr])
             cov_pct, obs_cnt = planner.stats()
-            avoid = (jc < 0.22 or jcoll > 0.82)
+            avoid = (jc < 0.22)
             side = "左" if jl >= jr else "右"
             dec = f"15cm 紧贴绕障！前方 {jc:.2f}m，向{side}画弧线穿过" if avoid else f"全公司机载巡航（前 {jc:.2f}m 安全，已飞离原点 {math.hypot(px,py):.2f}m）"
             cands = [0.1 if jl > 0.5 else 0.7, 0.2 if jl > 0.4 else 0.6, jcoll, 0.2 if jr > 0.4 else 0.6, 0.1 if jr > 0.5 else 0.7]

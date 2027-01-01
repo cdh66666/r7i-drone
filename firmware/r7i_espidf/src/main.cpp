@@ -297,8 +297,8 @@ static void ctrl_task(void* arg) {
           g_autoStartMs = now_ms;
         } else {
           const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR, jcol = g_jepaColl;
-          // 15cm 紧贴杂乱环境避障：仅正前 < 0.22m 或极高撞障风险(>0.82)才触发绕障，其余全程大胆巡航！
-          const bool avoid = (jc < 0.22f || jcol > 0.82f);
+          // 15cm 紧贴杂乱环境避障：仅以正前实测净空 < 0.22m 为准（绝不被噪声碰撞头误锁在原地！）
+          const bool avoid = (jc < 0.22f);
           if (avoid && fabsf(jl - jr) > 0.06f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
           float dx_t = g_mapTgtX - bs.px, dy_t = g_mapTgtY - bs.py;
           float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
@@ -345,8 +345,9 @@ static void ctrl_task(void* arg) {
           }
           yawInCmd = g_autoYaw;
         }
-        spPx = g_autoPx;
-        spPy = g_autoPy;
+        // 关键修复：mounted_frame.h 中 bodyState().px = s.py, bodyState().py = s.px，传入 mixBody 必须交换 (g_autoPy, g_autoPx)！
+        spPx = g_autoPy;
+        spPy = g_autoPx;
       }
       const float cRoll = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.roll * 0.001f);
       const float cPitch = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.pitch * 0.001f);
@@ -868,7 +869,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v5.3-office\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v5.4-fly\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
