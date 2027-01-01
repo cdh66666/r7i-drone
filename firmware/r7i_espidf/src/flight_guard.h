@@ -110,7 +110,7 @@ struct Guard {
     if (cmd.mode == 2) cmd.roll = cmd.pitch = cmd.yaw = 0;
     return true;
   }
-  void check(uint32_t now, const Health& h) {
+  void check(uint32_t now, const Health& h, bool onboardAutonomous = false) {
     if (!armed) return;
     if (!h.drive) return stop(0, DRIVE);
     if (h.imuAge > 15) return stop(0, IMU);
@@ -120,6 +120,12 @@ struct Guard {
     // expiry. Only an already airborne hover may enter a bounded descent.
     int32_t age = (int32_t)(now - last);
     if (age > 500) {
+      // #049 路线 B 纯机载自主探索断链容错：空中 Wi-Fi 断链时不急停，触发机载 A* 自主返航，最长兜底 60 秒后原地降落
+      if (onboardAutonomous && cmd.mode == 1 && h.height >= 0.08f && age <= 60000) {
+        if (fault == NONE) fault = LINK;
+        cmd.roll = cmd.pitch = cmd.yaw = 0;
+        return;
+      }
       if (!cmd.mode || (cmd.mode == 1 && h.height < 0.08f) || age > 10500) return stop(0, LINK);
       if (fault == NONE) fault = LINK;
       cmd.mode = 2;

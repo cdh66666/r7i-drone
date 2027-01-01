@@ -28,6 +28,7 @@
 #include "flight_log.h"
 #include "esp_random.h"
 #include "esp_heap_caps.h"
+#include "esp_task_wdt.h"
 
 static DShotRmt4 g_dshot;
 static R7iMountedController g_ekf;
@@ -39,6 +40,8 @@ struct AiSnap {
   float jL = 1.0f, jC = 1.0f, jR = 1.0f, jColl = 0.0f;
   float tgtX = 0.0f, tgtY = 0.0f, rthDistM = 0.0f;
   uint8_t mapMode = 0;
+  uint8_t mapCovPct = 0;
+  uint16_t mapObsCnt = 0;
   uint32_t autoStartMs = 0;
 };
 static portMUX_TYPE mutexAi = portMUX_INITIALIZER_UNLOCKED;
@@ -49,6 +52,15 @@ static bool g_autoAvoidLatch = false;
 static float g_stuckRefX = 0.0f, g_stuckRefY = 0.0f;
 static uint32_t g_stuckMs = 0;
 static volatile bool g_otaConfirmed = false;
+// #090 在线热调参数（持久化到 NVS）
+static volatile float g_paramAvoidM = 0.32f;
+static volatile float g_paramCruiseSpd = 0.30f;
+// #059 降落后 Core 0 异步写入 NVS 悬停油门基准
+static volatile bool g_needSaveHover = false;
+static volatile float g_saveHoverThr = 430.0f;
+// #070 过温保护 + #082 RSSI 自适应图传质量
+static volatile bool g_thermalThrottle = false;
+static volatile int g_lastStaRssi = 0;
 
 // Single writer: core 1 owns the estimator; core 0 exchanges bounded snapshots.
 static portMUX_TYPE mutexFlight = portMUX_INITIALIZER_UNLOCKED;
@@ -126,8 +138,9 @@ static void setChargeMode(bool on) {
   if (g_chargeMode == on) return;
   g_chargeMode = on;
   if (on) {
+    // #069 充电低功耗：Wi-Fi 发射功率降至 8 dBm (32*0.25) 显著降温省电
     esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-    if (esp_wifi_set_max_tx_power(44) == ESP_OK) g_txPwrQ = 44;  // 11 dBm 兼顾降温与稳连
+    if (esp_wifi_set_max_tx_power(32) == ESP_OK) g_txPwrQ = 32;
   } else {
     esp_wifi_set_ps(WIFI_PS_NONE);
     if (esp_wifi_set_max_tx_power(56) == ESP_OK) g_txPwrQ = 56;  // 恢复 14 dBm 全速飞行
@@ -142,7 +155,8 @@ static struct sockaddr_in g_udpVidPeer = {};
 static volatile int64_t g_udpVidUntilUs = 0;
 static volatile uint16_t g_udpFrameId = 0;
 
-static constexpr int BB_CAP = 3000;
+// #094 PSRAM 扩容黑匣子：15000 帧 @ 50Hz = 300 秒（5 分钟）完整探索飞行记录（约 1.5 MB / 8 MB PSRAM）
+static constexpr int BB_CAP = 15000;
 static BbSample* g_bb = nullptr;
 static int g_bbHead = 0, g_bbCount = 0;
 static uint32_t tailUntil = 0;
@@ -150,6 +164,7 @@ static bool bbOpen = false;
 static BbCamera latestCamera{};
 
 static TaskHandle_t g_ctrlTaskHandle = nullptr;
+static TaskHandle_t g_visTaskHandle = nullptr;
 static volatile uint32_t g_drdyIrqCnt = 0;
 
 // Hardware GPIO46 (QMI8658A INT2 DRDY) ISR registered DIRECTLY on Core 1!
@@ -179,6 +194,7 @@ static void ctrl_task(void* arg) {
   uint32_t loop_cnt = 0, activeSeq = 0, nextRecord = 0, liftStart = 0;
   uint32_t recordStart = 0, lastCamera = 0;
   bool wasArmed = false;
+  uint8_t crashSpikeCnt = 0;
   flight::LiftWatch lift;
   float rates[3] = {}, accel[3] = {};
   Snapshot t;
@@ -251,7 +267,14 @@ static void ctrl_task(void* arg) {
     {
       Lock l;
       if (stalled && control.armed) control.stop(0, flight::IMU);
-      control.check(now_ms, h);
+      // #091 空中角速度尖峰 (> 12 rad/s 连续 2 帧) 撞桨毫秒级断桨保护，防电调过流烧管
+      if (control.armed && lift.lifted && (fabsf(rates[0]) > 12.0f || fabsf(rates[1]) > 12.0f)) {
+        if (++crashSpikeCnt >= 2) control.stop(0, flight::TILT);
+      } else {
+        crashSpikeCnt = 0;
+      }
+      // #049 路线 B 纯机载自主探索断链容错
+      control.check(now_ms, h, g_visMode == 5);
       if (control.armed && control.cmd.mode == 1 && lift.lifted && control.seq == activeSeq &&
           now_ms - lastGoodFlow > 1000) {
         control.cmd.mode = 2;
@@ -275,12 +298,21 @@ static void ctrl_task(void* arg) {
     cmd.roll = (int)(cmd.roll * authority);
     cmd.yaw = (int)(cmd.yaw * authority);
     bool newSession = c.armed && (!wasArmed || c.seq != activeSeq);
+    if (!c.armed && wasArmed) {
+      // #059 降落稳定后异步保存学习到的悬停油门基准到 NVS（由 Core 0 写闪存）
+      if (lift.lifted && g_ekf.hover_thr_est_ >= 240.0f && g_ekf.hover_thr_est_ <= 520.0f) {
+        g_ekf.saved_hover_thr_ = 0.7f * g_ekf.saved_hover_thr_ + 0.3f * g_ekf.hover_thr_est_;
+        g_saveHoverThr = g_ekf.saved_hover_thr_;
+        g_needSaveHover = true;
+      }
+    }
     if (newSession || (!c.armed && wasArmed)) {
       g_ekf.resetFlight();
       liftStart = 0;
       lift = flight::LiftWatch{};
       activeSeq = c.seq;
       lastGoodFlow = now_ms;
+      crashSpikeCnt = 0;
     }
     if (newSession) {
       Lock l;
@@ -318,10 +350,11 @@ static void ctrl_task(void* arg) {
             yr_t = (run_ms < 1400) ? 0.40f : -0.40f;
             g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
           } else {
-            if (jc < 0.32f) g_autoAvoidLatch = true;
-            else if (jc > 0.44f) g_autoAvoidLatch = false;
+            const float avoid_m = g_paramAvoidM;
+            if (jc < avoid_m) g_autoAvoidLatch = true;
+            else if (jc > avoid_m + 0.12f) g_autoAvoidLatch = false;
             const bool hard_avoid = g_autoAvoidLatch;
-            const bool soft_avoid = (!hard_avoid && jc < 0.50f);
+            const bool soft_avoid = (!hard_avoid && jc < avoid_m + 0.18f);
             if ((hard_avoid || soft_avoid) && fabsf(jl - jr) > 0.06f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
 
             if (hypotf(bs.px - g_stuckRefX, bs.py - g_stuckRefY) > 0.15f) {
@@ -340,6 +373,11 @@ static void ctrl_task(void* arg) {
               vxt = (0.0f - bs.px) * 0.6f;
               vyt = (0.0f - bs.py) * 0.6f;
               yr_t = 0.0f;
+              // #049 断链自主返航到达原点后自动切入软着陆
+              if (c.fault == flight::LINK && (bs.px * bs.px + bs.py * bs.py) < 0.20f * 0.20f) {
+                Lock l;
+                if (control.armed && control.cmd.mode == 1) control.cmd.mode = 2;
+              }
             } else if (hard_avoid || stuck_escape) {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
               const float vf_t = (jc < 0.20f) ? -0.05f : 0.04f;
@@ -349,20 +387,21 @@ static void ctrl_task(void* arg) {
               yr_t = 0.42f * g_autoBias;
             } else if (soft_avoid) {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-              const float vf_t = 0.20f;
+              const float vf_t = fminf(0.20f, g_paramCruiseSpd * 0.7f);
               const float vl_t = 0.07f * g_autoBias;
               vxt = cy * vf_t - sy * vl_t;
               vyt = sy * vf_t + cy * vl_t;
               yr_t = 0.28f * g_autoBias;
             } else if (dist_t > 0.22f) {
-              const float spd = fminf(0.30f, fmaxf(0.20f, dist_t * 0.75f));
+              const float spd = fminf(g_paramCruiseSpd, fmaxf(0.18f, dist_t * 0.75f));
               vxt = (dx_t / dist_t) * spd;
               vyt = (dy_t / dist_t) * spd;
               yr_t = fmaxf(-0.38f, fminf(0.38f, yerr * 0.75f));
             } else {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-              vxt = cy * 0.26f;
-              vyt = sy * 0.26f;
+              const float spd = fminf(0.26f, g_paramCruiseSpd);
+              vxt = cy * spd;
+              vyt = sy * spd;
               yr_t = 0.14f * g_autoBias;
             }
           }
@@ -533,7 +572,7 @@ static void sensor_task(void* arg) {
       nextVinUs = nowUs + 100000LL;  // 10 Hz 采样 GPIO43 (VIN_DET)
       bool rawVin = (gpio_get_level((gpio_num_t)r7i::PIN_PGOOD) != 0);
       if (rawVin != vinDebounced) {
-        if (++vinStableCnt >= 5) {  // 500 ms 防抖确认插拔事件
+        if (++vinStableCnt >= 15) {  // #072 1.5 s 防抖确认 USB 插拔，杜绝接触抖动误切充电模式
           vinDebounced = rawVin;
           vinStableCnt = 0;
           g_vinPlugged = vinDebounced;
@@ -544,6 +583,16 @@ static void sensor_task(void* arg) {
         vinStableCnt = 0;
         if (!g_chargeManual && !armed() && g_chargeMode != vinDebounced) {
           setChargeMode(vinDebounced);
+        }
+      }
+      // #059 异步把学习到的悬停油门持久化至 NVS（绝不阻塞 Core 1）
+      if (g_needSaveHover && !armed()) {
+        g_needSaveHover = false;
+        nvs_handle_t nh;
+        if (nvs_open("r7i_params", NVS_READWRITE, &nh) == ESP_OK) {
+          nvs_set_i32(nh, "hover_thr_x10", (int32_t)lrintf(g_saveHoverThr * 10.0f));
+          nvs_commit(nh);
+          nvs_close(nh);
         }
       }
     }
@@ -714,10 +763,15 @@ static void init_camera_core0() {
 
 // Core 0: 15 Hz 高清 320x240 彩色 JPEG 分片 UDP 图传（零阻塞、不占用飞控 Core 1）
 static void vision_task(void* arg) {
+  g_visTaskHandle = xTaskGetCurrentTaskHandle();
+  esp_task_wdt_add(nullptr);  // #089 接入 TWDT 看门狗监控视觉/AI 主循环
   TickType_t wake = xTaskGetTickCount();
   int64_t t_fps = esp_timer_get_time();
   uint32_t f_cnt = 0;
   while (true) {
+    esp_task_wdt_reset();
+    // #070 过温保护：IMU 或气压计超 72°C 自动降帧降温
+    g_thermalThrottle = (g_imuTempC > 72.0f || g_baroTempC > 72.0f);
     if (g_chargeMode && !armed()) {
       vTaskDelay(pdMS_TO_TICKS(250));
       wake = xTaskGetTickCount();
@@ -791,6 +845,8 @@ static void vision_task(void* arg) {
           if (!armed()) {
             g_map.reset();
             ai_cur.mapMode = 0;
+            ai_cur.mapCovPct = 0;
+            ai_cur.mapObsCnt = 0;
             ai_cur.tgtX = 0.0f;
             ai_cur.tgtY = 0.0f;
             ai_cur.rthDistM = 0.0f;
@@ -799,9 +855,12 @@ static void vision_task(void* arg) {
             g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, ai_cur.jL, ai_cur.jC, ai_cur.jR);
             int32_t elapsed_ms = (int32_t)(snap.ms - ai_cur.autoStartMs);
             if (elapsed_ms < 0) elapsed_ms = 0;
+            // #049 断链自主返航检测
+            bool link_lost = false;
+            { Lock l; link_lost = (control.fault == flight::LINK); }
             // #048 + #067 动态电量-返航距离预算：飞得越远越早触发 A* 无碰撞安全返航，保证 100% 飞回原点！
             const float rth_v_thresh = fminf(3.52f, 3.38f + 0.015f * g_map.rth_dist_m);
-            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < rth_v_thresh);
+            bool want_home = link_lost || (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < rth_v_thresh);
             if (!want_home) {
               if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000) {
                 g_map.mode = 1;
@@ -813,6 +872,8 @@ static void vision_task(void* arg) {
               g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 5.8f);
             }
             ai_cur.mapMode = g_map.mode;
+            ai_cur.mapCovPct = (uint8_t)fminf(100.0f, (float)g_map.explored_cnt * 100.0f / (float)(OnboardMapPlanner::N * OnboardMapPlanner::N));
+            ai_cur.mapObsCnt = g_map.obs_cnt;
             ai_cur.tgtX = g_map.tgt_x;
             ai_cur.tgtY = g_map.tgt_y;
             ai_cur.rthDistM = g_map.rth_dist_m;
@@ -833,7 +894,11 @@ static void vision_task(void* arg) {
         if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
           uint8_t* jpg = nullptr;
           size_t jpg_len = 0;
-          if (frame2jpg(fb, 65, &jpg, &jpg_len) && jpg && jpg_len > 100 && jpg_len <= 32768) {
+          // #082 按 Wi-Fi RSSI 与过温状态自适应 JPEG 压缩质量，弱信号保流畅不丢帧
+          uint8_t jpg_q = 65;
+          if (g_thermalThrottle || (g_lastStaRssi < 0 && g_lastStaRssi < -75)) jpg_q = 32;
+          else if (g_lastStaRssi < 0 && g_lastStaRssi < -62) jpg_q = 45;
+          if (frame2jpg(fb, jpg_q, &jpg, &jpg_len) && jpg && jpg_len > 100 && jpg_len <= 32768) {
             uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
             g_udpFrameId = fid;
             constexpr size_t kChunk = 1280;
@@ -870,7 +935,7 @@ static void vision_task(void* arg) {
         esp_camera_fb_return(fb);
       }
     }
-    xTaskDelayUntil(&wake, pdMS_TO_TICKS(66));  // 15 Hz 高清彩色图传，流畅且不抢遥控空口
+    xTaskDelayUntil(&wake, pdMS_TO_TICKS(g_thermalThrottle ? 166 : 66));  // 正常 15 Hz / 过温 6 Hz 降频降温
   }
 }
 
@@ -956,8 +1021,28 @@ static int telemetry(char* b, size_t len, bool full) {
     int staRssi = 0;
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
+    else {
+      wifi_ap_record_t ap_rec = {};
+      if (esp_wifi_sta_get_ap_info(&ap_rec) == ESP_OK) staRssi = ap_rec.rssi;
+    }
+    g_lastStaRssi = staRssi;
+    // #071 四电机输出均衡度监测（百分比）
+    int mImbal = 0;
+    if (c.armed) {
+      int mmin = t.m[0], mmax = t.m[0], msum = 0;
+      for (int i = 0; i < 4; ++i) {
+        if (t.m[i] < mmin) mmin = t.m[i];
+        if (t.m[i] > mmax) mmax = t.m[i];
+        msum += t.m[i];
+      }
+      int mavg = msum / 4;
+      if (mavg > 50) mImbal = (mmax - mmin) * 100 / mavg;
+    }
+    // #089 栈高水位线监控（字节）
+    const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
+    const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.2-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.3-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
@@ -965,7 +1050,9 @@ static int telemetry(char* b, size_t len, bool full) {
                      "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,"
                      "\"tofEvents\":%lu,\"tofDup\":%lu,\"tofErr\":%lu,\"tofCounter\":%d,"
                      "\"rangeMm\":%d,\"tofPin\":%d,\"tofPll\":%u,"
-                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d,\"vin\":%d,\"staRssi\":%d,\"socPct\":%.0f,\"mapMode\":%u,\"rthDistM\":%.2f",
+                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d,\"vin\":%d,\"staRssi\":%d,"
+                     "\"socPct\":%.0f,\"mapMode\":%u,\"rthDistM\":%.2f,\"mapCovPct\":%u,\"mapObsCnt\":%u,"
+                     "\"thermal\":%d,\"mImbal\":%d,\"ctrlStk\":%lu,\"visStk\":%lu,\"hoverThr\":%.1f",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
                      (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
@@ -974,7 +1061,9 @@ static int telemetry(char* b, size_t len, bool full) {
                      (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
                      f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll, g_hw.baro_ok ? 1 : 0,
                      (double)g_baroTempC, (double)g_imuTempC, g_chargeMode ? 1 : 0, g_vinPlugged ? 1 : 0,
-                     staRssi, (double)soc_pct, (unsigned)ai_t.mapMode, (double)ai_t.rthDistM);
+                     staRssi, (double)soc_pct, (unsigned)ai_t.mapMode, (double)ai_t.rthDistM,
+                     (unsigned)ai_t.mapCovPct, (unsigned)ai_t.mapObsCnt, g_thermalThrottle ? 1 : 0,
+                     mImbal, ctrlStk, visStk, (double)g_ekf.saved_hover_thr_);
     if (k <= 0 || (size_t)(n + k) + 2 > len) return -1;
     n += k;
   }
@@ -983,7 +1072,7 @@ static int telemetry(char* b, size_t len, bool full) {
   return n;
 }
 static esp_err_t state_get_handler(httpd_req_t* req) {
-  char buf[1600];
+  char buf[1920];
   int n = telemetry(buf, sizeof(buf), true);
   if (n < 0) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "telemetry");
   httpd_resp_set_type(req, "application/json");
@@ -1277,11 +1366,85 @@ static esp_err_t reboot_post_handler(httpd_req_t* req) {
   return ESP_OK;
 }
 
+// #090 在线热调参数接口（GET/POST /api/params），支持 NVS 持久化，免重刷调参
+static void load_params_from_nvs() {
+  nvs_handle_t nh;
+  if (nvs_open("r7i_params", NVS_READONLY, &nh) != ESP_OK) return;
+  int32_t v = 0;
+  if (nvs_get_i32(nh, "hover_thr_x10", &v) == ESP_OK && v >= 2400 && v <= 5200) {
+    g_ekf.saved_hover_thr_ = v * 0.1f;
+    g_ekf.hover_thr_est_ = g_ekf.saved_hover_thr_;
+  }
+  if (nvs_get_i32(nh, "kp_pos_x100", &v) == ESP_OK && v >= 80 && v <= 400) g_ekf.kp_pos = v * 0.01f;
+  if (nvs_get_i32(nh, "kp_vel_d10", &v) == ESP_OK && v >= 60 && v <= 240)
+    g_ekf.kp_vel = (v * 0.1f) * (3.14159265f / 180.0f);
+  if (nvs_get_i32(nh, "kp_att_x10", &v) == ESP_OK && v >= 40 && v <= 140) {
+    g_ekf.kp_att = v * 0.1f;
+    g_ekf.kp_att_p = v * 0.1f + 0.2f;
+  }
+  if (nvs_get_i32(nh, "avoid_cm", &v) == ESP_OK && v >= 15 && v <= 80) g_paramAvoidM = v * 0.01f;
+  if (nvs_get_i32(nh, "cruise_cms", &v) == ESP_OK && v >= 12 && v <= 60) g_paramCruiseSpd = v * 0.01f;
+  nvs_close(nh);
+}
+
+static esp_err_t params_get_handler(httpd_req_t* req) {
+  char out[224];
+  snprintf(out, sizeof(out),
+           "{\"ok\":1,\"kp_pos\":%.2f,\"kp_vel_deg\":%.1f,\"kp_att\":%.1f,\"avoid_m\":%.2f,"
+           "\"cruise_spd\":%.2f,\"hover_thr\":%.1f}",
+           (double)g_ekf.kp_pos, (double)(g_ekf.kp_vel * 57.29578f), (double)g_ekf.kp_att,
+           (double)g_paramAvoidM, (double)g_paramCruiseSpd, (double)g_ekf.saved_hover_thr_);
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_sendstr(req, out);
+}
+
+static esp_err_t params_post_handler(httpd_req_t* req) {
+  if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "disarm first");
+  char q[160] = {}, v[24] = {};
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
+    int r = httpd_req_recv(req, q, sizeof(q) - 1);
+    if (r > 0) q[r] = '\0';
+  }
+  nvs_handle_t nh;
+  bool has_nvs = (nvs_open("r7i_params", NVS_READWRITE, &nh) == ESP_OK);
+  if (httpd_query_key_value(q, "kp_pos", v, sizeof(v)) == ESP_OK) {
+    float x = fmaxf(0.8f, fminf(4.0f, strtof(v, nullptr)));
+    g_ekf.kp_pos = x;
+    if (has_nvs) nvs_set_i32(nh, "kp_pos_x100", (int32_t)lrintf(x * 100.0f));
+  }
+  if (httpd_query_key_value(q, "kp_vel_deg", v, sizeof(v)) == ESP_OK) {
+    float x = fmaxf(6.0f, fminf(24.0f, strtof(v, nullptr)));
+    g_ekf.kp_vel = x * (3.14159265f / 180.0f);
+    if (has_nvs) nvs_set_i32(nh, "kp_vel_d10", (int32_t)lrintf(x * 10.0f));
+  }
+  if (httpd_query_key_value(q, "kp_att", v, sizeof(v)) == ESP_OK) {
+    float x = fmaxf(4.0f, fminf(14.0f, strtof(v, nullptr)));
+    g_ekf.kp_att = x;
+    g_ekf.kp_att_p = x + 0.2f;
+    if (has_nvs) nvs_set_i32(nh, "kp_att_x10", (int32_t)lrintf(x * 10.0f));
+  }
+  if (httpd_query_key_value(q, "avoid_m", v, sizeof(v)) == ESP_OK) {
+    float x = fmaxf(0.15f, fminf(0.80f, strtof(v, nullptr)));
+    g_paramAvoidM = x;
+    if (has_nvs) nvs_set_i32(nh, "avoid_cm", (int32_t)lrintf(x * 100.0f));
+  }
+  if (httpd_query_key_value(q, "cruise_spd", v, sizeof(v)) == ESP_OK) {
+    float x = fmaxf(0.12f, fminf(0.60f, strtof(v, nullptr)));
+    g_paramCruiseSpd = x;
+    if (has_nvs) nvs_set_i32(nh, "cruise_cms", (int32_t)lrintf(x * 100.0f));
+  }
+  if (has_nvs) {
+    nvs_commit(nh);
+    nvs_close(nh);
+  }
+  return params_get_handler(req);
+}
+
 static void start_http_server() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.core_id = 0;
   cfg.stack_size = 8192;
-  cfg.max_uri_handlers = 18;
+  cfg.max_uri_handlers = 22;
   cfg.max_open_sockets = 7;
   cfg.recv_wait_timeout = 3;
   cfg.send_wait_timeout = 3;
@@ -1303,6 +1466,8 @@ static void start_http_server() {
     httpd_uri_t u15 = {"/api/wifi", HTTP_POST, wifi_post_handler, nullptr};
     httpd_uri_t u16 = {"/api/charge", HTTP_POST, charge_post_handler, nullptr};
     httpd_uri_t u17 = {"/api/reboot", HTTP_POST, reboot_post_handler, nullptr};
+    httpd_uri_t u18 = {"/api/params", HTTP_GET, params_get_handler, nullptr};
+    httpd_uri_t u19 = {"/api/params", HTTP_POST, params_post_handler, nullptr};
     httpd_register_uri_handler(srv, &u0);
     httpd_register_uri_handler(srv, &u1);
     httpd_register_uri_handler(srv, &u2);
@@ -1318,6 +1483,8 @@ static void start_http_server() {
     httpd_register_uri_handler(srv, &u14);
     httpd_register_uri_handler(srv, &u15);
     httpd_register_uri_handler(srv, &u16);
+    httpd_register_uri_handler(srv, &u18);
+    httpd_register_uri_handler(srv, &u19);
   }
   // Dedicated port 81 raw video stream server on Core 0 (never blocks port 80 /api/state!)
   httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();
@@ -1469,6 +1636,7 @@ extern "C" void app_main(void) {
   init_camera_core0();  // Init OV2640 GDMA + I2C0 (pins 40/41) on Core 0
   g_hw.initRest();      // Init PMW3901 SPI3 + VL53L1X sharing I2C0 + ADC VBAT on Core 0
   g_ekf.reset();
+  load_params_from_nvs();
   g_bb = (BbSample*)heap_caps_calloc(BB_CAP, sizeof(BbSample), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   start_http_server();
 

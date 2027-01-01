@@ -57,6 +57,11 @@ const keys = new Set(),
     "惯导读取 · µs",
     "控制计算 · µs",
     "电机输出 · µs",
+    "电量 · %",
+    "电机均衡 · %",
+    "地图覆盖 · %",
+    "返航距 · m",
+    "栈余量 C/V",
   ];
 $("stats").innerHTML = stats
   .map((s, i) => "<div>" + s + '<strong id="v' + i + '">—</strong></div>')
@@ -875,8 +880,35 @@ function render() {
     d.imuReadUs,
     d.controllerUs,
     d.outputUs,
+    fmt(d.socPct, 0, "%"),
+    fmt(d.mImbal, 0, "%") + (d.thermal ? " · 过温降频" : ""),
+    fmt(d.mapCovPct, 0, "%") + " (" + (d.mapObsCnt ?? 0) + "障)",
+    fmt(d.rthDistM, 2, "m"),
+    (d.ctrlStk ?? "—") + " / " + (d.visStk ?? "—"),
   ];
   items.forEach((v, i) => text("v" + i, String(v ?? "—")));
+  // #095 + #096 更新 TinyJEPA 3 扇区净空雷达与 AI 模式按钮状态
+  const fmtRadar = (id, v) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = Number.isFinite(v) ? v.toFixed(2) + "m" : "—";
+    el.style.color = !Number.isFinite(v) ? "#93b4c7" : v < 0.35 ? "#ff6b6b" : v < 0.60 ? "#ffbd58" : "#78e4cf";
+  };
+  fmtRadar("radL", d.visDx);
+  fmtRadar("radC", d.visDy);
+  fmtRadar("radR", d.visConf);
+  const mapStage = ["探索", "A*返航", "回原点"][d.mapMode] || "待机";
+  text(
+    "aiMeta",
+    "电量 " + fmt(d.socPct, 0, "%") + " · " + mapStage + " · 覆盖 " + fmt(d.mapCovPct, 0, "%") +
+      (d.rthDistM > 0.05 ? " · 返 " + fmt(d.rthDistM, 1, "m") : "") +
+      (d.thermal ? " · 过温!" : ""),
+  );
+  for (const btn of all("#aiModes button")) {
+    const m = Number(btn.dataset.mode);
+    btn.classList.toggle("on", d.visMode === m);
+    btn.disabled = !ok || st.arm !== 0 || !!st.busy || !st.protoOk;
+  }
   $("download").disabled = !ok || st.arm !== 0 || !!st.busy;
   $("reset").disabled = $("scan").disabled = $("download").disabled || !st.protoOk || flow.active;
   if (!cam) drawHUD(d);
@@ -1021,10 +1053,41 @@ function drawPath(rows, d) {
   c.lineWidth = 2;
   c.stroke();
   if (good(d)) {
+    const cx = a + d.py * ratio,
+      cy = b - d.px * ratio;
+    // #095 叠加绘制 TinyJEPA 3 扇区净空探测射线（左/中/右）
+    if (Number.isFinite(d.visDx) && Number.isFinite(d.visDy) && Number.isFinite(d.visConf)) {
+      const yawRad = ((d.yaw || 0) - (originYaw || 0)) * (Math.PI / 180);
+      const rays = [
+        [-0.45, d.visDx],
+        [0.0, d.visDy],
+        [0.45, d.visConf],
+      ];
+      for (const [off, dm] of rays) {
+        const ang = yawRad + off;
+        const lenPx = Math.min(ext, Math.max(0.1, dm)) * ratio;
+        line(
+          c,
+          cx,
+          cy,
+          cx + Math.sin(ang) * lenPx,
+          cy - Math.cos(ang) * lenPx,
+          dm < 0.35 ? "#ff6b6b" : dm < 0.6 ? "#ffbd58" : "#78e4cf88",
+          2,
+        );
+      }
+    }
+    // 绘制 AI 当前目标点（绿色十字）
+    if (Number.isFinite(d.tx) && Number.isFinite(d.ty) && (Math.abs(d.tx) > 0.02 || Math.abs(d.ty) > 0.02)) {
+      const txp = a + d.ty * ratio,
+        typ = b - d.tx * ratio;
+      line(c, txp - 6, typ, txp + 6, typ, "#50fa7b", 1.8);
+      line(c, txp, typ - 6, txp, typ + 6, "#50fa7b", 1.8);
+    }
     c.fillStyle = "#ffc369";
     c.beginPath();
     c.save();
-    c.translate(a + d.py * ratio, b - d.px * ratio);
+    c.translate(cx, cy);
     if (tab !== "history" && Number.isFinite(d.yaw) && originYaw !== null) {
       c.rotate(((d.yaw - originYaw) * Math.PI) / 180);
       c.moveTo(0, -12);
@@ -1098,6 +1161,54 @@ function drawHeight(rows) {
     c.setLineDash([]);
   }
 }
+// #096 一键模式切换 + #099 网页一键无线 OTA + #101 地图 Click-to-Go
+for (const btn of all("#aiModes button")) {
+  btn.onclick = async () => {
+    try {
+      await request("/api/mode?m=" + btn.dataset.mode, true, 1500);
+      warn("已切换飞行模式 m=" + btn.dataset.mode, 2500);
+    } catch (e) {
+      warn("模式切换失败 · " + e.message, 3500);
+    }
+  };
+}
+if ($("otaFile")) {
+  $("otaFile").onchange = async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    if (!confirm("确认无线 OTA 刷入固件 " + f.name + " (" + Math.round(f.size / 1024) + " KB)？")) return;
+    warn("正在无线 OTA 写入，请勿断电...", 35000);
+    try {
+      const r = await fetch("/api/ota_upload", {
+        method: "POST",
+        headers: { "X-R7i": "1", "Content-Type": "application/octet-stream" },
+        body: f,
+        signal: AbortSignal.timeout(40000),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === 0) throw Error(d.err || "OTA 失败");
+      warn("OTA 成功（" + Math.round((d.bytes || f.size) / 1024) + " KB），飞控正在重启...", 8000);
+    } catch (err) {
+      warn("OTA 失败 · " + err.message, 6000);
+    }
+  };
+}
+$("xy").addEventListener("click", (e) => {
+  if (!flying() || st.visMode !== 3) return;
+  const rect = $("xy").getBoundingClientRect();
+  const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+  const ny = (0.5 - (e.clientY - rect.top) / rect.height) * 2;
+  const cmdR = Math.max(-1000, Math.min(1000, Math.round(nx * 400)));
+  const cmdP = Math.max(-1000, Math.min(1000, Math.round(ny * 400)));
+  const q = new URLSearchParams({
+    cid, seq: session, frame: ++frame, recovery: st.recoveryId || 0,
+    v: 0, h: 1, a: goal, r: cmdR, p: cmdP, y: 0,
+  });
+  request("/api/thr?" + q, true, 400)
+    .then(() => warn("Click-to-Go 已下发目标偏移 (" + (cmdP * 0.25).toFixed(0) + ", " + (cmdR * 0.25).toFixed(0) + ") cm", 2000))
+    .catch((err) => warn("Click-to-Go 失败 · " + err.message, 2500));
+});
 poll();
 flowPoll();
 setInterval(render, 85);

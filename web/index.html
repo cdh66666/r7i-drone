@@ -90,6 +90,23 @@
           </div>
           <button id="launch" disabled><span id="launchText">长按 1.2 秒悬停</span></button>
           <button id="land" disabled>降落 <kbd>L</kbd></button>
+          <div id="aiBar" style="margin:8px 0;padding:8px;border-radius:8px;background:#0e1822;border:1px solid #2b3f52;font-size:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <strong style="color:#78e4cf">TinyJEPA 机载 AI</strong>
+              <span id="aiMeta" style="color:#93b4c7">电量 —% · 覆盖 —%</span>
+            </div>
+            <div id="aiModes" style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-bottom:6px">
+              <button type="button" data-mode="0">纯悬停</button>
+              <button type="button" data-mode="3">定点</button>
+              <button type="button" data-mode="4">太极</button>
+              <button type="button" data-mode="5">AI探索</button>
+            </div>
+            <div id="radar" style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;text-align:center">
+              <div style="background:#162432;padding:3px;border-radius:4px">左 <b id="radL">—</b></div>
+              <div style="background:#162432;padding:3px;border-radius:4px">中 <b id="radC">—</b></div>
+              <div style="background:#162432;padding:3px;border-radius:4px">右 <b id="radR">—</b></div>
+            </div>
+          </div>
           <p id="check">正在检查飞控</p>
           <div id="radioHealth"></div>
           <a
@@ -158,7 +175,8 @@
         <div id="stats"></div>
         <div class="row actions">
           <button id="download">下载黑匣子 CSV</button><button id="reset">重置耗时统计</button
-          ><button id="scan">扫描并切换信道</button>
+          ><button id="scan">扫描并切换信道</button
+          ><label class="file" style="cursor:pointer">无线 OTA 升级<input id="otaFile" type="file" accept=".bin" hidden /></label>
         </div>
         <p id="feedback">实机飞行日志按架次保存。电机数值为指令，未测量实际转速。</p>
       </details>

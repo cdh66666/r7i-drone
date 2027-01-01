@@ -97,11 +97,12 @@ class CfEkfController {
     float a_dev = a_norm - 1.0f;
     float w_still = 1.0f / (1.0f + g_norm2 * 400.0f + a_dev * a_dev * 400.0f);
     const float w_air = clampf((s.pz - 0.03f) / 0.08f, 0.0f, 1.0f);
-    // v12: do not learn a slow commanded body rate as a gyro bias in flight.
+    // #023 静止/纯悬停在线微调偏航陀螺零偏，防止长距离探索 1 分钟后 2D 地图旋转歪斜
     float k_bias = 1.2f * w_still * dt * (1.0f - w_air);
     s.gx_bias += k_bias * (gx_rps - s.gx_bias);
     s.gy_bias += k_bias * (gy_rps - s.gy_bias);
-    s.gz_bias += k_bias * (gz_rps - s.gz_bias);
+    float k_gz_air = (w_air > 0.5f && fabsf(gz_rps - s.gz_bias) < 0.035f) ? (0.04f * dt) : 0.0f;
+    s.gz_bias += (k_bias + k_gz_air) * (gz_rps - s.gz_bias);
 
     // Complementary attitude + online slow gyro bias tracking
     float gx = gx_rps - s.gx_bias + trim_gx_;
@@ -295,13 +296,17 @@ class CfEkfController {
     const float previous_z = tof_prev_z_;
     float raw_vz = (z_meas - tof_prev_z_) / dt_s;
     tof_prev_z_ = z_meas;
-    // ToF 与 890Hz az 互补融合：ToF 提供无漂移绝对高度与缓慢速度/偏置修正，890Hz az 保持零滞后瞬态阻尼
-    tof_vz_ += elapsed / (0.045f + elapsed) * (clampf(raw_vz, -3.0f, 3.0f) - tof_vz_);
+    // #019 + #020 跨桌/跨椅地面台阶突变抑制：当 ToF 瞬间跳变 > 14cm 但 IMU 垂直加速度平稳时，
+    // 判定为下方出现桌子/箱子台阶而非机身掉高，平滑降权避免猛掉高或猛冲天花板！
     float err = z_meas - s.pz;
-    float huber = 1.0f / (1.0f + fabsf(err) / 0.25f);
+    const bool terrain_step = (s.pz > 0.20f) && (fabsf(err) > 0.14f) && (fabsf(raw_vz) > 1.8f);
+    if (!terrain_step) {
+      tof_vz_ += elapsed / (0.045f + elapsed) * (clampf(raw_vz, -3.0f, 3.0f) - tof_vz_);
+    }
+    float huber = terrain_step ? 0.08f : (1.0f / (1.0f + fabsf(err) / 0.25f));
     s.pz += elapsed / (0.045f + elapsed) * huber * err;
     s.vz += 0.35f * huber * (tof_vz_ - s.vz) + 1.8f * elapsed * huber * err;
-    az_bias_ = clampf(az_bias_ - 0.12f * elapsed * huber * err, -0.15f, 0.15f);
+    if (!terrain_step) az_bias_ = clampf(az_bias_ - 0.12f * elapsed * huber * err, -0.15f, 0.15f);
     // Touchdown must be observed across distinct fresh range exposures.
     // A single near-floor return held for many controller ticks is insufficient.
     if (land_closed_) {
@@ -359,7 +364,7 @@ class CfEkfController {
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
     cmd_vf_f_ = cmd_vr_f_ = 0.0f;
-    hover_thr_est_ = 430.0f;
+    hover_thr_est_ = saved_hover_thr_;
     takeoff_ramp_ = 0.0f;
     alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
     last_eff_thr_ = last_collective_ = 0.0f;
@@ -379,6 +384,7 @@ class CfEkfController {
   float flow_trust_ = 0.0f;
   float hold_x_ = 0.0f, hold_y_ = 0.0f;
   float hover_thr_est_ = 430.0f;
+  float saved_hover_thr_ = 430.0f;  // #059 NVS 持久化学习悬停油门基准
   float takeoff_ramp_ = 0.0f;
   float pad_frac_ = 0.0f;
   float pad_level_ = 0.0f;
@@ -460,7 +466,10 @@ class CfEkfController {
         constexpr float braking_accel = 1.0f;  // m/s^2, reference scheduling only
         const float brake_time = land_entry_climb_ / braking_accel;
         const float descent_s = fmaxf(0.0f, land_t_ - brake_time);
-        alt_ref_m_ = fmaxf(0.0f, land_start_z_ - descent_rate_ * descent_s);
+        // #061 降落最后 12cm 软着陆缓冲（Flare Cushion）：降低贴地速度减少反弹与侧滑
+        const float flare = (s.pz < 0.12f && alt_ref_m_ > 0.01f) ? 0.55f : 1.0f;
+        alt_ref_m_ = fmaxf(0.0f, alt_ref_m_ - descent_rate_ * flare * dt);
+        if (descent_s <= 0.0f) alt_ref_m_ = land_start_z_;
         const float err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.0f);
         // 参考高度归零后若受地面效应气垫托浮在 9.5 cm 内，果断加速减推压穿气垫贴地，根治快落地时浮空侧飘
         const bool in_cushion = (alt_ref_m_ <= 0.005f && s.pz <= 0.095f);
@@ -540,7 +549,10 @@ class CfEkfController {
         takeoff_ramp_ = 1.0f;
         hover_thr_est_ = clampf(last_eff_thr_ - alt_pd, 260.0f, 680.0f);
       }
-      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (3.2f * full_bat_boost), 0.0f, 1.0f);
+      // #060 倾斜地面起飞自适应保护：若起飞瞬间机身歪斜 > 3.5°，短暂放缓爬坡先拉平再离地
+      const float tilt_now = fmaxf(fabsf(s.roll), fabsf(s.pitch));
+      const float level_scale = (pad_frac_ > 0.5f && tilt_now > 0.06f) ? 0.55f : 1.0f;
+      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (3.2f * full_bat_boost * level_scale), 0.0f, 1.0f);
       // Leave the pad search once per launch. Never reapply the higher
       // search rate because of a low reading during an established hover.
       const float rise = clampf((s.pz - pad_level_ - 0.004f) / 0.03f, 0.0f, 1.0f);
@@ -702,18 +714,27 @@ class CfEkfController {
       const float kp_v_eff = kp_vel + traj_blend_ * (15.5f * 0.01745329f - kp_vel);
       float sp_vx = clampf(clampf(kp_p_eff * air * ex_raw, -0.85f, 0.85f) + 1.05f * ff_vx * air + cmd_vx, -0.95f, 0.95f);
       float sp_vy = clampf(clampf(kp_p_eff * air * ey_raw, -0.85f, 0.85f) + 1.05f * ff_vy * air + cmd_vy, -0.95f, 0.95f);
-      float evx = sp_vx - s.vx;
-      float evy = sp_vy - s.vy;
+      // #007 轻度 10ms 速度反馈低通（降低运动微抖且不引发马桶圈）+ #010 外环积分抗饱和
+      const float a_vf = dt / (0.010f + dt);
+      vx_f_ += a_vf * (s.vx - vx_f_);
+      vy_f_ += a_vf * (s.vy - vy_f_);
+      float evx = sp_vx - vx_f_;
+      float evy = sp_vy - vy_f_;
       float w_i = auth * w_pos * air;
-      ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
-      ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
+      const float maxTilt = .060f + .100f * air;
+      const bool sat_x = fabsf(kp_v_eff * evx + ivx_) > maxTilt;
+      const bool sat_y = fabsf(kp_v_eff * evy + ivy_) > maxTilt;
+      if (!sat_x || (evx * ivx_ < 0.0f)) {
+        ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
+      }
+      if (!sat_y || (evy * ivy_ < 0.0f)) {
+        ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
+      }
       // 无相位滞后零马桶圈：直接速度比例 + 积分 + 纯净轨迹加速度前馈
       const float tilt_x = kp_v_eff * evx + ivx_ + 1.05f * (ff_ax / G) * air;
       const float tilt_y = kp_v_eff * evy + ivy_ + 1.05f * (ff_ay / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
-      // V4.9-rock 离地 3-8cm 立即释放充足速度阻尼倾角(3.5°->9.2°)，彻底杜绝地效区侧漂与 16cm 解锁回扯
-      const float maxTilt = .060f + .100f * air;
       pos_p = clampf((-forward + s.dob_p) * w_pos, -maxTilt, maxTilt);
       pos_r = clampf((right + s.dob_r) * w_pos, -maxTilt, maxTilt);
     } else {
@@ -782,12 +803,15 @@ class CfEkfController {
     prev_gx_ = gr_f;
     prev_gy_ = gp_f;
 
-    // #003 电压自适应内环增益调度：低压时按 rate_vcomp_ 平滑补偿速率 P/D，不发软不发抖
+    // #003 电压自适应内环增益调度 + #008 Roll/Pitch 非对称 D 项阻尼（匹配高重心 21700 Ixx << Iyy）
     const float kp_r_v = kp_rate * rate_vcomp_;
-    const float kd_r_v = kd_rate * rate_vcomp_;
+    const float kd_r_v = kd_rate * rate_vcomp_ * 1.04f;
+    const float kd_p_v = kd_rate * rate_vcomp_ * 0.94f;
     float uR = (kp_r_v * er * 57.2958f + ir_ - kd_r_v * dr * 57.2958f) * auth;
-    float uP = (kp_r_v * ep * 57.2958f + ip_ - kd_r_v * dp * 57.2958f) * auth;
-    const float a_lag = dt / (0.032f + dt);
+    float uP = (kp_r_v * ep * 57.2958f + ip_ - kd_p_v * dp * 57.2958f) * auth;
+    // #013 Smith 预估器电机滞后随电压自适应（低压响应略慢）
+    const float smith_tau = clampf(0.030f + 0.012f * (vbat_comp_ - 1.0f), 0.024f, 0.044f);
+    const float a_lag = dt / (smith_tau + dt);
     uR_lag_ += a_lag * (uR - uR_lag_);
     uP_lag_ += a_lag * (uP - uP_lag_);
     last_uR_ = uR;
@@ -804,14 +828,22 @@ class CfEkfController {
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
     float yaw_rate_cmd = cmd_yaw_rps;
     if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(3.0f * yaw_err, -1.8f, 1.8f);
-    // 偏航速率跟踪（1.6，限幅 ±115 pm）：既保持跟手转向与机头死锁，又消除阶跃反扭矩对横滚/俯仰的耦合抖动
+    // #005 偏航-横滚/俯仰反扭矩解耦 + #006 AirMode 饱和优先级（姿态优先，先压偏航余量防低电翻机！）
+    const float att_dem = fabsf(uR) + fabsf(uP);
+    const float yaw_cap = clampf(115.0f - 0.35f * fmaxf(0.0f, att_dem - 80.0f), 35.0f, 115.0f);
     float uY =
-        clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -115.0f, 115.0f);
+        clampf(1.6f * (yaw_rate_cmd - yawRight(gz_rps - s.gz_bias)) * 57.2958f * auth, -yaw_cap, yaw_cap);
 
     // #012 前倾推力余弦补偿：加速前飞倾斜时不掉高
     const float tilt_cos = fmaxf(0.85f, cosf(s.roll) * cosf(s.pitch));
     float thr = (eff_thr_pm / tilt_cos) * vbat_comp_;
     if (!isfinite(thr) || !isfinite(uR) || !isfinite(uP) || !isfinite(uY)) return true;
+    // #006 AirMode：若叠加偏航后任一电机将超 980 或低于 40，优先缩放 uY 保姿态稳定！
+    const float headroom = fminf(980.0f - thr, thr - 40.0f);
+    if (!land_active_ && headroom > 20.0f && (att_dem + fabsf(uY)) > headroom) {
+      float avail_y = fmaxf(0.0f, headroom - att_dem);
+      if (fabsf(uY) > avail_y) uY = (uY > 0.0f ? avail_y : -avail_y);
+    }
     // Mathematically solved from Flight 1 (M1>>M4 => -R,-P) & Flight 2 (M2>>M3 => -R,+P):
     // The right-positive diagonal matches the archived v12 mixer. Reversing
     // feedback and allocation together preserves zero-command yaw damping.
@@ -879,4 +911,5 @@ class CfEkfController {
   float rate_vcomp_ = 1.0f;
   float traj_blend_ = 0.0f;
   float sp_roll_slew_ = 0.0f, sp_pitch_slew_ = 0.0f;
+  float vx_f_ = 0.0f, vy_f_ = 0.0f;
 };

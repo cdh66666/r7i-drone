@@ -65,6 +65,13 @@ SLOW = (
     "socPct",
     "mapMode",
     "rthDistM",
+    "mapCovPct",
+    "mapObsCnt",
+    "thermal",
+    "mImbal",
+    "ctrlStk",
+    "visStk",
+    "hoverThr",
 )
 LOG_KEYS = (
     "unix_ms event boot ms seq arm hov thr eff cmdHover cmdThr cmdAltCm cmdRoll "
@@ -893,9 +900,13 @@ class Station:
                     raise Rejected("功率无效", 400)
                 path += "?q=" + q["q"]
             elif path == "/api/mode":
-                if q.get("m") not in {"0", "1", "2"}:
+                if q.get("m") not in {"0", "1", "2", "3", "4", "5"}:
                     raise Rejected("模式无效", 400)
                 path += "?m=" + q["m"]
+            elif path == "/api/params":
+                qs = urllib.parse.urlencode(q)
+                if qs:
+                    path += "?" + qs
             if not self.transport.post(path, timeout=1.2):
                 raise Rejected("机端未确认", 504)
             return {"ok": 1}
@@ -918,9 +929,14 @@ class DroneHTTP:
         with self.opener.open(f"http://{DRONE_IP}{path}", timeout=timeout) as response:
             return response.read()
 
-    def post(self, path, timeout):
+    def post(self, path, timeout, data=b"", headers=None):
         try:
-            with self.opener.open(f"http://{DRONE_IP}{path}", data=b"", timeout=timeout) as response:
+            req = urllib.request.Request(
+                f"http://{DRONE_IP}{path}", data=data, headers=headers or {}, method="POST"
+            )
+            with self.opener.open(req, timeout=timeout) as response:
+                if path == "/api/ota":
+                    return response.status == 200
                 return response.status == 200 and json.load(response).get("ok") == 1
         except (OSError, HTTPException, ValueError, AttributeError):
             return False
@@ -1367,6 +1383,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.station.flow_status())
         if path == "/mjpeg":
             return self.mjpeg()
+        if path == "/api/params":
+            try:
+                return self.json(200, json.loads(self.station.transport.get("/api/params", timeout=1.5)))
+            except Exception as e:
+                raise Rejected(f"读取参数失败: {e}", 504) from e
         if path == "/api/bb":
             with self.station.cv:
                 if self.station.controller or not confirmed_idle(self.station.sample_view()):
@@ -1404,8 +1425,32 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path in ("/flow/start", "/flow/end"):
             return s.flow_action(path == "/flow/start")
-        if path in ("/api/mode", "/api/txpwr", "/api/resetstats", "/api/scan"):
+        if path in ("/api/mode", "/api/txpwr", "/api/resetstats", "/api/scan", "/api/params"):
             return s.service(path, q)
+        if path == "/api/ota_upload":
+            # #099 网页一键无线 OTA 固件升级代理（仅锁定且未记录时放行）
+            with s.cv:
+                if s.flow_block() or s.recording:
+                    raise Rejected("请先锁定并确认电机归零后再执行 OTA 升级")
+                s.maintenance = True
+                s.token = secrets.token_hex(16)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1024 or length > 2 * 1024 * 1024:
+                    raise Rejected("固件大小异常（需 1KB ~ 2MB）", 400)
+                fw = self.rfile.read(length)
+                ok = s.transport.post(
+                    "/api/ota",
+                    timeout=35.0,
+                    data=fw,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                if not ok:
+                    raise Rejected("机端 OTA 写入未确认", 504)
+                return {"ok": 1, "bytes": len(fw), "msg": "OTA 写入成功，飞控正在重启"}
+            finally:
+                with s.cv:
+                    s.maintenance = False
         raise Rejected("没有此操作", 404)
 
     def dispatch(self):
@@ -1443,14 +1488,35 @@ def make_server(port, station):
     return server
 
 
+def discover_drone_ip():
+    """#080 优先自动探测局域网直连 IP（SCF-IoT-2G），回退默认 AP 192.168.4.1。"""
+    candidates = [DRONE_IP]
+    for ip in ("192.168.10.21", "192.168.4.1"):
+        if ip not in candidates:
+            candidates.append(ip)
+    for ip in candidates:
+        try:
+            with urllib.request.urlopen(f"http://{ip}/api/state", timeout=0.6) as r:
+                if r.status == 200:
+                    return ip
+        except Exception:
+            pass
+    return DRONE_IP
+
+
 def start_when_connected(station):
     # Serve the local UI while the aircraft is powered off. Do not switch
     # Wi-Fi, flash anything, or create a motion lease on connection.
+    global DRONE_IP
     import subprocess
     from air_link import AirLink
 
-    target = AirLink(DRONE_IP)
     while True:
+        found = discover_drone_ip()
+        if found != DRONE_IP:
+            DRONE_IP = found
+            Radio.peer = (DRONE_IP, 14551)
+        target = AirLink(DRONE_IP)
         try:
             if target.check():
                 break
