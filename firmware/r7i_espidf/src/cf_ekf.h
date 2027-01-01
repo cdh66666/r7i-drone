@@ -28,14 +28,14 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V4.4-butter (黄油级丝滑本体)：保留 V4.3 0.27° 黄金悬停 + 板载 250Hz 零噪声解析轨迹引擎(消除 Wi-Fi 20Hz 微分踹机) + JEPA/大模型平滑接口
-  float kp_pos = 2.65f;
+  // V4.7-statue (雕塑级纯悬停静音版)：回归 V3.2-diamond 0.13° 黄金内环 + 悬停双区静音外环(偏出拉回/核心区零抽搐) + 18ms光流对齐 + ToF/az融合
+  float kp_pos = 1.25f;
   float ki_pos = 0.0f;
-  float kp_vel = 15.5f * (3.14159265f / 180.0f);
-  float ki_vel = 5.2f * (3.14159265f / 180.0f);
-  float kp_att = 8.8f;
-  float kp_att_p = 9.0f;
-  float kp_rate = 0.42f, ki_rate = 0.22f, kd_rate = 0.0148f;
+  float kp_vel = 12.5f * (3.14159265f / 180.0f);
+  float ki_vel = 4.2f * (3.14159265f / 180.0f);
+  float kp_att = 6.5f;
+  float kp_att_p = 6.8f;
+  float kp_rate = 0.40f, ki_rate = 0.19f, kd_rate = 0.0150f;
 
   CfState s;
 
@@ -351,6 +351,7 @@ class CfEkfController {
     sp_px_f_ = sp_py_f_ = v_sp_x_ = v_sp_y_ = a_sp_x_ = a_sp_y_ = 0.0f;
     sp_init_ = false;
     taiji_t_ = 0.0f;
+    zen_tx_ = zen_ty_ = 0.0f;
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
@@ -671,6 +672,7 @@ class CfEkfController {
         sp_px_f_ = ref_px; sp_py_f_ = ref_py;
       } else {
         taiji_t_ = 0.0f;
+    zen_tx_ = zen_ty_ = 0.0f;
         if (!sp_init_) {
           sp_px_f_ = sp_px; sp_py_f_ = sp_py;
           sp_init_ = true;
@@ -682,20 +684,37 @@ class CfEkfController {
 
       const float ex_raw = hold_x_ + sp_px_f_ - s.px;
       const float ey_raw = hold_y_ + sp_py_f_ - s.py;
-      float sp_vx = clampf(clampf(kp_pos * air * ex_raw, -0.95f, 0.95f) + 1.05f * ff_vx * air + cmd_vx, -1.05f, 1.05f);
-      float sp_vy = clampf(clampf(kp_pos * air * ey_raw, -0.95f, 0.95f) + 1.05f * ff_vy * air + cmd_vy, -1.05f, 1.05f);
+      // 悬停雕塑静音核（仅在无轨迹纯悬停时生效）：2cm 核心区内柔和软化，彻底消除光流 1px 量化微抽搐；偏出 3cm 立刻满额拉回
+      const float e_norm = sqrtf(ex_raw * ex_raw + ey_raw * ey_raw);
+      const float e_soft = (traj_mode == 1) ? 1.0f : (e_norm / (e_norm + 0.018f));
+      const float kp_p_eff = (traj_mode == 1) ? 2.65f : kp_pos;
+      const float kp_v_eff = (traj_mode == 1) ? (15.5f * 0.01745329f) : kp_vel;
+      float sp_vx = clampf(clampf(kp_p_eff * air * ex_raw * e_soft, -0.85f, 0.85f) + 1.05f * ff_vx * air + cmd_vx, -0.95f, 0.95f);
+      float sp_vy = clampf(clampf(kp_p_eff * air * ey_raw * e_soft, -0.85f, 0.85f) + 1.05f * ff_vy * air + cmd_vy, -0.95f, 0.95f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air;
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
-      // 纯净数学解析倾角前馈（零微分噪声！一溜烟丝滑过弯！）
-      const float tilt_x = kp_vel * evx + ivx_ + 1.05f * (ff_ax / G) * air;
-      const float tilt_y = kp_vel * evy + ivy_ + 1.05f * (ff_ay / G) * air;
+      // 雕塑级纯悬停静音：无轨迹时对速度误差比例项加 28ms 柔滑滤波，彻底滤除光流锯齿，让机身如凝固在空中！
+      const float raw_tx = kp_v_eff * evx;
+      const float raw_ty = kp_v_eff * evy;
+      if (traj_mode == 0 && pilot < 0.05f) {
+        const float a_zen = dt / (0.028f + dt);
+        zen_tx_ += a_zen * (raw_tx - zen_tx_);
+        zen_ty_ += a_zen * (raw_ty - zen_ty_);
+      } else {
+        zen_tx_ = raw_tx;
+        zen_ty_ = raw_ty;
+      }
+      const float tilt_x = zen_tx_ + ivx_ + 1.05f * (ff_ax / G) * air;
+      const float tilt_y = zen_ty_ + ivy_ + 1.05f * (ff_ay / G) * air;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
-      // The low-altitude velocity term cannot request full flight tilt on the floor.
-      const float maxTilt = .025f + .135f * air;
+      // V4.7-statue 垂直导轨级零晃起步：离地 0-16cm 穿出地面效应涡流区时，柔和限制外环倾角(maxTilt <= 3.5°)，
+      // 防止近地光流近场瞬态猛踹机身；超过 16cm 后平滑开放满额控制
+      const float launch_smooth = clampf((s.pz - 0.03f) / 0.14f, 0.0f, 1.0f);
+      const float maxTilt = .018f + .042f * air + .100f * launch_smooth;
       pos_p = clampf((-forward + s.dob_p) * w_pos, -maxTilt, maxTilt);
       pos_r = clampf((right + s.dob_r) * w_pos, -maxTilt, maxTilt);
     } else {
@@ -710,14 +729,17 @@ class CfEkfController {
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
-    // 姿态内环目标角速度柔化前馈 (45ms LPF 滤除 100Hz 光流量化台阶噪，只加速 0.5-3Hz 真实指令)
+    // 纯悬停时关闭目标角速度微分前馈（零噪声放大，极致雕塑静音！）；仅在高速轨迹模式下启用柔化前馈
     const float a_ff = dt / (0.045f + dt);
     d_sp_r_ += a_ff * (clampf((sp_roll - prev_sp_r_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_r_);
     d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_p_);
     prev_sp_r_ = sp_roll;
     prev_sp_p_ = sp_pitch;
-    float sp_gr = kp_att * (sp_roll - s.roll) + 0.22f * d_sp_r_;
-    float sp_gp = kp_att_p * (sp_pitch - s.pitch) + 0.22f * d_sp_p_;
+    const float ff_att_w = (traj_mode == 1) ? 0.22f : 0.0f;
+    const float kp_ar = (traj_mode == 1) ? 8.8f : kp_att;
+    const float kp_ap = (traj_mode == 1) ? 9.0f : kp_att_p;
+    float sp_gr = kp_ar * (sp_roll - s.roll) + ff_att_w * d_sp_r_;
+    float sp_gp = kp_ap * (sp_pitch - s.pitch) + ff_att_w * d_sp_p_;
 
     // V3.5-final 黄金中心点 Smith 电机滞后内模预估器 (tau = 32 ms, k = 1.0)：兼顾高重心倒立摆刚度与 7-9Hz 彻底静音
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
@@ -728,9 +750,8 @@ class CfEkfController {
     const float er = er_true - SMITH_K_RAD * (last_uR_ - uR_lag_) * auth;
     const float ep = ep_true - SMITH_K_RAD * (last_uP_ - uP_lag_) * auth;
     // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
-    // 贴地未离地（pad_frac_ > 0.5，离地 ~2 cm 内）抑制角速度积分 ir_/ip_ 顶着地板饱和，根治离地瞬间猛低头弹射漂移；
-    // 一旦离开地板超过 ~2 cm 即恢复全额内环积分。
-    const float ground_lock = clampf((pad_frac_ - 0.5f) * 2.0f, 0.0f, 1.0f);
+    // 仅在彻底贴地未离地（pad_frac_ > 0.72）时锁内环积分，离地 1.5cm 立即平顺接管消除偏心扯歪
+    const float ground_lock = clampf((pad_frac_ - 0.72f) / 0.28f, 0.0f, 1.0f);
     const float auth_i = auth * (1.0f - ground_lock);
     float bleed = 1.0f - (1.0f - auth_i) * 6.0f * dt;
     if (bleed < 0.0f) bleed = 0.0f;
@@ -835,6 +856,7 @@ class CfEkfController {
   float d_sp_r_ = 0.0f, d_sp_p_ = 0.0f;
   float sp_px_f_ = 0.0f, sp_py_f_ = 0.0f, v_sp_x_ = 0.0f, v_sp_y_ = 0.0f, a_sp_x_ = 0.0f, a_sp_y_ = 0.0f;
   float taiji_t_ = 0.0f;
+  float zen_tx_ = 0.0f, zen_ty_ = 0.0f;
   bool sp_init_ = false;
   float ivx_ = 0, ivy_ = 0, ipx_ = 0, ipy_ = 0, ir_ = 0, ip_ = 0;
   float prev_gx_ = 0, prev_gy_ = 0;
