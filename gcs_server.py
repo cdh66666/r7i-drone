@@ -1208,6 +1208,39 @@ def video_loop(station):
                     pass
 
 
+def read_wlan2_signal(alias="WLAN 2"):
+    import subprocess
+    info = {"adapter": alias, "ssid": "", "signalPct": None, "rssiDbm": None, "channel": None, "rxMbps": None}
+    if os.name != "nt":
+        return info
+    try:
+        out = subprocess.check_output(
+            ["netsh.exe", "wlan", "show", "interfaces"],
+            timeout=2,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stderr=subprocess.DEVNULL,
+        ).decode("ascii", errors="replace")
+        m = re.search(r"(?mi)^[^:\r\n]+:[ \t]*" + re.escape(alias) + r"[ \t]*\r?$", out)
+        if not m:
+            return info
+        block = re.split(r"\r?\n[ \t]*\r?\n", out[m.end() :].lstrip("\r\n"), maxsplit=1)[0]
+        for key, pat, cast in [
+            ("ssid", r"(?mi)^\s*SSID\s*:\s*(.*?)\s*$", str),
+            ("signalPct", r"(?mi)^\s*Signal\s*:\s*(\d+)\s*%", int),
+            ("rssiDbm", r"(?mi)^\s*Rssi\s*:\s*(-?\d+)", int),
+            ("channel", r"(?mi)^\s*Channel\s*:\s*(\d+)", int),
+            ("rxMbps", r"(?mi)^\s*Receive rate \(Mbps\)\s*:\s*([0-9.]+)", float),
+        ]:
+            hit = re.search(pat, block)
+            if hit:
+                info[key] = cast(hit.group(1))
+        if info["rssiDbm"] is None and info["signalPct"] is not None:
+            info["rssiDbm"] = round(info["signalPct"] / 2.0 - 100.0)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return info
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -1285,6 +1318,18 @@ class Handler(BaseHTTPRequestHandler):
     def get(self, path, q):
         if path == "/api/state":
             return self.json(200, self.station.snapshot(q.get("cid")))
+        if path == "/api/rssi":
+            snap = self.station.snapshot()
+            sig = read_wlan2_signal(os.environ.get("R7I_ADAPTER", "WLAN 2"))
+            sig.update({
+                "online": snap.get("online", False),
+                "udpAgeMs": snap.get("udpAgeMs"),
+                "droppedUdp": snap.get("droppedUdp"),
+                "txPwr": snap.get("txPwr"),
+                "linkState": snap.get("linkState"),
+                "ver": snap.get("ver"),
+            })
+            return self.json(200, sig)
         if path == "/flow":
             return self.json(200, self.station.flow_status())
         if path == "/mjpeg":

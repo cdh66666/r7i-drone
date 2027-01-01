@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>R7i 实时天线信号仪</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: #0d131a; color: #e8eef5; display: flex; flex-direction: column; align-items: center; padding: 24px; }
+  .card { width: min(760px, 95vw); background: #141d27; border: 1px solid #243344; border-radius: 16px; padding: 24px; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
+  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  .title { font-size: 20px; font-weight: 700; }
+  .badge { font-size: 13px; padding: 4px 10px; border-radius: 999px; background: #1f2d3d; color: #9fb4cc; }
+  .big-row { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 16px; align-items: center; margin: 12px 0 20px; }
+  .big { font-size: 76px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .good { color: #3ddc97; }
+  .mid { color: #f6c945; }
+  .bad { color: #ff5c6c; }
+  .sub { font-size: 15px; color: #9fb4cc; margin-top: 6px; }
+  .box { background: #0f1720; border: 1px solid #202e3e; border-radius: 12px; padding: 14px; }
+  .box .k { font-size: 12px; color: #8399b0; }
+  .box .v { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  canvas { width: 100%; height: 210px; background: #0a1017; border-radius: 12px; border: 1px solid #1d2b3a; display: block; }
+  .tips { margin-top: 16px; font-size: 14px; line-height: 1.7; color: #b7c8da; background: #0f1720; border-left: 4px solid #3ddc97; padding: 12px 16px; border-radius: 8px; }
+  .btns { display: flex; gap: 10px; }
+  button { background: #213245; color: #e8eef5; border: 1px solid #334b66; border-radius: 8px; padding: 7px 14px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #2c435c; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="top">
+    <div>
+      <div class="title">R7i 实时天线信号仪（WLAN 2）</div>
+      <div class="sub" id="meta">正在采样...</div>
+    </div>
+    <div class="btns">
+      <button id="resetPeak">清零峰值</button>
+      <button onclick="location.href='/'">返回飞行台</button>
+    </div>
+  </div>
+  <div class="big-row">
+    <div>
+      <div class="big bad" id="pct">--%</div>
+      <div class="sub" id="dbm">估算 RSSI：-- dBm</div>
+    </div>
+    <div class="box">
+      <div class="k">本轮最高信号峰值</div>
+      <div class="v good" id="peak">--%</div>
+    </div>
+    <div class="box">
+      <div class="k">UDP 延迟 / 近期丢包</div>
+      <div class="v" id="udp">-- ms</div>
+    </div>
+  </div>
+  <canvas id="chart" width="720" height="210"></canvas>
+  <div class="tips">
+    <b>找黄金天线位口诀：</b><br>
+    1. <b>绝对不要贴在 21700 电池金属钢壳上</b>（金属会把 2.4GHz 天线短路吃掉 15–20 dB）；<br>
+    2. 把 FPC 贴片撕下来，试着贴在 <b>白色塑料电池支架外侧</b>、<b>机身底部塑料臂侧面</b> 或 <b>远离电池壳 ≥15 mm 悬空/塑料面</b>；<br>
+    3. 边挪边看上方大字：目标冲上 <b style="color:#3ddc97">75%–99%（绿色）</b> 且 UDP 延迟稳在 <b>&lt; 25 ms</b>、丢包归零。
+  </div>
+</div>
+<script>
+const hist = [];
+let peak = 0, lastDrop = null;
+const cv = document.getElementById("chart"), ctx = cv.getContext("2d");
+document.getElementById("resetPeak").onclick = () => { peak = 0; hist.length = 0; document.getElementById("peak").textContent = "--%"; };
+
+function draw() {
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  for (const lvl of [25, 50, 75]) {
+    const y = h - (lvl / 100) * (h - 20) - 10;
+    ctx.strokeStyle = lvl === 75 ? "rgba(61,220,151,.3)" : "rgba(159,180,204,.15)";
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    ctx.fillStyle = "#6d849c"; ctx.font = "11px sans-serif"; ctx.fillText(lvl + "%", 6, y - 3);
+  }
+  if (hist.length < 2) return;
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#3ddc97";
+  ctx.beginPath();
+  hist.forEach((v, i) => {
+    const x = (i / 119) * w;
+    const y = h - (Math.max(0, Math.min(100, v)) / 100) * (h - 20) - 10;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/rssi", { cache: "no-store" });
+    const d = await r.json();
+    const p = d.signalPct;
+    const el = document.getElementById("pct");
+    if (p != null) {
+      el.textContent = p + "%";
+      el.className = "big " + (p >= 75 ? "good" : p >= 50 ? "mid" : "bad");
+      if (p > peak) { peak = p; document.getElementById("peak").textContent = peak + "%"; }
+      hist.push(p); if (hist.length > 120) hist.shift();
+      draw();
+    } else {
+      el.textContent = "离线"; el.className = "big bad";
+    }
+    document.getElementById("dbm").textContent = `估算 RSSI：${d.rssiDbm ?? "--"} dBm · 信道 ${d.channel ?? "--"} · ${d.rxMbps ?? "--"} Mbps`;
+    const dropDelta = (lastDrop != null && d.droppedUdp != null) ? Math.max(0, d.droppedUdp - lastDrop) : 0;
+    lastDrop = d.droppedUdp;
+    document.getElementById("udp").textContent = `${d.udpAgeMs ?? "--"} ms / +${dropDelta}`;
+    document.getElementById("meta").textContent = `${d.ssid || "未连接"} · ${d.ver || "--"} · 发射功率 ${d.txPwr ? (d.txPwr/4).toFixed(1) + " dBm" : "--"} · ${d.linkState || "--"}`;
+  } catch (e) {}
+  setTimeout(tick, 400);
+}
+tick();
+</script>
+</body>
+</html>
