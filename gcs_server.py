@@ -694,7 +694,7 @@ class Station:
             v, r, p, h, y, a = command
             if (
                 not 0 <= v <= 750
-                or max(abs(r), abs(p)) > 150
+                or max(abs(r), abs(p)) > 1000
                 or abs(y) > 800
                 or h not in (0, 1, 2)
                 or not 15 <= a <= 150

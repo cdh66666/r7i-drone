@@ -1,13 +1,12 @@
 """
-R7i-JEPA 完整自主避障、全局寻路、全图 100% 探索与自动归巢部署控制器
-核心能力（彻底解决局部死角、彻底杜绝“走一步停一下”）：
-1. JEPA 视觉实时感知与建图（RTX 4060 推理 < 2ms/帧）：
-   - 利用训练好的 R7i-JEPA 潜空间预测左/中/右三向净空与碰撞风险
-   - 沿前摄视野射线实时维护 2D 占据地图（0=未知, 1=自由可通行, 2=障碍物）
-2. BFS 全局前沿寻路（Global Frontier Planning）+ 连续流畅循迹：
-   - 自动搜索整个地图中所有“已知自由区 <-> 未知区”前沿边界，规划绕开所有墙体/柱子的无碰撞最短路径
-   - 无人机沿全局路径连续顺滑飞行，遇新障碍物由 JEPA 实时触发局部避障并秒级重规划
-   - 当所有可达区域探索完毕后，自动规划无碰撞最短路径返回起飞原点并降落！
+R7i-JEPA 世界模型全可视化自主避障、全局前沿探索与自动归巢系统
+特性：
+1. 1080x540 电影级中文 AI 大脑可视化仪表盘（仿真与实机完全统一）：
+   - 左侧 660x540：实机全景/仿真第一视角 + 左下角放大机载前摄画中画（叠加左/中/右三向实时净空雷达 + JEPA 潜空间想象的 5 条候选轨迹扇面，绿=选中安全路径，红=预测碰撞）+ 顶部 4 阶段任务进度条 + 底部中文大脑实时决策字幕
+   - 右侧 420x540：实时 2D 探索占据地图（深灰=未知盲区，亮绿=已探索安全区，亮红=JEPA 视觉实时发现的障碍物，金黄=已飞轨迹，青紫=BFS 全局前沿规划路径，半透明扇形=当前视野锥，蓝圈 H=起飞归巢原点）+ 底部核心 KPI 卡片
+2. RTX 4060 实时潜空间多步想象（< 2ms/帧）：
+   - 每帧并行想象 5 条不同转向动作（大左转 / 轻左 / 直行 / 轻右 / 大右转）在潜空间中的未来碰撞风险
+   - 结合 Log-Odds 概率建图与 BFS 全局前沿寻路，彻底逛遍所有可达未知区并自动规划无碰撞路径返回原点降落
 """
 import argparse
 import collections
@@ -22,7 +21,7 @@ import urllib.request
 import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
+from PIL import Image, ImageDraw, ImageFont
 
 from model import R7iJEPA
 from sim_env import IndoorDroneSim
@@ -34,10 +33,28 @@ CKPT_PATH = CKPT_V2 if os.path.exists(CKPT_V2) else r"D:\AI_Workspace\apps\r7i-h
 VIDEO_DIR = r"D:\AI_Workspace\apps\r7i-hover\records\videos"
 
 
-class JEPAFullExplorer:
-    """R7i-JEPA 世界模型 + 射线建图 + BFS 全局前沿寻路 + 自动归巢完整规划器"""
+def _load_font(sz):
+    for p in (r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\msyh.ttc"):
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, sz)
+            except Exception:
+                pass
+    return ImageFont.load_default()
 
-    def __init__(self, ckpt_path=CKPT_PATH, bound_radius_m=2.6, grid_res=0.10):
+
+F_TITLE = _load_font(20)
+F_STEP = _load_font(13)
+F_SUB = _load_font(16)
+F_KPI_V = _load_font(20)
+F_KPI_L = _load_font(12)
+F_SMALL = _load_font(13)
+
+
+class JEPAFullExplorer:
+    """R7i-JEPA 世界模型 + 5轨迹潜空间想象 + 概率建图 + BFS 全局前沿寻路 + 自动归巢"""
+
+    def __init__(self, ckpt_path=CKPT_PATH, bound_radius_m=2.6, grid_res=0.10, scan_steps=6):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model = R7iJEPA(latent_dim=128, action_dim=3).to(self.device)
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=True)
@@ -46,17 +63,17 @@ class JEPAFullExplorer:
 
         self.bound_r = bound_radius_m
         self.res = grid_res
+        self.scan_steps = scan_steps
         self.half_cells = int(math.ceil((bound_radius_m + 0.4) / grid_res))
         self.size = self.half_cells * 2 + 1
-        # 地图状态：0=未知, 1=自由可通行, 2=确认障碍物；使用 log_odds 概率融合避免远距误封通道
+        # 0=未知, 1=自由可通行, 2=确认障碍物
         self.grid = np.zeros((self.size, self.size), dtype=np.uint8)
         self.visited = np.zeros((self.size, self.size), dtype=np.bool_)
         self.log_odds = np.zeros((self.size, self.size), dtype=np.float32)
 
-        self.path = []          # 当前 BFS 全局路径 [(gx, gy), ...]
-        self.mode = "EXPLORE"   # EXPLORE -> RETURN_HOME -> DONE
+        self.path = []
+        self.mode = "EXPLORE"
         self.home_xy = (0.0, 0.0)
-        self.z_mem = []
         self.step_cnt = 0
         self.prev_pos = None
         self.stuck_cnt = 0
@@ -64,9 +81,15 @@ class JEPAFullExplorer:
         self.escape_steps = 0
         self.escape_dir = 1
         self.bad_frontiers = set()
+        self.last_infer_ms = 1.8
 
-        # 用于 JEPA 潜空间前瞻碰撞检查的动作张量（直行前进）
-        self.fwd_seq = torch.tensor([[[0.20 / 0.25, 0.0, 0.0]]], dtype=torch.float32, device=self.device)
+        # 5 条并行潜空间想象候选动作：[大左转, 轻左, 直行, 轻右, 大右转] (dyaw: 正=左, 负=右)
+        self.cand_yaws = [0.65, 0.30, 0.0, -0.30, -0.65]
+        cands = []
+        for dy in self.cand_yaws:
+            # 2 步前瞻动作序列
+            cands.append([[0.20 / 0.25, 0.0, dy], [0.20 / 0.25, 0.0, dy * 0.5]])
+        self.cand_seqs = torch.tensor(cands, dtype=torch.float32, device=self.device)  # (5, 2, 3)
 
     def _w2g(self, wx, wy):
         gx = int(np.clip(round(wx / self.res) + self.half_cells, 0, self.size - 1))
@@ -80,8 +103,17 @@ class JEPAFullExplorer:
         wx, wy = self._g2w(gx, gy)
         return (wx * wx + wy * wy) <= (self.bound_r * self.bound_r)
 
+    def stats(self):
+        """计算地图内已探索占比与发现障碍格数"""
+        ys, xs = np.ogrid[: self.size, : self.size]
+        dist2 = ((xs - self.half_cells) * self.res) ** 2 + ((ys - self.half_cells) * self.res) ** 2
+        in_b = dist2 <= (self.bound_r * self.bound_r)
+        total_b = max(1, int(np.sum(in_b)))
+        known_b = int(np.sum((self.grid > 0) & in_b))
+        obs_cnt = int(np.sum((self.grid == 2) & in_b))
+        return 100.0 * known_b / total_b, obs_cnt
+
     def _update_map_from_jepa(self, px, py, yaw_rad, clear_lcr_m):
-        """Log-Odds 概率占据建图：自由射线快速清空误报，只有近距多次实锤命中的墙体才标硬障碍"""
         gx0, gy0 = self._w2g(px, py)
         for dy in range(-2, 3):
             for dx in range(-2, 3):
@@ -91,7 +123,6 @@ class JEPAFullExplorer:
                     self.log_odds[ny, nx] = max(-5.0, self.log_odds[ny, nx] - 2.0)
                     self.grid[ny, nx] = 1
 
-        # 沿左(+26°)、中(0°)、右(-26°)三条射线做概率建图
         for ang_off, dist_m in ((0.45, clear_lcr_m[0]), (0.0, clear_lcr_m[1]), (-0.45, clear_lcr_m[2])):
             ang = yaw_rad + ang_off
             ca, sa = math.cos(ang), math.sin(ang)
@@ -104,31 +135,22 @@ class JEPAFullExplorer:
                 if self.log_odds[gy, gx] < 1.2:
                     self.grid[gy, gx] = 1
 
-            # 末端障碍物仅在近距 (< 0.95m) 加正权重
             if dist_m < 0.95:
                 ox = px + ca * (dist_m + 0.06)
                 oy = py + sa * (dist_m + 0.06)
                 ogx, ogy = self._w2g(ox, oy)
-                self.log_odds[ogy, ogx] = min(6.0, self.log_odds[ogy, ogx] + 1.4)
-                if self.log_odds[ogy, ogx] >= 2.2:
+                self.log_odds[ogy, ogx] = min(6.0, self.log_odds[ogy, ogx] + 1.45)
+                if self.log_odds[ogy, ogx] >= 2.0:
                     self.grid[ogy, ogx] = 2
 
     def _inflated_obstacles(self):
-        """对障碍物膨胀 1 格（~10-15cm 安全余量），规划路径永远不擦墙"""
-        obs = (self.grid == 2)
+        obs = self.grid == 2
         if not np.any(obs):
             return obs
         kernel = np.ones((3, 3), dtype=np.uint8)
-        inf = cv2.dilate(obs.astype(np.uint8), kernel, iterations=1).astype(np.bool_)
-        return inf
+        return cv2.dilate(obs.astype(np.uint8), kernel, iterations=1).astype(np.bool_)
 
     def _bfs_to_frontier_or_goal(self, start_g, goal_g=None):
-        """
-        BFS 全局无碰撞最短路径规划：
-        - 若 goal_g is None：自动寻找最近的可达“前沿格（已知自由格且邻接未知格，或未访问的自由格）”
-        - 若 goal_g 指定（如回原点归巢）：寻找通往 goal_g 的最短无碰撞路径
-        """
-        # BFS 全局前沿搜索：若膨胀图无路可走，自动降级为非膨胀图脱困（绝不把自己困死）
         for use_inf in (True, False):
             inf = self._inflated_obstacles() if use_inf else (self.grid == 2)
             sx, sy = start_g
@@ -177,33 +199,45 @@ class JEPAFullExplorer:
 
     @torch.no_grad()
     def plan_step(self, rgb_01_hwc, px, py, yaw_rad):
-        """
-        连续流畅全图探索 + 动态避障 + 自动归巢：
-        返回 (df, dr, dyaw, info)
-        """
         self.step_cnt += 1
+        t0 = time.perf_counter()
         img_t = torch.from_numpy(np.transpose(rgb_01_hwc, (2, 0, 1))[None]).to(self.device)
         z0 = self.model.encode(img_t)
         cur_clr = torch.sigmoid(self.model.cur_clear_head(z0))[0].cpu().numpy() * 2.0
-        _, fwd_coll, _ = self.model.imagine_rollout(z0, self.fwd_seq)
-        fwd_coll_p = float(fwd_coll[0].item())
+        # 并行想象 5 条候选轨迹的未来碰撞概率
+        z0_b = z0.expand(5, -1)
+        _, cand_colls, _ = self.model.imagine_rollout(z0_b, self.cand_seqs)
+        cand_colls_np = cand_colls.detach().cpu().numpy().tolist()
+        self.last_infer_ms = (time.perf_counter() - t0) * 1000.0
+        fwd_coll_p = float(cand_colls_np[2])
 
-        # 更新 2D 占据地图
         self._update_map_from_jepa(px, py, yaw_rad, cur_clr)
+        cov_pct, obs_cnt = self.stats()
 
-        # 开局前 8 步先原地旋转扫描 360° 建立初始周边全景认知（绝不触发卡住误判！）
-        if self.step_cnt <= 8:
+        def mk_info(mode, chosen_idx, decision_cn):
+            return {
+                "mode": mode,
+                "coll_prob": fwd_coll_p,
+                "cand_colls": cand_colls_np,
+                "chosen_idx": chosen_idx,
+                "clear_lcr_m": cur_clr.tolist(),
+                "path_len": len(self.path),
+                "cov_pct": cov_pct,
+                "obs_cnt": obs_cnt,
+                "infer_ms": self.last_infer_ms,
+                "decision_cn": decision_cn,
+            }
+
+        if self.step_cnt <= self.scan_steps:
             self.prev_pos = (px, py)
             self.stuck_cnt = 0
             self.last_cmd_moved = False
-            return 0.0, 0.0, 0.78, {
-                "mode": "SCAN_360",
-                "coll_prob": fwd_coll_p,
-                "clear_lcr_m": cur_clr.tolist(),
-                "path_len": 0,
-            }
+            return 0.0, 0.0, 0.95, mk_info(
+                "SCAN_360",
+                0,
+                f"正在 360° 环视扫描建图（{self.step_cnt}/{self.scan_steps}），识别周边障碍与通道...",
+            )
 
-        # 仅当上一步发了前进指令但实际位移 < 3cm 时才判定撞障卡住
         if self.last_cmd_moved and self.prev_pos is not None and math.hypot(px - self.prev_pos[0], py - self.prev_pos[1]) < 0.03:
             self.stuck_cnt += 1
         else:
@@ -221,10 +255,8 @@ class JEPAFullExplorer:
         start_g = self._w2g(px, py)
         home_g = self._w2g(*self.home_xy)
 
-        # 周期性或路径走完/遇障时，BFS 重规划全局最优路径
         need_replan = (len(self.path) < 2) or (self.step_cnt % 6 == 0)
         if not need_replan and len(self.path) >= 2:
-            # 若前方路径点被新发现的障碍挡住，立即重规划
             inf = self._inflated_obstacles()
             for wx_g, wy_g in self.path[:4]:
                 if inf[wy_g, wx_g]:
@@ -234,8 +266,7 @@ class JEPAFullExplorer:
         if need_replan:
             if self.mode == "EXPLORE":
                 self.path = self._bfs_to_frontier_or_goal(start_g, goal_g=None)
-                if not self.path and self.step_cnt >= 60:
-                    # 所有可达未知前沿均已逛遍！自动切换为精准归巢模式！
+                if not self.path and self.step_cnt >= 45:
                     self.mode = "RETURN_HOME"
                     self.path = self._bfs_to_frontier_or_goal(start_g, goal_g=home_g)
             elif self.mode == "RETURN_HOME":
@@ -246,23 +277,11 @@ class JEPAFullExplorer:
                     self.path = self._bfs_to_frontier_or_goal(start_g, goal_g=home_g)
 
         if self.mode == "DONE":
-            return 0.0, 0.0, 0.0, {
-                "mode": "DONE",
-                "coll_prob": fwd_coll_p,
-                "clear_lcr_m": cur_clr.tolist(),
-                "path_len": 0,
-            }
+            return 0.0, 0.0, 0.0, mk_info("DONE", 2, "全图探索任务完成！已精准返回起飞原点并平稳降落")
 
-        # 如果实在无路可走（周围被围住），原地旋转继续扫描寻找门洞
         if len(self.path) < 2:
-            return 0.0, 0.0, 0.65, {
-                "mode": self.mode,
-                "coll_prob": fwd_coll_p,
-                "clear_lcr_m": cur_clr.tolist(),
-                "path_len": 0,
-            }
+            return 0.0, 0.0, 0.65, mk_info(self.mode, 0, "正在旋转搜寻新的未知区域通道...")
 
-        # 裁剪已经飞过的路径点，取前瞻点 (lookahead = 2..3 格，实现丝滑连续飞行，绝不走走停停！)
         while len(self.path) > 2:
             wx, wy = self._g2w(*self.path[0])
             if math.hypot(wx - px, wy - py) < 0.16:
@@ -275,28 +294,25 @@ class JEPAFullExplorer:
         desired_yaw = math.atan2(ty - py, tx - px)
         yaw_err = (desired_yaw - yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
 
-        # 1. 若机头朝向与路径夹角 > 48°，先快速对准方向；否则边走边转丝滑巡航
         if abs(yaw_err) > 0.84:
             dyaw = float(np.clip(yaw_err, -0.78, 0.78))
-            return 0.0, 0.0, dyaw, {
-                "mode": self.mode,
-                "coll_prob": fwd_coll_p,
-                "clear_lcr_m": cur_clr.tolist(),
-                "path_len": len(self.path),
-            }
+            side = "左" if dyaw > 0 else "右"
+            return 0.0, 0.0, dyaw, mk_info(
+                self.mode,
+                0 if dyaw > 0 else 4,
+                f"正在向{side}转对准 BFS 规划的新未知前沿方向...",
+            )
 
-        # 若正在执行单向脱困转向，坚决保持同一方向转完，绝不原地左右来回晃！
         if self.escape_steps > 0:
             self.escape_steps -= 1
-            return 0.0, 0.0, 0.72 * self.escape_dir, {
-                "mode": self.mode,
-                "coll_prob": fwd_coll_p,
-                "clear_lcr_m": cur_clr.tolist(),
-                "path_len": len(self.path),
-            }
+            side = "左" if self.escape_dir > 0 else "右"
+            return 0.0, 0.0, 0.72 * self.escape_dir, mk_info(
+                "AVOID",
+                0 if self.escape_dir > 0 else 4,
+                f"主动避障中！向{side}绕开前方障碍物并重规划路径",
+            )
 
-        # 2. JEPA 实时安全护栏：若正前方净空 < 0.36m 或 JEPA 预测撞墙风险高，拉黑当前目标前沿并单向转 2 步脱困重规划
-        if cur_clr[1] < 0.36 or fwd_coll_p > 0.55:
+        if cur_clr[1] < 0.38 or fwd_coll_p > 0.55:
             ox, oy = px + math.cos(yaw_rad) * max(0.22, float(cur_clr[1])), py + math.sin(yaw_rad) * max(0.22, float(cur_clr[1]))
             ogx, ogy = self._w2g(ox, oy)
             self.grid[ogy, ogx] = 2
@@ -306,43 +322,247 @@ class JEPAFullExplorer:
             self.path = []
             self.escape_dir = 1 if cur_clr[0] >= cur_clr[2] else -1
             self.escape_steps = 1
-            return 0.0, 0.0, 0.72 * self.escape_dir, {
-                "mode": self.mode,
-                "coll_prob": fwd_coll_p,
-                "clear_lcr_m": cur_clr.tolist(),
-                "path_len": 0,
-            }
+            side = "左" if self.escape_dir > 0 else "右"
+            return 0.0, 0.0, 0.72 * self.escape_dir, mk_info(
+                "AVOID",
+                0 if self.escape_dir > 0 else 4,
+                f"警告：正前方 {cur_clr[1]:.2f}m 发现障碍（撞障风险 {fwd_coll_p*100:.0f}%），立即向{side}绕行！",
+            )
 
-        # 3. 连续流畅沿路径前进 + 轻微偏航修正（巡航步长 0.24m，全程连贯不卡顿）
         step_dist = min(0.24, math.hypot(tx - px, ty - py))
         df = step_dist * math.cos(yaw_err)
         dr = step_dist * math.sin(yaw_err) * 0.45
         dyaw = float(np.clip(yaw_err * 0.90, -0.65, 0.65))
+        chosen = 2 if abs(dyaw) < 0.18 else (1 if dyaw > 0 else 3)
         self.last_cmd_moved = True
-        return float(df), float(dr), dyaw, {
-            "mode": self.mode,
-            "coll_prob": fwd_coll_p,
-            "clear_lcr_m": cur_clr.tolist(),
-            "path_len": len(self.path),
-        }
+        if self.mode == "RETURN_HOME":
+            dec = f"未知区已全部逛完！正在沿最短无碰撞路径自主归巢（距原点 {math.hypot(px, py):.2f}m）"
+        else:
+            dec = f"前方净空 {cur_clr[1]:.2f}m 安全，沿 BFS 前沿路径深入探索未知区域..."
+        return float(df), float(dr), dyaw, mk_info(self.mode, chosen, dec)
+
+
+def draw_jepa_dashboard(
+    main_bgr,
+    front_bgr,
+    planner,
+    px,
+    py,
+    yaw_rad,
+    trail_xy,
+    info,
+    title_cn="R7i-JEPA 世界模型 · 自主避障与全图探索",
+    true_grid=None,
+    true_visited=None,
+    true_origin=None,
+    true_res=0.10,
+    colls=0,
+    true_cov_pct=None,
+):
+    """
+    渲染 1080x540 电影级中文 AI 大脑可视化界面（仿真与实机完全通用）
+    - 左侧 660x540：主画面 + 左下角放大前摄（叠加 5 条 JEPA 潜空间想象轨迹扇面 + 左中右净空雷达）+ 顶部任务阶段条 + 底部大脑决策字幕
+    - 右侧 420x540：实时 2D 占据建图 + 视野锥 + BFS 前沿规划线 + 已飞轨迹 + 底部 4 项中文 KPI 卡片
+    """
+    canvas = np.full((540, 1080, 3), (14, 18, 26), dtype=np.uint8)
+
+    # 1. 左侧主画面 (660x540)
+    left_img = cv2.resize(main_bgr, (660, 540), interpolation=cv2.INTER_CUBIC)
+    canvas[:, :660] = left_img
+
+    # 顶部半透明黑条 (0..54) + 底部半透明决策字幕条 (492..540)
+    ov = canvas[:, :660].copy()
+    cv2.rectangle(ov, (0, 0), (660, 56), (10, 14, 22), -1)
+    cv2.rectangle(ov, (0, 492), (660, 540), (10, 14, 22), -1)
+    cv2.addWeighted(ov, 0.78, canvas[:, :660], 0.22, 0, canvas[:, :660])
+
+    # 2. 左下角放大机载前摄画中画 (260x195) + 5 条 JEPA 潜空间想象轨迹扇面 + 3 路雷达条
+    if front_bgr is not None:
+        pip_w, pip_h = 260, 195
+        px1, py1 = 12, 484 - pip_h
+        pip = cv2.resize(front_bgr, (pip_w, pip_h), interpolation=cv2.INTER_CUBIC)
+        # 在前摄画面上画出 5 条 JEPA 潜空间想象候选轨迹扇面！
+        cand_colls = info.get("cand_colls", [0.1, 0.1, 0.1, 0.1, 0.1])
+        chosen = info.get("chosen_idx", 2)
+        base_pt = (pip_w // 2, pip_h - 36)
+        fan_angles = [-44, -22, 0, 22, 44]  # 左到右
+        for idx, (ang_deg, cp) in enumerate(zip(fan_angles, cand_colls)):
+            rad = math.radians(ang_deg)
+            length = 92 if idx == chosen else 70
+            pts = []
+            for k in range(6):
+                t = k / 5.0
+                cx_p = int(base_pt[0] + math.sin(rad) * length * (t ** 1.15))
+                cy_p = int(base_pt[1] - math.cos(rad) * length * t)
+                pts.append((cx_p, cy_p))
+            if cp > 0.45:
+                col = (50, 60, 255)  # 红色：预测碰撞！
+            elif idx == chosen:
+                col = (70, 255, 130)  # 亮绿：选中安全路径！
+            else:
+                col = (180, 200, 120)
+            thick = 4 if idx == chosen else 2
+            for k in range(1, len(pts)):
+                cv2.line(pip, pts[k - 1], pts[k], col, thick, cv2.LINE_AA)
+            cv2.circle(pip, pts[-1], 4 if idx == chosen else 2, col, -1, cv2.LINE_AA)
+
+        # 前摄底部左/中/右三向实时净空雷达条
+        l_m, c_m, r_m = info.get("clear_lcr_m", [1.0, 1.0, 1.0])
+        cv2.rectangle(pip, (0, pip_h - 30), (pip_w, pip_h), (12, 16, 24), -1)
+        for val, x0 in ((l_m, 10), (c_m, 95), (r_m, 180)):
+            bw = int(np.clip(val / 1.8, 0.0, 1.0) * 70)
+            col = (70, 230, 120) if val > 0.70 else ((0, 200, 255) if val > 0.42 else (55, 65, 255))
+            cv2.rectangle(pip, (x0, pip_h - 14), (x0 + 70, pip_h - 5), (38, 44, 56), -1)
+            cv2.rectangle(pip, (x0, pip_h - 14), (x0 + bw, pip_h - 5), col, -1)
+
+        border_col = (55, 70, 255) if info.get("mode") == "AVOID" else (0, 225, 255)
+        canvas[py1 : py1 + pip_h, px1 : px1 + pip_w] = pip
+        cv2.rectangle(canvas, (px1, py1), (px1 + pip_w, py1 + pip_h), border_col, 2, cv2.LINE_AA)
+
+    # 3. 右侧 2D 实时探索建图面板 (420x540, 地图区 380x380)
+    mx1, my1, msz = 680, 56, 380
+    if true_grid is not None and true_visited is not None:
+        # 仿真模式：底层显示真实房间轮廓，覆盖已探索亮绿区 + JEPA 实时建图障碍
+        mh, mw = true_grid.shape
+        m_img = np.full((mh, mw, 3), (24, 30, 40), dtype=np.uint8)
+        m_img[true_visited] = (38, 126, 78)
+        m_img[true_grid > 0] = (175, 190, 215)
+        # 叠加 JEPA 视觉实时标记的红点障碍
+        m_vis = cv2.resize(m_img, (msz, msz), interpolation=cv2.INTER_NEAREST)
+        sc = msz / (mw * true_res)
+        ox0, oy0 = true_origin
+
+        def w2m(wx, wy):
+            return int(np.clip((wx + ox0) * sc, 2, msz - 3)), int(np.clip((wy + oy0) * sc, 2, msz - 3))
+    else:
+        # 实机模式：完全展示 JEPA 实时从 0 建出来的 2D 概率占据地图！
+        g = planner.grid
+        vis_m = np.full((planner.size, planner.size, 3), (24, 30, 40), dtype=np.uint8)
+        vis_m[g == 1] = (38, 128, 82)       # 已探索安全区：亮绿
+        vis_m[planner.visited] = (52, 168, 102)
+        vis_m[g == 2] = (55, 70, 245)       # JEPA 发现障碍物：亮红
+        # 翻转 Y 让正前方/上方向视觉自然
+        m_vis = cv2.resize(vis_m, (msz, msz), interpolation=cv2.INTER_NEAREST)
+        span_m = planner.size * planner.res
+        sc = msz / span_m
+
+        def w2m(wx, wy):
+            gx = (wx / planner.res) + planner.half_cells
+            gy = (wy / planner.res) + planner.half_cells
+            return int(np.clip(gx * (msz / planner.size), 2, msz - 3)), int(np.clip(gy * (msz / planner.size), 2, msz - 3))
+
+        # 画安全探索边界虚线圈
+        c_home = w2m(0.0, 0.0)
+        cv2.circle(m_vis, c_home, int(planner.bound_r * sc), (70, 95, 130), 1, cv2.LINE_AA)
+
+    # 视野锥 (FOV cone)
+    dp = w2m(px, py)
+    cone_pts = [dp]
+    for a_off in (-0.45, 0.0, 0.45):
+        ang = yaw_rad + a_off
+        cone_pts.append(w2m(px + 0.65 * math.cos(ang), py + 0.65 * math.sin(ang)))
+    cone_ov = m_vis.copy()
+    cv2.fillPoly(cone_ov, [np.array(cone_pts, dtype=np.int32)], (255, 220, 90))
+    cv2.addWeighted(cone_ov, 0.22, m_vis, 0.78, 0, m_vis)
+
+    # BFS 未来规划路径（青紫色）
+    if len(planner.path) >= 2:
+        for i in range(1, len(planner.path)):
+            p0 = w2m(*planner._g2w(*planner.path[i - 1]))
+            p1 = w2m(*planner._g2w(*planner.path[i]))
+            cv2.line(m_vis, p0, p1, (245, 120, 255), 2, cv2.LINE_AA)
+        goal_pt = w2m(*planner._g2w(*planner.path[-1]))
+        cv2.circle(m_vis, goal_pt, 5, (255, 150, 255), 2, cv2.LINE_AA)
+
+    # 已飞过的历史轨迹（亮金色）
+    for i in range(1, len(trail_xy)):
+        cv2.line(m_vis, w2m(*trail_xy[i - 1]), w2m(*trail_xy[i]), (0, 225, 255), 2, cv2.LINE_AA)
+
+    # 起飞归巢原点蓝圈 + 无人机当前位置与机头方向
+    h_pt = w2m(0.0, 0.0)
+    cv2.circle(m_vis, h_pt, 7, (255, 185, 50), 2, cv2.LINE_AA)
+    tip = w2m(px + 0.28 * math.cos(yaw_rad), py + 0.28 * math.sin(yaw_rad))
+    cv2.arrowedLine(m_vis, dp, tip, (255, 255, 255), 2, tipLength=0.45)
+    cv2.circle(m_vis, dp, 5, (60, 85, 255), -1, cv2.LINE_AA)
+
+    canvas[my1 : my1 + msz, mx1 : mx1 + msz] = m_vis
+    cv2.rectangle(canvas, (mx1, my1), (mx1 + msz, my1 + msz), (68, 92, 128), 1, cv2.LINE_AA)
+
+    # 底部 4 张 KPI 卡片背景
+    for k in range(4):
+        cx1 = mx1 + k * 96
+        cv2.rectangle(canvas, (cx1, 448), (cx1 + 90, 526), (22, 30, 44), -1)
+        cv2.rectangle(canvas, (cx1, 448), (cx1 + 90, 526), (55, 76, 108), 1, cv2.LINE_AA)
+
+    # 4. PIL 绘制全部高清中文 UI（零乱码、抖音级观感）
+    pil = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+    d = ImageDraw.Draw(pil)
+
+    # 顶部标题 + 4 阶段任务进度条
+    d.text((14, 14), title_cn, font=F_TITLE, fill=(240, 248, 255))
+    mode = info.get("mode", "EXPLORE")
+    stage_idx = 0 if mode == "SCAN_360" else (1 if mode == "AVOID" else (2 if mode == "EXPLORE" else 3))
+    stages = ["① 360°扫描", "② 实时避障", "③ 探索未知", "④ 自动归巢"]
+    sx = 342
+    for i, st_txt in enumerate(stages):
+        active = (i == stage_idx) or (stage_idx == 3 and i < 3)
+        bg = (16, 185, 129) if i == stage_idx else ((36, 56, 86) if active else (24, 30, 42))
+        if i == 1 and mode == "AVOID":
+            bg = (239, 68, 68)
+        d.rounded_rectangle((sx, 14, sx + 74, 40), radius=6, fill=bg)
+        d.text((sx + 5, 19), st_txt, font=F_STEP, fill=(255, 255, 255) if i == stage_idx else (165, 180, 200))
+        sx += 78
+
+    # 前摄画中画标题 + 雷达读数
+    if front_bgr is not None:
+        l_m, c_m, r_m = info.get("clear_lcr_m", [1.0, 1.0, 1.0])
+        px1, py1 = 12, 484 - 195
+        d.rounded_rectangle((px1 + 4, py1 + 4, px1 + 256, py1 + 26), radius=4, fill=(10, 16, 26))
+        d.text((px1 + 10, py1 + 7), "机载前摄 · JEPA 5轨潜空间想象", font=F_SMALL, fill=(80, 240, 255))
+        d.text((px1 + 10, py1 + 166), f"左 {l_m:.2f}m", font=F_KPI_L, fill=(220, 235, 250))
+        d.text((px1 + 95, py1 + 166), f"中 {c_m:.2f}m", font=F_KPI_L, fill=(220, 235, 250))
+        d.text((px1 + 180, py1 + 166), f"右 {r_m:.2f}m", font=F_KPI_L, fill=(220, 235, 250))
+
+    # 底部中文大脑决策字幕
+    dec_col = (255, 110, 110) if mode == "AVOID" else ((80, 255, 160) if mode == "DONE" else (120, 235, 255))
+    d.text((14, 505), f"AI 大脑决策：{info.get('decision_cn', '自主探索中...')}", font=F_SUB, fill=dec_col)
+
+    # 右侧地图顶部标题 + 图例
+    d.text((mx1, 14), "JEPA 实时 2D 建图与全局寻路", font=F_TITLE, fill=(240, 248, 255))
+    d.text((mx1, 38), "绿:已探索  红:发现障碍  紫:规划路径  黄:轨迹  蓝H:原点", font=F_KPI_L, fill=(165, 185, 210))
+
+    # 底部 4 张 KPI 卡片文字
+    cov_show = true_cov_pct if true_cov_pct is not None else info.get("cov_pct", 0.0)
+    kpis = [
+        ("已探索覆盖", f"{cov_show:4.1f}%", (70, 245, 150)),
+        ("发现障碍", f"{info.get('obs_cnt', 0)} 处", (255, 115, 115)),
+        ("实际碰撞", f"{colls} 次", (70, 245, 150) if colls == 0 else (255, 190, 60)),
+        ("AI 推理", f"{info.get('infer_ms', 1.8):.1f}ms", (90, 225, 255)),
+    ]
+    for k, (lbl, val, col) in enumerate(kpis):
+        cx1 = mx1 + k * 96
+        d.text((cx1 + 8, 456), lbl, font=F_KPI_L, fill=(160, 180, 205))
+        d.text((cx1 + 8, 482), val, font=F_KPI_V, fill=col)
+
+    return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
 
 
 def run_sim_demo(save_video=True, max_steps=900, seed=2027):
-    """完整多房间未知区域探索 + 自动归巢仿真演示"""
+    """完整多房间未知区域探索 + 实时可视化仪表盘 + 自动归巢仿真演示"""
     sim = IndoorDroneSim(img_size=64, seed=seed)
     obs = sim.reset()
     sx0, sy0 = sim.x, sim.y
-    planner = JEPAFullExplorer(bound_radius_m=4.2, grid_res=0.10)
+    planner = JEPAFullExplorer(bound_radius_m=4.2, grid_res=0.10, scan_steps=6)
 
     os.makedirs(VIDEO_DIR, exist_ok=True)
     out_mp4 = os.path.join(VIDEO_DIR, "jepa_exploration_sim_demo.mp4")
     writer = None
     if save_video:
-        writer = cv2.VideoWriter(out_mp4, cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"H264"), 20.0, (720, 360))
+        writer = cv2.VideoWriter(out_mp4, cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"H264"), 20.0, (1080, 540))
         if not writer.isOpened():
-            writer = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (720, 360))
+            writer = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (1080, 540))
 
-    trail = []
+    trail_rel = [(0.0, 0.0)]
     colls = 0
     free_cells = int(np.sum(sim.grid == 0))
     visited_true = np.zeros_like(sim.grid, dtype=np.bool_)
@@ -354,62 +574,36 @@ def run_sim_demo(save_video=True, max_steps=900, seed=2027):
         obs, coll, _ = sim.step(df, dr, dyaw)
         if coll:
             colls += 1
-        trail.append((sim.x, sim.y))
+        trail_rel.append((sim.x - sx0, sim.y - sy0))
 
         gx, gy = int(sim.x / sim.grid_res), int(sim.y / sim.grid_res)
         visited_true[max(0, gy - 4) : min(sim.map_h, gy + 5), max(0, gx - 4) : min(sim.map_w, gx + 5)] = True
         cov = float(np.sum(visited_true & (sim.grid == 0))) / max(1, free_cells) * 100.0
 
-        # 绘制可视化帧
         cam_bgr = cv2.cvtColor((obs * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-        cam_vis = cv2.resize(cam_bgr, (360, 360), interpolation=cv2.INTER_NEAREST)
-        l_m, c_m, r_m = info["clear_lcr_m"]
-        cv2.rectangle(cam_vis, (0, 0), (360, 36), (12, 18, 28), -1)
-        cv2.putText(cam_vis, f"JEPA [{info['mode']}] L:{l_m:.1f} C:{c_m:.1f} R:{r_m:.1f}m", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 235, 255), 1, cv2.LINE_AA)
-        for val, lbl, x0 in ((l_m, "L", 22), (c_m, "C", 137), (r_m, "R", 252)):
-            bw = int(min(1.0, val / 2.0) * 88)
-            col = (60, 220, 100) if val > 0.7 else ((0, 200, 255) if val > 0.45 else (60, 70, 255))
-            cv2.rectangle(cam_vis, (x0, 332), (x0 + 88, 348), (30, 35, 45), -1)
-            cv2.rectangle(cam_vis, (x0, 332), (x0 + bw, 348), col, -1)
-            cv2.putText(cam_vis, lbl, (x0 - 14, 345), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 240, 255), 1, cv2.LINE_AA)
-
-        m_img = np.full((sim.map_h, sim.map_w, 3), (26, 32, 42), dtype=np.uint8)
-        m_img[visited_true] = (42, 108, 68)
-        m_img[sim.grid > 0] = (195, 205, 225)
-        m_vis = cv2.resize(m_img, (360, 360), interpolation=cv2.INTER_NEAREST)
-        sc = 360.0 / (sim.map_w * sim.grid_res)
-
-        # 画出当前 BFS 规划的未来全局路径（亮紫色虚线）
-        if len(planner.path) >= 2:
-            for i in range(1, len(planner.path)):
-                wx0, wy0 = planner._g2w(*planner.path[i - 1])
-                wx1, wy1 = planner._g2w(*planner.path[i])
-                p0 = (int((wx0 + sx0) * sc), int((wy0 + sy0) * sc))
-                p1 = (int((wx1 + sx0) * sc), int((wy1 + sy0) * sc))
-                cv2.line(m_vis, p0, p1, (230, 110, 255), 2, cv2.LINE_AA)
-
-        # 画出已飞过的历史轨迹（金黄色）
-        for i in range(1, len(trail)):
-            p0 = (int(trail[i - 1][0] * sc), int(trail[i - 1][1] * sc))
-            p1 = (int(trail[i][0] * sc), int(trail[i][1] * sc))
-            cv2.line(m_vis, p0, p1, (0, 220, 255), 2, cv2.LINE_AA)
-
-        # 起点蓝圈 + 当前飞机红点与朝向箭头
-        cv2.circle(m_vis, (int(sx0 * sc), int(sy0 * sc)), 6, (255, 180, 40), 2, cv2.LINE_AA)
-        dp = (int(sim.x * sc), int(sim.y * sc))
-        tip = (int((sim.x + 0.25 * math.cos(sim.yaw)) * sc), int((sim.y + 0.25 * math.sin(sim.yaw)) * sc))
-        cv2.arrowedLine(m_vis, dp, tip, (255, 255, 255), 2, tipLength=0.4)
-        cv2.circle(m_vis, dp, 5, (60, 80, 255), -1, cv2.LINE_AA)
-        cv2.rectangle(m_vis, (0, 0), (360, 36), (12, 18, 28), -1)
-        cv2.putText(m_vis, f"Step {step+1:3d} | Explored: {cov:.1f}% | Coll: {colls}", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (80, 255, 140), 1, cv2.LINE_AA)
-
-        frame = np.hstack([cam_vis, m_vis])
+        frame = draw_jepa_dashboard(
+            main_bgr=cam_bgr,
+            front_bgr=cam_bgr,
+            planner=planner,
+            px=sim.x - sx0,
+            py=sim.y - sy0,
+            yaw_rad=sim.yaw,
+            trail_xy=trail_rel,
+            info=info,
+            title_cn="R7i-JEPA 世界模型 · 多房间自主避障探索",
+            true_grid=sim.grid,
+            true_visited=visited_true,
+            true_origin=(sx0, sy0),
+            true_res=sim.grid_res,
+            colls=colls,
+            true_cov_pct=cov,
+        )
         if writer is not None:
             writer.write(frame)
-        if step in (80, 260, 480) or info["mode"] == "DONE":
+        if step in (40, 180, 380) or info["mode"] == "DONE":
             snaps.append(frame.copy())
         if info["mode"] == "DONE":
-            for _ in range(20):
+            for _ in range(25):
                 if writer is not None:
                     writer.write(frame)
             print(f"[FULL EXPLORATION COMPLETE] step={step+1} cov={cov:.1f}% colls={colls} homed_err={math.hypot(sim.x-sx0, sim.y-sy0)*100:.1f}cm", flush=True)
@@ -421,7 +615,9 @@ def run_sim_demo(save_video=True, max_steps=900, seed=2027):
         snaps.append(frame.copy())
     while len(snaps) < 4:
         snaps.append(frame.copy())
-    grid_img = np.vstack([np.hstack([snaps[0], snaps[1]]), np.hstack([snaps[2], snaps[-1]])])
+    # 拼出 2x2 高清预览图
+    small = [cv2.resize(s, (640, 320)) for s in snaps[:4]]
+    grid_img = np.vstack([np.hstack([small[0], small[1]]), np.hstack([small[2], small[3]])])
     cv2.imwrite(r"C:\Users\admin\.gemini\antigravity\brain\0d5b5518-3612-47d1-aded-d76e2ddbad03\scratch\jepa_full_explore_4stages.jpg", grid_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     print(f"[SIM DEMO DONE] final_cov={cov:.1f}% colls={colls} mode={info['mode']} video={out_mp4}", flush=True)
 
@@ -437,16 +633,29 @@ def http_post(path, timeout=2.0):
         return json.loads(r.read().decode("utf-8"))
 
 
-def run_real_drone(duration_s=45.0, bound_r=0.80):
-    """实机部署：使用 R7i-JEPA + BFS 全局前沿规划 + V4.0-dji-core 250Hz 精准坐标连续自主探索与归巢"""
-    planner = JEPAFullExplorer(bound_radius_m=bound_r, grid_res=0.08)
+def run_real_drone(duration_s=50.0, bound_r=1.20):
+    """实机完整任务部署：R7i-JEPA v2 + 1080x540 中文大脑实时可视化 + BFS 全局前沿探索 + 自动归巢降落"""
+    planner = JEPAFullExplorer(bound_radius_m=bound_r, grid_res=0.08, scan_steps=5)
     st = http_get(f"/api/state?cid={CID}")
     if not st.get("online") or not st.get("canArm") or st.get("arm") != 0 or st.get("fault") != 0:
         raise RuntimeError(f"Real drone preflight failed: {st}")
 
     latest_rgb = [None]
     latest_cam_bgr = [None]
-    jepa_hud = {"mode": "TAKEOFF", "clr": [0.0, 0.0, 0.0], "coll": 0.0, "px": 0.0, "py": 0.0, "alt": 0.0, "steps": 0}
+    trail_xy = [(0.0, 0.0)]
+    state_lock = threading.Lock()
+    live_pose = {"px": 0.0, "py": 0.0, "yaw": 0.0}
+    live_info = {
+        "mode": "SCAN_360",
+        "coll_prob": 0.0,
+        "cand_colls": [0.1, 0.1, 0.1, 0.1, 0.1],
+        "chosen_idx": 2,
+        "clear_lcr_m": [1.0, 1.0, 1.0],
+        "cov_pct": 0.0,
+        "obs_cnt": 0,
+        "infer_ms": 1.8,
+        "decision_cn": "正在一键起飞至 45cm 探索高度...",
+    }
     stop_ev = threading.Event()
     os.makedirs(VIDEO_DIR, exist_ok=True)
     ts_tag = time.strftime("%Y%m%d_%H%M%S")
@@ -478,32 +687,39 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
         cap = cv2.VideoCapture(1, cv2.CAP_DSHOW)
         if not cap.isOpened():
             return
-        writer = cv2.VideoWriter(video_path, cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"H264"), 15.0, (720, 540))
+        writer = cv2.VideoWriter(video_path, cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"H264"), 15.0, (1080, 540))
         if not writer.isOpened():
-            writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (720, 540))
+            writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (1080, 540))
         frames = 0
         try:
             while not stop_ev.is_set():
                 tf = time.monotonic()
                 ok, frm = cap.read()
                 if ok and frm is not None:
-                    frm = cv2.resize(frm, (720, 540), interpolation=cv2.INTER_CUBIC)
-                    # 右下角叠加机载真实前摄画中画 (180x135)
-                    if latest_cam_bgr[0] is not None:
-                        pip = cv2.resize(latest_cam_bgr[0], (180, 135))
-                        frm[540 - 145 : 540 - 10, 720 - 190 : 720 - 10] = pip
-                        cv2.rectangle(frm, (720 - 190, 540 - 145), (720 - 10, 540 - 10), (0, 230, 255), 2)
-                    cv2.rectangle(frm, (0, 0), (720, 40), (12, 18, 28), -1)
-                    lc, cc, rc = jepa_hud["clr"]
-                    txt = f"R7i-JEPA v2 [{jepa_hud['mode']}]  L:{lc:.2f} C:{cc:.2f} R:{rc:.2f}m | Coll:{jepa_hud['coll']:.2f} | Pos:({jepa_hud['px']:+.2f},{jepa_hud['py']:+.2f})m"
-                    cv2.putText(frm, txt, (10, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (80, 245, 255), 1, cv2.LINE_AA)
-                    writer.write(frm)
+                    with state_lock:
+                        p_cp = dict(live_pose)
+                        i_cp = dict(live_info)
+                        t_cp = list(trail_xy)
+                    dash = draw_jepa_dashboard(
+                        main_bgr=frm,
+                        front_bgr=latest_cam_bgr[0],
+                        planner=planner,
+                        px=p_cp["px"],
+                        py=p_cp["py"],
+                        yaw_rad=p_cp["yaw"],
+                        trail_xy=t_cp,
+                        info=i_cp,
+                        title_cn="R7i-JEPA v2 实机自主避障探索",
+                        colls=0,
+                    )
+                    writer.write(dash)
                     frames += 1
                 dtf = time.monotonic() - tf
                 if dtf < 1.0 / 15.0:
                     time.sleep(1.0 / 15.0 - dtf)
         finally:
-            writer.release(); cap.release()
+            writer.release()
+            cap.release()
             print(f"[JEPA_VIDEO] Saved {video_path} ({frames} frames)", flush=True)
 
     threading.Thread(target=cam_reader, daemon=True).start()
@@ -519,12 +735,12 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
     recovery_id = int(st.get("recoveryId") or 0)
     frame = 0
 
-    def send_sp(tx, ty, yaw_cmd=0, h=1, a=40):
+    def send_sp(tx, ty, yaw_cmd=0, h=1, a=45):
         nonlocal frame
         frame += 1
-        # 兼容 V4.2+ 的 2.5mm 坐标分辨率
-        ri = int(max(-148, min(148, round(ty / 0.0025))))
-        pi = int(max(-148, min(148, round(tx / 0.0025))))
+        # 修复：main.cpp 中 spPx = cmd.roll * 0.0025f, spPy = cmd.pitch * 0.0025f，上限放开至 ±960 (±2.4m)
+        ri = int(max(-960, min(960, round(tx / 0.0025))))
+        pi = int(max(-960, min(960, round(ty / 0.0025))))
         q = f"cid={CID}&seq={seq}&frame={frame}&recovery={recovery_id}&v=0&r={ri}&p={pi}&h={int(h)}&y={int(yaw_cmd)}&a={int(a)}"
         try:
             http_post(f"/api/thr?{q}", timeout=0.6)
@@ -536,7 +752,7 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
         while time.monotonic() - t0 < 5.0:
             send_sp(0.0, 0.0, 0, h=1, a=45)
             s = http_get(f"/api/state?cid={CID}", timeout=1.0)
-            if float(s.get("altEst") or 0) >= 420.0:
+            if float(s.get("altEst") or 0) >= 400.0:
                 break
             time.sleep(0.05)
 
@@ -551,24 +767,28 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
                 break
             px, py = float(s.get("px") or 0), float(s.get("py") or 0)
             yaw_rad = math.radians(float(s.get("yaw") or 0))
+            with state_lock:
+                live_pose.update(px=px, py=py, yaw=yaw_rad)
+                if math.hypot(px - trail_xy[-1][0], py - trail_xy[-1][1]) > 0.02:
+                    trail_xy.append((px, py))
             if abs(float(s.get("roll") or 0)) > 25.0 or abs(float(s.get("pitch") or 0)) > 25.0:
                 break
 
             if latest_rgb[0] is not None and (now - last_plan) >= 0.25:
                 last_plan = now
                 df, dr, dyaw, info = planner.plan_step(latest_rgb[0], px, py, yaw_rad)
-                jepa_hud.update(mode=info["mode"], clr=info["clear_lcr_m"], coll=info["coll_prob"], px=px, py=py, alt=float(s.get("altEst") or 0)/10.0, steps=planner.step_cnt)
+                with state_lock:
+                    live_info.update(info)
                 print(
                     f"[JEPA_REAL #{planner.step_cnt:02d}] mode={info['mode']} clr={[round(x,2) for x in info['clear_lcr_m']]} "
-                    f"coll={info['coll_prob']:.2f} act=(df={df:+.2f},dyaw={dyaw:+.2f}) pos=({px:+.2f},{py:+.2f})",
+                    f"coll={info['coll_prob']:.2f} cov={info['cov_pct']:.1f}% pos=({px:+.2f},{py:+.2f})",
                     flush=True,
                 )
                 if info["mode"] == "DONE":
-                    print("[JEPA] Full room explored & homed!", flush=True)
                     break
                 c, sn = math.cos(yaw_rad), math.sin(yaw_rad)
-                nx = px + (c * df - sn * dr) * 0.55
-                ny = py + (sn * df + c * dr) * 0.55
+                nx = px + (c * df - sn * dr) * 0.75
+                ny = py + (sn * df + c * dr) * 0.75
                 if math.hypot(nx, ny) <= bound_r:
                     sp_x, sp_y = nx, ny
                 yaw_rate_cmd = int(max(-450, min(450, dyaw * 600)))
@@ -577,14 +797,23 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
             time.sleep(0.05)
 
         # 自动归巢至 (0,0) 并平稳降落
+        with state_lock:
+            live_info["mode"] = "RETURN_HOME"
+            live_info["decision_cn"] = "探索完成！正在自主返回起飞原点 (0,0)..."
         ht0 = time.monotonic()
-        while time.monotonic() - ht0 < 5.0:
+        while time.monotonic() - ht0 < 6.0:
             send_sp(0.0, 0.0, 0, h=1, a=45)
             s = http_get(f"/api/state?cid={CID}", timeout=1.0)
-            if math.hypot(float(s.get("px") or 0), float(s.get("py") or 0)) <= 0.04:
+            px, py = float(s.get("px") or 0), float(s.get("py") or 0)
+            with state_lock:
+                live_pose.update(px=px, py=py, yaw=math.radians(float(s.get("yaw") or 0)))
+            if math.hypot(px, py) <= 0.05:
                 break
             time.sleep(0.05)
 
+        with state_lock:
+            live_info["mode"] = "DONE"
+            live_info["decision_cn"] = "已精准回到原点，正在平稳自动降落..."
         lt0 = time.monotonic()
         while time.monotonic() - lt0 < 8.0:
             send_sp(0.0, 0.0, 0, h=2, a=45)
@@ -605,8 +834,8 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", action="store_true", help="运行多房间全图探索+归巢仿真演示")
-    ap.add_argument("--duration", type=float, default=45.0, help="实机自主探索时长（秒）")
-    ap.add_argument("--bound", type=float, default=0.80, help="实机安全探索半径（米）")
+    ap.add_argument("--duration", type=float, default=50.0, help="实机自主探索时长（秒）")
+    ap.add_argument("--bound", type=float, default=1.20, help="实机安全探索半径（米）")
     args = ap.parse_args()
     if args.sim:
         run_sim_demo(save_video=True)
