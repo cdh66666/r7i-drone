@@ -781,11 +781,17 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
             time.sleep(0.05)
 
         sp_x, sp_y = 0.0, 0.0
+        vx_target, vy_target = 0.0, 0.0
+        vx_smooth, vy_smooth = 0.0, 0.0
+        yaw_target, yaw_smooth = 0.0, 0.0
         exp_t0 = time.monotonic()
         last_plan = 0.0
-        yaw_rate_cmd = 0
-        while time.monotonic() - exp_t0 < duration_s:
+        last_tick = time.monotonic()
+        returning = False
+        while True:
             now = time.monotonic()
+            dt = max(0.01, min(0.10, now - last_tick))
+            last_tick = now
             s = http_get(f"/api/state?cid={CID}", timeout=1.0)
             if s.get("arm") == 0 or s.get("fault", 0) != 0:
                 break
@@ -798,7 +804,16 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
             if abs(float(s.get("roll") or 0)) > 25.0 or abs(float(s.get("pitch") or 0)) > 25.0:
                 break
 
-            if latest_rgb[0] is not None and (now - last_plan) >= 0.25:
+            # 到达探索时间后，强制切入 BFS 无碰撞安全归巢模式（绝不盲目直线撞障返航！）
+            if (not returning) and (now - exp_t0 >= duration_s):
+                returning = True
+                planner.mode = "RETURN_HOME"
+                planner.path = []
+
+            if returning and (now - exp_t0 >= duration_s + 22.0):
+                break
+
+            if latest_rgb[0] is not None and (now - last_plan) >= 0.20:
                 last_plan = now
                 df, dr, dyaw, info = planner.plan_step(latest_rgb[0], px, py, yaw_rad)
                 with state_lock:
@@ -808,39 +823,46 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
                     f"coll={info['coll_prob']:.2f} cov={info['cov_pct']:.1f}% pos=({px:+.2f},{py:+.2f})",
                     flush=True,
                 )
-                if info["mode"] == "DONE":
+                if info["mode"] == "DONE" or (returning and math.hypot(px, py) <= 0.14):
                     break
+                # 将 JEPA 规划的步进转换为平滑目标速度（最大 0.22 m/s），彻底消除 4Hz 阶跃踹机抖动！
                 c, sn = math.cos(yaw_rad), math.sin(yaw_rad)
-                nx = px + (c * df - sn * dr) * 0.75
-                ny = py + (sn * df + c * dr) * 0.75
-                if math.hypot(nx, ny) <= bound_r:
-                    sp_x, sp_y = nx, ny
-                yaw_rate_cmd = int(max(-450, min(450, dyaw * 600)))
+                vx_target = float(np.clip((c * df - sn * dr) * 1.15, -0.22, 0.22))
+                vy_target = float(np.clip((sn * df + c * dr) * 1.15, -0.22, 0.22))
+                yaw_target = float(np.clip(dyaw * 420.0, -320.0, 320.0))
 
-            send_sp(sp_x, sp_y, yaw_rate_cmd, h=1, a=45)
+            # 20Hz 连续加减速斜坡积分：像滑轨一样平滑推进 (sp_x, sp_y)，零阶跃冲击！
+            max_dv = 0.38 * dt
+            vx_smooth += float(np.clip(vx_target - vx_smooth, -max_dv, max_dv))
+            vy_smooth += float(np.clip(vy_target - vy_smooth, -max_dv, max_dv))
+            yaw_smooth += (yaw_target - yaw_smooth) * min(1.0, 6.0 * dt)
+
+            nx = sp_x + vx_smooth * dt
+            ny = sp_y + vy_smooth * dt
+            # 防止设定点跑离机身过远（最多超前 18cm），并严格约束在安全探索半径内
+            dx_lead, dy_lead = nx - px, ny - py
+            lead = math.hypot(dx_lead, dy_lead)
+            if lead > 0.18:
+                nx = px + dx_lead * (0.18 / lead)
+                ny = py + dy_lead * (0.18 / lead)
+            if math.hypot(nx, ny) <= bound_r:
+                sp_x, sp_y = nx, ny
+
+            send_sp(sp_x, sp_y, int(round(yaw_smooth)), h=1, a=45)
             time.sleep(0.05)
 
-        # 自动归巢至 (0,0) 并平稳降落
-        with state_lock:
-            live_info["mode"] = "RETURN_HOME"
-            live_info["decision_cn"] = "探索完成！正在自主返回起飞原点 (0,0)..."
-        ht0 = time.monotonic()
-        while time.monotonic() - ht0 < 6.0:
-            send_sp(0.0, 0.0, 0, h=1, a=45)
-            s = http_get(f"/api/state?cid={CID}", timeout=1.0)
-            px, py = float(s.get("px") or 0), float(s.get("py") or 0)
-            with state_lock:
-                live_pose.update(px=px, py=py, yaw=math.radians(float(s.get("yaw") or 0)))
-            if math.hypot(px, py) <= 0.05:
-                break
-            time.sleep(0.05)
-
+        # 原地刹停稳住 0.8s 后再平稳降落（绝不再做盲目直线横穿！）
         with state_lock:
             live_info["mode"] = "DONE"
-            live_info["decision_cn"] = "已精准回到原点，正在平稳自动降落..."
+            live_info["decision_cn"] = "已沿无碰撞安全路径完成返航，正在平稳自动降落..."
+        ht0 = time.monotonic()
+        while time.monotonic() - ht0 < 0.8:
+            send_sp(sp_x, sp_y, 0, h=1, a=45)
+            time.sleep(0.05)
+
         lt0 = time.monotonic()
         while time.monotonic() - lt0 < 8.0:
-            send_sp(0.0, 0.0, 0, h=2, a=45)
+            send_sp(sp_x, sp_y, 0, h=2, a=45)
             s = http_get(f"/api/state?cid={CID}", timeout=1.0)
             if s.get("arm") == 0:
                 break
