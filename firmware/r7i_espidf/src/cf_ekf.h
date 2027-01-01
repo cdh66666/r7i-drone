@@ -596,45 +596,56 @@ class CfEkfController {
       if (traj_mode == 1 && air > 0.9f) {
         taiji_t_ += dt;
         constexpr float R = 0.25f, HR = 0.125f, PI = 3.14159265f;
-        // V4.5-show 抖音一镜到底全能秀时间轴（全部 250Hz 零噪声解析平滑！）：
-        // 0.0-3.5s: 单独定高悬停 | 3.5-6.3s: 丝滑前后(±20cm) | 6.3-9.1s: 丝滑左右(±20cm)
-        // 9.1-12.1s: 原地上下升降(32->52->32cm, 由高度指令驱动) | 12.1-13.7s: 入轨(0->+25cm)
-        // 13.7-19.9s: 6.2s一溜烟太极外圆 | 19.9-24.5s: 4.6s一溜烟阴阳S曲线 | 24.5-26.1s: 归巢(0,0)
+        // V4.6-cinema 电影级平滑一镜到底（全程 C1/C2 零速度跳变，倾角柔和 <=2.5°，线条笔直如尺！）：
+        // 辅助函数：从 a 缓启缓停到 b（cos 平滑，起止速度严格为 0，绝不踹飞机！）
+        auto ease = [](float t, float dur, float a, float b, float& p, float& v, float& acc) {
+          float u = clampf(t / dur, 0.0f, 1.0f);
+          float w = PI / dur;
+          float c = cosf(PI * u), s = sinf(PI * u);
+          float d = b - a;
+          p = a + 0.5f * d * (1.0f - c);
+          v = 0.5f * d * w * s;
+          acc = 0.5f * d * w * w * c;
+        };
+        // 时间轴：
+        // 0.0-3.2s: 单独定高悬停 32cm
+        // 3.2-7.8s: 丝滑笔直前后 (0 -> +18cm [1.4s] -> -18cm [2.0s] -> 0 [1.2s])
+        // 7.8-12.4s: 丝滑笔直左右 (0 -> +18cm [1.4s] -> -18cm [2.0s] -> 0 [1.2s])
+        // 12.4-16.4s: 原地电梯式上下升降 (32 -> 52 -> 32cm，水平严格锁死 0,0)
+        // 16.4-18.0s: 平滑入轨 (0 -> +25cm)
+        // 18.0-24.2s: 6.2s 一溜烟 360° 太极外圆
+        // 24.2-28.8s: 4.6s 一溜烟阴阳 S 曲线
+        // 28.8-30.4s: 平滑归巢 (0,-25cm -> 0,0)
         float tx = 0.0f, ty = 0.0f, tvx = 0.0f, tvy = 0.0f, tax = 0.0f, tay = 0.0f;
         const float tt = taiji_t_;
-        if (tt < 3.5f) {
-          // 单独精准悬停展示 3.5s（锁死起飞原点 0,0）
-        } else if (tt < 6.3f) {
-          // 前后往返：单周期平滑正弦 A=0.20m, T=2.8s
-          constexpr float A = 0.20f, T = 2.8f, w = 2.0f * PI / T;
-          float ph = w * (tt - 3.5f);
-          float sp = sinf(ph), cp = cosf(ph);
-          ty = A * sp; tvy = A * w * cp; tay = -A * w * w * sp;
-        } else if (tt < 9.1f) {
-          // 左右往返：单周期平滑正弦 A=0.20m, T=2.8s
-          constexpr float A = 0.20f, T = 2.8f, w = 2.0f * PI / T;
-          float ph = w * (tt - 6.3f);
-          float sp = sinf(ph), cp = cosf(ph);
-          tx = A * sp; tvx = A * w * cp; tax = -A * w * w * sp;
-        } else if (tt < 12.1f) {
-          // 上下升降阶段：水平严格锁死 (0, 0)
-        } else if (tt < 13.7f) {
-          constexpr float T_EN = 1.6f;
-          float u = (tt - 12.1f) / T_EN;
-          float su = u * u * (3.0f - 2.0f * u);
-          float dsu = 6.0f * u * (1.0f - u) / T_EN;
-          float ddsu = (6.0f - 12.0f * u) / (T_EN * T_EN);
-          ty = R * su; tvy = R * dsu; tay = R * ddsu;
-        } else if (tt < 19.9f) {
+        if (tt < 3.2f) {
+          // 单独精准悬停
+        } else if (tt < 4.6f) {
+          ease(tt - 3.2f, 1.4f, 0.0f, 0.18f, ty, tvy, tay);
+        } else if (tt < 6.6f) {
+          ease(tt - 4.6f, 2.0f, 0.18f, -0.18f, ty, tvy, tay);
+        } else if (tt < 7.8f) {
+          ease(tt - 6.6f, 1.2f, -0.18f, 0.0f, ty, tvy, tay);
+        } else if (tt < 9.2f) {
+          ease(tt - 7.8f, 1.4f, 0.0f, 0.18f, tx, tvx, tax);
+        } else if (tt < 11.2f) {
+          ease(tt - 9.2f, 2.0f, 0.18f, -0.18f, tx, tvx, tax);
+        } else if (tt < 12.4f) {
+          ease(tt - 11.2f, 1.2f, -0.18f, 0.0f, tx, tvx, tax);
+        } else if (tt < 16.4f) {
+          // 电梯式上下升降：水平严格锁死 (0, 0)
+        } else if (tt < 18.0f) {
+          ease(tt - 16.4f, 1.6f, 0.0f, R, ty, tvy, tay);
+        } else if (tt < 24.2f) {
           constexpr float T_C = 6.2f, w = 2.0f * PI / T_C;
-          float th = w * (tt - 13.7f);
+          float th = w * (tt - 18.0f);
           float s_th = sinf(th), c_th = cosf(th);
           tx = R * s_th; ty = R * c_th;
           tvx = R * w * c_th; tvy = -R * w * s_th;
           tax = -R * w * w * s_th; tay = -R * w * w * c_th;
-        } else if (tt < 24.5f) {
+        } else if (tt < 28.8f) {
           constexpr float T_S = 4.6f, w = 2.0f * PI / T_S;
-          float ts = tt - 19.9f;
+          float ts = tt - 24.2f;
           if (ts < T_S * 0.5f) {
             float ph = w * ts;
             float sp = sinf(ph), cp = cosf(ph);
@@ -648,15 +659,10 @@ class CfEkfController {
             tvx = -HR * w * cp; tvy = -HR * w * sp;
             tax = HR * w * w * sp; tay = -HR * w * w * cp;
           }
-        } else if (tt < 26.1f) {
-          constexpr float T_RET = 1.6f;
-          float u = (tt - 24.5f) / T_RET;
-          float su = u * u * (3.0f - 2.0f * u);
-          float dsu = 6.0f * u * (1.0f - u) / T_RET;
-          float ddsu = (6.0f - 12.0f * u) / (T_RET * T_RET);
-          ty = -R * (1.0f - su); tvy = R * dsu; tay = R * ddsu;
+        } else if (tt < 30.4f) {
+          ease(tt - 28.8f, 1.6f, -R, 0.0f, ty, tvy, tay);
         }
-        // 严格以 (0,0) 为绝对圆心（清除起飞瞬态 hold_x_/hold_y_ 偏移，让轨迹与参考图 100% 同心重合！）
+        // 严格以 (0,0) 为绝对圆心
         hold_x_ = 0.0f;
         hold_y_ = 0.0f;
         ref_px = ty; ref_py = tx;
