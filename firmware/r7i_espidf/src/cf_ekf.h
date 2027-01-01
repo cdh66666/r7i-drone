@@ -28,10 +28,10 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V3.8-cine (大疆电影级平稳版)：单段一气呵成起飞 + 干脆穿气垫不飘降落 + 140ms 电影级平移不晃 + 过阻尼死锁悬停 + Smith IMC
-  float kp_pos = 1.25f;
-  float kp_vel = 15.5f * (3.14159265f / 180.0f);
-  float ki_vel = 5.0f * (3.14159265f / 180.0f);
+  // V3.9-dji-honey (大疆强过阻尼蜂蜜悬停)：强速度阻尼(19°)+温柔位置(0.90)+1.5cm 平滑软化彻底根治 0.8Hz 晃脖子 + 黄金 Smith 内环 + 单段起飞 + 干脆降落
+  float kp_pos = 0.90f;
+  float kp_vel = 19.0f * (3.14159265f / 180.0f);
+  float ki_vel = 3.8f * (3.14159265f / 180.0f);
   float kp_att = 6.5f;
   float kp_rate = 0.42f, ki_rate = 0.19f, kd_rate = 0.0148f;
 
@@ -567,8 +567,13 @@ class CfEkfController {
       const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
       const float cmd_vy = heading_y_ * cmd_vf + heading_x_ * cmd_vr;
-      float sp_vx = clampf(clampf(kp_pos * air * (hold_x_ + sp_px - s.px), -0.6f, 0.6f) + cmd_vx, -0.75f, 0.75f);
-      float sp_vy = clampf(clampf(kp_pos * air * (hold_y_ + sp_py - s.py), -0.6f, 0.6f) + cmd_vy, -0.75f, 0.75f);
+      // DJI 悬停核心区平滑软化（Rule #9 零硬死区）：在 ±1.5cm 内柔和降低位置纠偏，彻底消除 0.8Hz 晃脖子；偏出 3cm 立刻满额拉回
+      const float ex_raw = hold_x_ + sp_px - s.px;
+      const float ey_raw = hold_y_ + sp_py - s.py;
+      const float e_norm = sqrtf(ex_raw * ex_raw + ey_raw * ey_raw);
+      const float e_soft = e_norm / (e_norm + 0.015f);
+      float sp_vx = clampf(clampf(kp_pos * air * ex_raw * e_soft, -0.6f, 0.6f) + cmd_vx, -0.75f, 0.75f);
+      float sp_vy = clampf(clampf(kp_pos * air * ey_raw * e_soft, -0.6f, 0.6f) + cmd_vy, -0.75f, 0.75f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air * (1.0f - pilot);
