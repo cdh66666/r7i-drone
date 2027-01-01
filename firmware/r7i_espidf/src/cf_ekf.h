@@ -28,12 +28,12 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V2.15-zero 肉眼零抖动：Gyro 45Hz 全链路二阶低通（P+D 同滤）+ 低 D 彻底杀 8Hz 抽搐 + 温柔外环防 0.7Hz 摇摆
-  float kp_pos = 0.82f;
-  float kp_vel = 14.8f * (3.14159265f / 180.0f);
-  float ki_vel = 3.6f * (3.14159265f / 180.0f);
-  float kp_att = 6.3f;
-  float kp_rate = 0.40f, ki_rate = 0.20f, kd_rate = 0.0095f;
+  // V3.0-pro 高级控制架构：Cytomic TPT SVF 7.8Hz 陷波器(Q=1.8) + Smith 电机滞后预估器(36ms, k=0.90) + 60Hz D-LPF + 温柔外环
+  float kp_pos = 0.80f;
+  float kp_vel = 14.0f * (3.14159265f / 180.0f);
+  float ki_vel = 3.5f * (3.14159265f / 180.0f);
+  float kp_att = 6.8f;
+  float kp_rate = 0.48f, ki_rate = 0.21f, kd_rate = 0.0135f;
 
   CfState s;
 
@@ -332,6 +332,8 @@ class CfEkfController {
     prev_sp_p_ = 0.0f;
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
+    nx_ic1_ = nx_ic2_ = ny_ic1_ = ny_ic2_ = 0.0f;
+    last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
     hover_thr_est_ = 430.0f;
     takeoff_ramp_ = 0.0f;
     alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
@@ -588,22 +590,34 @@ class CfEkfController {
     float sp_gr = kp_att * (sp_roll - s.roll);
     float sp_gp = kp_att * (sp_pitch - s.pitch);
 
-    // 45 Hz 2nd-order Butterworth Biquad LPF on gyro (@ 896 Hz) —— 同时供给 P 项与 D 项，彻底阻断 8~200Hz 机架/桨叶高频抖动砸进电机
-    constexpr float B0 = 0.02008f, B1 = 0.04017f, B2 = 0.02008f;
-    constexpr float A1 = -1.56102f, A2 = 0.64135f;
-    float gr_f = B0 * gx_rps + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
-    bx2_ = bx1_;
-    bx1_ = gx_rps;
-    by2_ = by1_;
-    by1_ = gr_f;
-    float gp_f = B0 * gy_rps + B1 * px1_ + B2 * px2_ - A1 * py1_ - A2 * py2_;
-    px2_ = px1_;
-    px1_ = gy_rps;
-    py2_ = py1_;
-    py1_ = gp_f;
+    // 1. Cytomic TPT SVF 二阶陷波器 (f0 = 7.8 Hz, Q = 1.8, dt 自适应)：精准消除 21700 电池支架 7–9 Hz 结构弹性共振
+    const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
+    const float gy_raw = gy_rps - s.gy_bias + trim_gy_;
+    const float ng = fminf(24.5044f * dt, 0.45f);  // pi * 7.8 Hz * dt
+    constexpr float nk = 0.55555556f;              // 1 / Q (Q = 1.8)
+    const float na1 = 1.0f / (1.0f + ng * (ng + nk));
+    const float na2 = ng * na1;
+    const float na3 = ng * na2;
+    const float v3x = gx_raw - nx_ic2_;
+    const float v1x = na1 * nx_ic1_ + na2 * v3x;
+    const float v2x = nx_ic2_ + na2 * nx_ic1_ + na3 * v3x;
+    nx_ic1_ = 2.0f * v1x - nx_ic1_;
+    nx_ic2_ = 2.0f * v2x - nx_ic2_;
+    const float gx_n = gx_raw - nk * v1x;
 
-    float er = sp_gr - (gr_f - s.gx_bias + trim_gx_);
-    float ep = sp_gp - (gp_f - s.gy_bias + trim_gy_);
+    const float v3y = gy_raw - ny_ic2_;
+    const float v1y = na1 * ny_ic1_ + na2 * v3y;
+    const float v2y = ny_ic2_ + na2 * ny_ic1_ + na3 * v3y;
+    ny_ic1_ = 2.0f * v1y - ny_ic1_;
+    ny_ic2_ = 2.0f * v2y - ny_ic2_;
+    const float gy_n = gy_raw - nk * v1y;
+
+    // 2. Smith 电机惯性滞后预估器 (tau = 36 ms, k = 0.90)：仅注入 P 项提供零噪声相位超前；I 项严格跟踪真实角速度误差零拖尾
+    constexpr float SMITH_K_RAD = 0.90f * (3.14159265f / 180.0f);
+    const float er_true = sp_gr - gx_n;
+    const float ep_true = sp_gp - gy_n;
+    const float er = er_true - SMITH_K_RAD * (last_uR_ - uR_lag_) * auth;
+    const float ep = ep_true - SMITH_K_RAD * (last_uP_ - uP_lag_) * auth;
     // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
     // 贴地未离地（pad_frac_ > 0.5，离地 ~2 cm 内）抑制角速度积分 ir_/ip_ 顶着地板饱和，根治离地瞬间猛低头弹射漂移；
     // 一旦离开地板超过 ~2 cm 即恢复全额内环积分。
@@ -611,8 +625,22 @@ class CfEkfController {
     const float auth_i = auth * (1.0f - ground_lock);
     float bleed = 1.0f - (1.0f - auth_i) * 6.0f * dt;
     if (bleed < 0.0f) bleed = 0.0f;
-    ir_ = clampf(ir_ * bleed + ki_rate * er * dt * 57.2958f * auth_i, -120.0f, 120.0f);
-    ip_ = clampf(ip_ * bleed + ki_rate * ep * dt * 57.2958f * auth_i, -120.0f, 120.0f);
+    ir_ = clampf(ir_ * bleed + ki_rate * er_true * dt * 57.2958f * auth_i, -120.0f, 120.0f);
+    ip_ = clampf(ip_ * bleed + ki_rate * ep_true * dt * 57.2958f * auth_i, -120.0f, 120.0f);
+
+    // 60 Hz 2nd-order Butterworth Biquad LPF on gyro D-term (@ 896 Hz, 对陷波后的真实角速度求导，无代数环)
+    constexpr float B0 = 0.03479f, B1 = 0.06957f, B2 = 0.03479f;
+    constexpr float A1 = -1.40751f, A2 = 0.54666f;
+    float gr_f = B0 * gx_n + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
+    bx2_ = bx1_;
+    bx1_ = gx_n;
+    by2_ = by1_;
+    by1_ = gr_f;
+    float gp_f = B0 * gy_n + B1 * px1_ + B2 * px2_ - A1 * py1_ - A2 * py2_;
+    px2_ = px1_;
+    px1_ = gy_n;
+    py2_ = py1_;
+    py1_ = gp_f;
 
     float dr = (gr_f - prev_gx_) / dt;
     float dp = (gp_f - prev_gy_) / dt;
@@ -621,6 +649,11 @@ class CfEkfController {
 
     float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
     float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
+    const float a_lag = dt / (0.036f + dt);
+    uR_lag_ += a_lag * (uR - uR_lag_);
+    uP_lag_ += a_lag * (uP - uP_lag_);
+    last_uR_ = uR;
+    last_uP_ = uP;
     if (use_pos_hold) {
       if (!hover_prev_ || fabsf(cmd_yaw_rps) > 0.02f) yaw_sp_ = s.yaw;
       hover_prev_ = true;
@@ -693,4 +726,6 @@ class CfEkfController {
   float alpha_x_ = 0, alpha_y_ = 0, alpha_z_ = 0;
   float bx1_ = 0, bx2_ = 0, by1_ = 0, by2_ = 0;
   float px1_ = 0, px2_ = 0, py1_ = 0, py2_ = 0;
+  float nx_ic1_ = 0, nx_ic2_ = 0, ny_ic1_ = 0, ny_ic2_ = 0;
+  float last_uR_ = 0, last_uP_ = 0, uR_lag_ = 0, uP_lag_ = 0;
 };
