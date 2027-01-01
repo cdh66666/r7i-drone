@@ -294,7 +294,6 @@ static void ctrl_task(void* arg) {
         const auto bs = g_ekf.bodyState();
         if (bs.pz < 0.25f) {
           g_autoPx = bs.px; g_autoPy = bs.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
-          g_autoStartMs = now_ms;
         } else {
           const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR, jcol = g_jepaColl;
           // 15cm 紧贴杂乱环境避障：仅以正前实测净空 < 0.22m 为准（绝不被噪声碰撞头误锁在原地！）
@@ -721,11 +720,12 @@ static void vision_task(void* arg) {
             g_autoStartMs = snap.ms;
           } else if (snap.s.pz > 0.22f) {
             g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, jp.clr_l, jp.clr_c, jp.clr_r);
-            uint32_t elapsed_ms = snap.ms - g_autoStartMs;
-            // 探索满 45s、或电量带载 < 3.40V、或全公司 5.5m 半径逛完时，自动切入 BFS 无碰撞安全返航原点！
-            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 45000u) || (snap.s.vbat_filt < 3.40f);
+            int32_t elapsed_ms = (int32_t)(snap.ms - g_autoStartMs);
+            if (elapsed_ms < 0) elapsed_ms = 0;
+            // 探索满 45s、或电量带载 < 3.35V、或全公司 5.5m 半径逛完时，自动切入 BFS 无碰撞安全返航原点！
+            bool want_home = (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < 3.35f);
             if (!want_home) {
-              if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000u) {
+              if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000) {
                 g_map.mode = 1;
                 want_home = true;
               }
@@ -870,7 +870,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v5.5-go\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v5.6-unleashed\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
