@@ -448,7 +448,7 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
 
     def cam_reader():
         try:
-            req = urllib.request.urlopen(BASE + "/api/video/stream", timeout=5.0)
+            req = urllib.request.urlopen(BASE + "/mjpeg", timeout=5.0)
             buf = bytearray()
             while not stop_ev.is_set():
                 chunk = req.read(4096)
