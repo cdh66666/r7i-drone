@@ -328,6 +328,8 @@ class CfEkfController {
     ip_ = 0.0f;
     prev_gx_ = 0.0f;
     prev_gy_ = 0.0f;
+    prev_sp_r_ = 0.0f;
+    prev_sp_p_ = 0.0f;
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     hover_thr_est_ = 430.0f;
@@ -355,6 +357,7 @@ class CfEkfController {
   float pad_level_ = 0.0f;
   float alt_ref_m_ = 0.0f;
   float target_native_roll = 0, target_native_pitch = 0;
+  float prev_sp_r_ = 0.0f, prev_sp_p_ = 0.0f;
   float last_eff_thr_ = 0.0f;
   bool land_active_ = false;
   float land_start_thr_ = 0.0f;
@@ -516,7 +519,10 @@ class CfEkfController {
       // integral still removes the steady altitude error.
       const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
       const float trend = clampf(vz - 0.05f, 0.0f, 1.0f);
-      const float air_rate = 110.0f * (i_err - 0.75f * tracking * trend);
+      // 重机智能起飞助推：离地后若仍低于目标 >12cm 且爬升极慢（vz < 0.12m/s），平滑提速积分，消除 21700 电池起飞拖沓与贴地漂移（轻机 vz 快不触发，0 过冲）
+      const float stall_w = clampf((alt_err - 0.12f) / 0.10f, 0.0f, 1.0f) *
+                            clampf((0.12f - vz) / 0.12f, 0.0f, 1.0f) * (1.0f - pad_frac_);
+      const float air_rate = 110.0f * (1.0f + 1.6f * stall_w) * (i_err - 0.75f * tracking * trend);
       const float i_rate = air_rate + pad_frac_ * speed * (160.0f - air_rate);
       hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
       const float feedback = alt_pd + pad_frac_ * pad_assist;
@@ -579,8 +585,18 @@ class CfEkfController {
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
-    float sp_gr = kp_att * (sp_roll - s.roll);
-    float sp_gp = kp_att * (sp_pitch - s.pitch);
+    // 大疆级悬停姿态前馈（仅自动悬停且平滑微调时生效，大阶跃松杆自动抑制，消除高重心 21700 电池 160ms 相位滞后）
+    const float dsp_r = sp_roll - prev_sp_r_;
+    const float dsp_p = sp_pitch - prev_sp_p_;
+    const float ff_a = clampf(dt / (0.040f + dt), 0.0f, 1.0f);
+    prev_sp_r_ += ff_a * dsp_r;
+    prev_sp_p_ += ff_a * dsp_p;
+    const bool smooth_hover =
+        use_pos_hold && s.pz >= 0.20f && (cmd_roll_rad * cmd_roll_rad + cmd_pitch_rad * cmd_pitch_rad) < 1e-6f;
+    const float ff_r = (smooth_hover && fabsf(dsp_r) < 0.03f) ? clampf(dsp_r / (0.040f + dt), -0.6f, 0.6f) : 0.0f;
+    const float ff_p = (smooth_hover && fabsf(dsp_p) < 0.03f) ? clampf(dsp_p / (0.040f + dt), -0.6f, 0.6f) : 0.0f;
+    float sp_gr = kp_att * (sp_roll - s.roll) + 0.25f * ff_r;
+    float sp_gp = kp_att * (sp_pitch - s.pitch) + 0.25f * ff_p;
 
     float er = sp_gr - (gx_rps - s.gx_bias + trim_gx_);
     float ep = sp_gp - (gy_rps - s.gy_bias + trim_gy_);
