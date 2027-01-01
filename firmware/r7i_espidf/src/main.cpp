@@ -715,12 +715,25 @@ static void vision_task(void* arg) {
             }
           }
           const auto jp = tiny_jepa::infer(rgb_s3);
+          // 零样本物理兜底层（Zero-Shot Floor-Edge Guard）：哪怕遇到训练集从未见过的全新物体（人腿/水杯/背包/异形杂物），
+          // 只要在画面正前近距区(rows 8..13, cols 8..15)产生强烈高频结构边缘突变（与平滑地毯反光有本质区别），立刻保守压低正前净空！
+          int strong_edges = 0;
+          for (int y = 8; y <= 13; ++y) {
+            for (int x = 8; x <= 15; ++x) {
+              float lum = 0.3f * rgb_s3[0][y][x] + 0.59f * rgb_s3[1][y][x] + 0.11f * rgb_s3[2][y][x];
+              float lum_r = 0.3f * rgb_s3[0][y][x + 1] + 0.59f * rgb_s3[1][y][x + 1] + 0.11f * rgb_s3[2][y][x + 1];
+              float lum_d = 0.3f * rgb_s3[0][y + 1][x] + 0.59f * rgb_s3[1][y + 1][x] + 0.11f * rgb_s3[2][y + 1][x];
+              if (fabsf(lum - lum_r) + fabsf(lum - lum_d) > 0.24f) ++strong_edges;
+            }
+          }
+          float jc_fused = jp.clr_c;
+          if (strong_edges >= 18) jc_fused = fminf(jc_fused, 0.28f);  // >37% 强结构边缘 -> 必有未知近障，提前绕开！
           g_jepaL = jp.clr_l;
-          g_jepaC = jp.clr_c;
+          g_jepaC = jc_fused;
           g_jepaR = jp.clr_r;
           g_jepaColl = jp.coll;
           g_visDx = jp.clr_l;
-          g_visDy = jp.clr_c;
+          g_visDy = jc_fused;
           g_visConf = jp.clr_r;
 
           // 机载 32x32 2D 占据建图 + BFS 前沿/无碰撞安全返航（Core 0 实时更新，零阻塞飞控！）
@@ -884,7 +897,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v5.7-smart\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.0-zeroshot\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
