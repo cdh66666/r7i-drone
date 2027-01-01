@@ -445,7 +445,12 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
         raise RuntimeError(f"Real drone preflight failed: {st}")
 
     latest_rgb = [None]
+    latest_cam_bgr = [None]
+    jepa_hud = {"mode": "TAKEOFF", "clr": [0.0, 0.0, 0.0], "coll": 0.0, "px": 0.0, "py": 0.0, "alt": 0.0, "steps": 0}
     stop_ev = threading.Event()
+    os.makedirs(VIDEO_DIR, exist_ok=True)
+    ts_tag = time.strftime("%Y%m%d_%H%M%S")
+    video_path = os.path.join(VIDEO_DIR, f"jepa_real_explore_{ts_tag}.mp4")
 
     def cam_reader():
         try:
@@ -464,11 +469,46 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
                         del buf[: e + 2]
                         bgr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
                         if bgr is not None:
+                            latest_cam_bgr[0] = bgr
                             latest_rgb[0] = cv2.cvtColor(cv2.resize(bgr, (64, 64)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         except Exception as ex:
             print(f"[JEPA_CAM] stream ended: {ex}", flush=True)
 
+    def ext_recorder():
+        cap = cv2.VideoCapture(1, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            return
+        writer = cv2.VideoWriter(video_path, cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"H264"), 15.0, (720, 540))
+        if not writer.isOpened():
+            writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (720, 540))
+        frames = 0
+        try:
+            while not stop_ev.is_set():
+                tf = time.monotonic()
+                ok, frm = cap.read()
+                if ok and frm is not None:
+                    frm = cv2.resize(frm, (720, 540), interpolation=cv2.INTER_CUBIC)
+                    # 右下角叠加机载真实前摄画中画 (180x135)
+                    if latest_cam_bgr[0] is not None:
+                        pip = cv2.resize(latest_cam_bgr[0], (180, 135))
+                        frm[540 - 145 : 540 - 10, 720 - 190 : 720 - 10] = pip
+                        cv2.rectangle(frm, (720 - 190, 540 - 145), (720 - 10, 540 - 10), (0, 230, 255), 2)
+                    cv2.rectangle(frm, (0, 0), (720, 40), (12, 18, 28), -1)
+                    lc, cc, rc = jepa_hud["clr"]
+                    txt = f"R7i-JEPA v2 [{jepa_hud['mode']}]  L:{lc:.2f} C:{cc:.2f} R:{rc:.2f}m | Coll:{jepa_hud['coll']:.2f} | Pos:({jepa_hud['px']:+.2f},{jepa_hud['py']:+.2f})m"
+                    cv2.putText(frm, txt, (10, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (80, 245, 255), 1, cv2.LINE_AA)
+                    writer.write(frm)
+                    frames += 1
+                dtf = time.monotonic() - tf
+                if dtf < 1.0 / 15.0:
+                    time.sleep(1.0 / 15.0 - dtf)
+        finally:
+            writer.release(); cap.release()
+            print(f"[JEPA_VIDEO] Saved {video_path} ({frames} frames)", flush=True)
+
     threading.Thread(target=cam_reader, daemon=True).start()
+    rec_t = threading.Thread(target=ext_recorder, daemon=True)
+    rec_t.start()
 
     urllib.request.urlopen(urllib.request.Request("http://192.168.4.1/api/mode?m=3", data=b"", method="POST"), timeout=2.0).read()
     token = st.get("armToken")
@@ -479,11 +519,12 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
     recovery_id = int(st.get("recoveryId") or 0)
     frame = 0
 
-    def send_sp(tx, ty, yaw_cmd=0, h=1, a=45):
+    def send_sp(tx, ty, yaw_cmd=0, h=1, a=40):
         nonlocal frame
         frame += 1
-        ri = int(max(-140, min(140, round(ty / 0.005))))
-        pi = int(max(-140, min(140, round(tx / 0.005))))
+        # 兼容 V4.2+ 的 2.5mm 坐标分辨率
+        ri = int(max(-148, min(148, round(ty / 0.0025))))
+        pi = int(max(-148, min(148, round(tx / 0.0025))))
         q = f"cid={CID}&seq={seq}&frame={frame}&recovery={recovery_id}&v=0&r={ri}&p={pi}&h={int(h)}&y={int(yaw_cmd)}&a={int(a)}"
         try:
             http_post(f"/api/thr?{q}", timeout=0.6)
@@ -513,18 +554,24 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
             if abs(float(s.get("roll") or 0)) > 25.0 or abs(float(s.get("pitch") or 0)) > 25.0:
                 break
 
-            if latest_rgb[0] is not None and (now - last_plan) >= 0.20:
+            if latest_rgb[0] is not None and (now - last_plan) >= 0.25:
                 last_plan = now
                 df, dr, dyaw, info = planner.plan_step(latest_rgb[0], px, py, yaw_rad)
+                jepa_hud.update(mode=info["mode"], clr=info["clear_lcr_m"], coll=info["coll_prob"], px=px, py=py, alt=float(s.get("altEst") or 0)/10.0, steps=planner.step_cnt)
+                print(
+                    f"[JEPA_REAL #{planner.step_cnt:02d}] mode={info['mode']} clr={[round(x,2) for x in info['clear_lcr_m']]} "
+                    f"coll={info['coll_prob']:.2f} act=(df={df:+.2f},dyaw={dyaw:+.2f}) pos=({px:+.2f},{py:+.2f})",
+                    flush=True,
+                )
                 if info["mode"] == "DONE":
                     print("[JEPA] Full room explored & homed!", flush=True)
                     break
                 c, sn = math.cos(yaw_rad), math.sin(yaw_rad)
-                nx = px + (c * df - sn * dr)
-                ny = py + (sn * df + c * dr)
+                nx = px + (c * df - sn * dr) * 0.55
+                ny = py + (sn * df + c * dr) * 0.55
                 if math.hypot(nx, ny) <= bound_r:
                     sp_x, sp_y = nx, ny
-                yaw_rate_cmd = int(max(-500, min(500, dyaw * 750)))
+                yaw_rate_cmd = int(max(-450, min(450, dyaw * 600)))
 
             send_sp(sp_x, sp_y, yaw_rate_cmd, h=1, a=45)
             time.sleep(0.05)
@@ -546,7 +593,9 @@ def run_real_drone(duration_s=45.0, bound_r=0.80):
                 break
             time.sleep(0.05)
     finally:
+        time.sleep(0.8)
         stop_ev.set()
+        rec_t.join(timeout=3.0)
         try:
             urllib.request.urlopen(urllib.request.Request("http://192.168.4.1/api/mode?m=0", data=b"", method="POST"), timeout=2.0).read()
         except Exception:
