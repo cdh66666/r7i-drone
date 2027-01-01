@@ -1219,17 +1219,17 @@ def read_wlan2_signal(alias="WLAN 2"):
             timeout=2,
             creationflags=subprocess.CREATE_NO_WINDOW,
             stderr=subprocess.DEVNULL,
-        ).decode("ascii", errors="replace")
+        ).decode("utf-8", errors="replace")
         m = re.search(r"(?mi)^[^:\r\n]+:[ \t]*" + re.escape(alias) + r"[ \t]*\r?$", out)
         if not m:
             return info
         block = re.split(r"\r?\n[ \t]*\r?\n", out[m.end() :].lstrip("\r\n"), maxsplit=1)[0]
         for key, pat, cast in [
             ("ssid", r"(?mi)^\s*SSID\s*:\s*(.*?)\s*$", str),
-            ("signalPct", r"(?mi)^\s*Signal\s*:\s*(\d+)\s*%", int),
+            ("signalPct", r"(?mi)^\s*(?:Signal|信号)\s*:\s*(\d+)\s*%", int),
             ("rssiDbm", r"(?mi)^\s*Rssi\s*:\s*(-?\d+)", int),
-            ("channel", r"(?mi)^\s*Channel\s*:\s*(\d+)", int),
-            ("rxMbps", r"(?mi)^\s*Receive rate \(Mbps\)\s*:\s*([0-9.]+)", float),
+            ("channel", r"(?mi)^\s*(?:Channel|信道)\s*:\s*(\d+)", int),
+            ("rxMbps", r"(?mi)^\s*(?:Receive rate \(Mbps\)|接收速率\(Mbps\)|接收速率)\s*:\s*([0-9.]+)", float),
         ]:
             hit = re.search(pat, block)
             if hit:
