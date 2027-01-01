@@ -734,6 +734,9 @@ static int telemetry(char* b, size_t len, bool full) {
       (unsigned long)t.outputUs);
   if (n <= 0 || (size_t)n + 2 > len) return -1;
   if (full) {
+    int staRssi = 0;
+    wifi_sta_list_t stas = {};
+    if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
                      ",\"ver\":\"r7i-hover-v2.8-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
@@ -743,7 +746,7 @@ static int telemetry(char* b, size_t len, bool full) {
                      "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,"
                      "\"tofEvents\":%lu,\"tofDup\":%lu,\"tofErr\":%lu,\"tofCounter\":%d,"
                      "\"rangeMm\":%d,\"tofPin\":%d,\"tofPll\":%u,"
-                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d,\"vin\":%d",
+                     "\"baroOk\":%d,\"baroTempC\":%.1f,\"imuTempC\":%.1f,\"chargeMode\":%d,\"vin\":%d,\"staRssi\":%d",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
                      (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
@@ -751,7 +754,8 @@ static int telemetry(char* b, size_t len, bool full) {
                      g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
                      (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
                      f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll, g_hw.baro_ok ? 1 : 0,
-                     (double)g_baroTempC, (double)g_imuTempC, g_chargeMode ? 1 : 0, g_vinPlugged ? 1 : 0);
+                     (double)g_baroTempC, (double)g_imuTempC, g_chargeMode ? 1 : 0, g_vinPlugged ? 1 : 0,
+                     staRssi);
     if (k <= 0 || (size_t)(n + k) + 2 > len) return -1;
     n += k;
   }

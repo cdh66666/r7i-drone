@@ -44,8 +44,8 @@
       <div class="sub" id="dbm">估算 RSSI：-- dBm</div>
     </div>
     <div class="box">
-      <div class="k">本轮最高信号峰值</div>
-      <div class="v good" id="peak">--%</div>
+      <div class="k">本轮最高峰值（dBm / %）</div>
+      <div class="v good" id="peak">--</div>
     </div>
     <div class="box">
       <div class="k">UDP 延迟 / 近期丢包</div>
@@ -62,9 +62,9 @@
 </div>
 <script>
 const hist = [];
-let peak = 0, lastDrop = null;
+let peakPct = 0, peakDbm = -120, lastDrop = null;
 const cv = document.getElementById("chart"), ctx = cv.getContext("2d");
-document.getElementById("resetPeak").onclick = () => { peak = 0; hist.length = 0; document.getElementById("peak").textContent = "--%"; };
+document.getElementById("resetPeak").onclick = () => { peakPct = 0; peakDbm = -120; hist.length = 0; document.getElementById("peak").textContent = "--"; };
 
 function draw() {
   const w = cv.width, h = cv.height;
@@ -94,21 +94,22 @@ async function tick() {
     const p = d.signalPct;
     const el = document.getElementById("pct");
     if (p != null) {
-      el.textContent = p + "%";
+      el.textContent = (d.rssiDbm != null ? d.rssiDbm + " dBm" : p + "%");
       el.className = "big " + (p >= 75 ? "good" : p >= 50 ? "mid" : "bad");
-      if (p > peak) { peak = p; document.getElementById("peak").textContent = peak + "%"; }
+      if (d.rssiDbm != null && d.rssiDbm > peakDbm) { peakDbm = d.rssiDbm; peakPct = p; document.getElementById("peak").textContent = peakDbm + " dBm"; }
+      else if (d.rssiDbm == null && p > peakPct) { peakPct = p; document.getElementById("peak").textContent = peakPct + "%"; }
       hist.push(p); if (hist.length > 120) hist.shift();
       draw();
     } else {
       el.textContent = "离线"; el.className = "big bad";
     }
-    document.getElementById("dbm").textContent = `估算 RSSI：${d.rssiDbm ?? "--"} dBm · 信道 ${d.channel ?? "--"} · ${d.rxMbps ?? "--"} Mbps`;
+    document.getElementById("dbm").textContent = `信号强度：${p ?? "--"}% · 来源：${d.adapter || "--"} · 信道 ${d.channel ?? "--"}`;
     const dropDelta = (lastDrop != null && d.droppedUdp != null) ? Math.max(0, d.droppedUdp - lastDrop) : 0;
     lastDrop = d.droppedUdp;
     document.getElementById("udp").textContent = `${d.udpAgeMs ?? "--"} ms / +${dropDelta}`;
     document.getElementById("meta").textContent = `${d.ssid || "未连接"} · ${d.ver || "--"} · 发射功率 ${d.txPwr ? (d.txPwr/4).toFixed(1) + " dBm" : "--"} · ${d.linkState || "--"}`;
   } catch (e) {}
-  setTimeout(tick, 400);
+  setTimeout(tick, 180);
 }
 tick();
 </script>

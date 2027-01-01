@@ -1320,7 +1320,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.station.snapshot(q.get("cid")))
         if path == "/api/rssi":
             snap = self.station.snapshot()
-            sig = read_wlan2_signal(os.environ.get("R7I_ADAPTER", "WLAN 2"))
+            board_rssi = None
+            try:
+                with urllib.request.urlopen(f"http://{DRONE_IP}/api/state", timeout=0.35) as r:
+                    st = json.loads(r.read().decode("utf-8", errors="replace"))
+                    if isinstance(st.get("staRssi"), (int, float)) and st["staRssi"] < 0:
+                        board_rssi = int(st["staRssi"])
+            except Exception:
+                pass
+            if board_rssi is not None:
+                # 将实时 dBm (-100..-35) 线性映射为直观 0..100%，零缓存毫秒级响应
+                pct = max(0, min(100, round((board_rssi + 100) * 100 / 60)))
+                sig = {
+                    "adapter": "ESP32-S3 射频实时直读",
+                    "ssid": "R7i-Drone",
+                    "signalPct": pct,
+                    "rssiDbm": board_rssi,
+                    "channel": snap.get("apCh"),
+                    "rxMbps": None,
+                }
+            else:
+                sig = read_wlan2_signal(os.environ.get("R7I_ADAPTER", "WLAN 2"))
             sig.update({
                 "online": snap.get("online", False),
                 "udpAgeMs": snap.get("udpAgeMs"),
