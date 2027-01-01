@@ -576,7 +576,7 @@ class CfEkfController {
       float sp_vy = clampf(clampf(kp_pos * air * ey_raw * e_soft, -0.6f, 0.6f) + cmd_vy, -0.75f, 0.75f);
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
-      float w_i = auth * w_pos * air * (1.0f - pilot);
+      float w_i = auth * w_pos * air;
       ivx_ = clampf(ivx_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evx * dt * w_i, -0.14f, 0.14f);
       ivy_ = clampf(ivy_ * (1.0f - (1.0f - w_i) * 4.0f * dt) + ki_vel * evy * dt * w_i, -0.14f, 0.14f);
       const float tilt_x = kp_vel * evx + ivx_, tilt_y = kp_vel * evy + ivy_;
