@@ -40,6 +40,9 @@ static volatile float g_mapTgtX = 0.0f, g_mapTgtY = 0.0f;
 static volatile uint8_t g_mapMode = 0;  // 0=探索, 1=BFS安全返航, 2=已回原点降落
 static uint32_t g_autoStartMs = 0;
 static float g_autoPx = 0.0f, g_autoPy = 0.0f, g_autoVx = 0.0f, g_autoVy = 0.0f, g_autoYaw = 0.0f, g_autoBias = 1.0f;
+static bool g_autoAvoidLatch = false;
+static float g_stuckRefX = 0.0f, g_stuckRefY = 0.0f;
+static uint32_t g_stuckMs = 0;
 
 // Single writer: core 1 owns the estimator; core 0 exchanges bounded snapshots.
 static portMUX_TYPE mutexFlight = portMUX_INITIALIZER_UNLOCKED;
@@ -288,84 +291,99 @@ static void ctrl_task(void* arg) {
       const int trajMode = (g_visMode == 4 && cmd.mode == 1) ? 1 : 0;
       float spPx = posMode ? (cmd.roll * 0.0025f) : 0.0f;
       float spPy = posMode ? (cmd.pitch * 0.0025f) : 0.0f;
+      float ffVx = 0.0f, ffVy = 0.0f;
       float yawInCmd = cmd.yaw * 0.001f;
       if (autoJepa) {
-        // 路线 B：纯机载 ESP32-S3 2D 建图 + BFS 前沿探索 + 无碰撞自动安全返航原点（彻底脱离电脑！）
+        // V6.1-cinema-ai：电影级滑轨自主探索（速度前馈 + 迟滞防抖 + 柔和偏航<=0.42rad/s + 死角自动脱困）
         const auto bs = g_ekf.bodyState();
         if (bs.pz < 0.25f) {
           g_autoPx = bs.px; g_autoPy = bs.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
+          g_autoAvoidLatch = false;
+          g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
         } else {
           const float jl = g_jepaL, jc = g_jepaC, jr = g_jepaR;
           const int32_t run_ms = (int32_t)(now_ms - g_autoStartMs);
-          // 1. 起飞后前 2.6 秒先原地柔和左右环视（左看 1.3s + 右看 1.3s），建好周边全景图再出发，绝不盲飞！
           float vxt = 0.0f, vyt = 0.0f, yr_t = 0.0f;
-          if (run_ms >= 0 && run_ms < 2600) {
-            vxt = 0.0f;
-            vyt = 0.0f;
-            yr_t = (run_ms < 1300) ? 0.65f : -0.65f;
+          // 1. 起飞前 2.8s 柔和左右环视（<=0.42 rad/s，相机清晰不晃机身）
+          if (run_ms >= 0 && run_ms < 2800) {
+            yr_t = (run_ms < 1400) ? 0.40f : -0.40f;
+            g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
           } else {
-            // 2. 分级丝滑避障：<0.34m 强弧线绕开（不擦椅腿），0.34~0.48m 提前轻打舵绕行，>0.48m 0.32m/s 大胆巡航！
-            const bool hard_avoid = (jc < 0.34f);
-            const bool soft_avoid = (!hard_avoid && jc < 0.48f);
-            if ((hard_avoid || soft_avoid) && fabsf(jl - jr) > 0.05f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
+            // 2. 施密特迟滞避障（<0.32m 触发，>0.44m 才解除），彻底杜绝边界反复横跳抖动！
+            if (jc < 0.32f) g_autoAvoidLatch = true;
+            else if (jc > 0.44f) g_autoAvoidLatch = false;
+            const bool hard_avoid = g_autoAvoidLatch;
+            const bool soft_avoid = (!hard_avoid && jc < 0.50f);
+            if ((hard_avoid || soft_avoid) && fabsf(jl - jr) > 0.06f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
+
+            // 3. 死角自动脱困：若 3.5 秒内位移 < 15cm，柔和转向开阔侧脱困
+            if (hypotf(bs.px - g_stuckRefX, bs.py - g_stuckRefY) > 0.15f) {
+              g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
+            }
+            const bool stuck_escape = ((int32_t)(now_ms - g_stuckMs) > 3500) && (g_mapMode == 0);
+
             float dx_t = g_mapTgtX - bs.px, dy_t = g_mapTgtY - bs.py;
             float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
-            float des_yaw = (dist_t > 0.20f) ? atan2f(dy_t, dx_t) : bs.yaw;
+            float des_yaw = (dist_t > 0.22f) ? atan2f(dy_t, dx_t) : bs.yaw;
             float yerr = des_yaw - bs.yaw;
             while (yerr > 3.14159265f) yerr -= 6.28318531f;
             while (yerr < -3.14159265f) yerr += 6.28318531f;
+
             if (g_mapMode == 2) {
-              vxt = (0.0f - bs.px) * 0.8f;
-              vyt = (0.0f - bs.py) * 0.8f;
+              vxt = (0.0f - bs.px) * 0.6f;
+              vyt = (0.0f - bs.py) * 0.6f;
               yr_t = 0.0f;
-            } else if (hard_avoid) {
+            } else if (hard_avoid || stuck_escape) {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-              const float vf_t = (jc < 0.22f) ? -0.06f : 0.04f;
-              const float vl_t = 0.16f * g_autoBias;
+              const float vf_t = (jc < 0.20f) ? -0.05f : 0.04f;
+              const float vl_t = 0.12f * g_autoBias;
               vxt = cy * vf_t - sy * vl_t;
               vyt = sy * vf_t + cy * vl_t;
-              yr_t = 0.72f * g_autoBias;
+              yr_t = 0.42f * g_autoBias;
             } else if (soft_avoid) {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-              const float vf_t = 0.22f;
-              const float vl_t = 0.08f * g_autoBias;
+              const float vf_t = 0.20f;
+              const float vl_t = 0.07f * g_autoBias;
               vxt = cy * vf_t - sy * vl_t;
               vyt = sy * vf_t + cy * vl_t;
-              yr_t = 0.36f * g_autoBias;
-            } else if (dist_t > 0.20f) {
-              const float spd = fminf(0.32f, fmaxf(0.22f, dist_t * 0.80f));
+              yr_t = 0.28f * g_autoBias;
+            } else if (dist_t > 0.22f) {
+              const float spd = fminf(0.30f, fmaxf(0.20f, dist_t * 0.75f));
               vxt = (dx_t / dist_t) * spd;
               vyt = (dy_t / dist_t) * spd;
-              yr_t = fmaxf(-0.52f, fminf(0.52f, yerr * 0.85f));
+              yr_t = fmaxf(-0.38f, fminf(0.38f, yerr * 0.75f));
             } else {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-              vxt = cy * 0.28f;
-              vyt = sy * 0.28f;
-              yr_t = 0.16f * g_autoBias;
+              vxt = cy * 0.26f;
+              vyt = sy * 0.26f;
+              yr_t = 0.14f * g_autoBias;
             }
           }
-          const float dv = 0.58f * dt_s;
+          // 电影级柔和加减速（0.28 m/s²，绝不猛点头！）+ 柔和偏航滤波
+          const float dv = 0.28f * dt_s;
           g_autoVx += fmaxf(-dv, fminf(dv, vxt - g_autoVx));
           g_autoVy += fmaxf(-dv, fminf(dv, vyt - g_autoVy));
-          g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 6.0f * dt_s);
+          g_autoYaw += (yr_t - g_autoYaw) * fminf(1.0f, 3.5f * dt_s);
           g_autoPx += g_autoVx * dt_s;
           g_autoPy += g_autoVy * dt_s;
           const float dx = g_autoPx - bs.px, dy = g_autoPy - bs.py;
           const float lead = sqrtf(dx * dx + dy * dy);
-          if (lead > 0.32f) {
-            g_autoPx = bs.px + dx * (0.32f / lead);
-            g_autoPy = bs.py + dy * (0.32f / lead);
+          if (lead > 0.22f) {
+            g_autoPx = bs.px + dx * (0.22f / lead);
+            g_autoPy = bs.py + dy * (0.22f / lead);
           }
           yawInCmd = g_autoYaw;
         }
-        // 关键修复：mounted_frame.h 中 bodyState().px = s.py, bodyState().py = s.px，传入 mixBody 必须交换 (g_autoPy, g_autoPx)！
+        // mounted_frame.h 坐标交换：spPx/ffVx 对应 native X (= body Y)，spPy/ffVy 对应 native Y (= body X)
         spPx = g_autoPy;
         spPy = g_autoPx;
+        ffVx = g_autoVy;
+        ffVy = g_autoVx;
       }
       const float cRoll = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.roll * 0.001f);
       const float cPitch = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.pitch * 0.001f);
       done = g_ekf.mixBody(cmd.thrust, rates[0], rates[1], dt_s, motors, cRoll,
-                           cPitch, cmd.mode, yawInCmd, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode);
+                           cPitch, cmd.mode, yawInCmd, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode, ffVx, ffVy);
     } else
       g_ekf.resetIntegrators();
     bool enabled;
@@ -728,13 +746,14 @@ static void vision_task(void* arg) {
           }
           float jc_fused = jp.clr_c;
           if (strong_edges >= 18) jc_fused = fminf(jc_fused, 0.28f);  // >37% 强结构边缘 -> 必有未知近障，提前绕开！
-          g_jepaL = jp.clr_l;
-          g_jepaC = jc_fused;
-          g_jepaR = jp.clr_r;
-          g_jepaColl = jp.coll;
-          g_visDx = jp.clr_l;
-          g_visDy = jc_fused;
-          g_visConf = jp.clr_r;
+          // 三帧时域平滑滤波（EMA 0.45）：彻底消除单帧曝光/运动模糊毛刺，让避障决策丝滑无颤动！
+          g_jepaL = 0.55f * g_jepaL + 0.45f * jp.clr_l;
+          g_jepaC = 0.55f * g_jepaC + 0.45f * jc_fused;
+          g_jepaR = 0.55f * g_jepaR + 0.45f * jp.clr_r;
+          g_jepaColl = 0.55f * g_jepaColl + 0.45f * jp.coll;
+          g_visDx = g_jepaL;
+          g_visDy = g_jepaC;
+          g_visConf = g_jepaR;
 
           // 机载 32x32 2D 占据建图 + BFS 前沿/无碰撞安全返航（Core 0 实时更新，零阻塞飞控！）
           Snapshot snap;
@@ -897,7 +916,7 @@ static int telemetry(char* b, size_t len, bool full) {
     wifi_sta_list_t stas = {};
     if (esp_wifi_ap_get_sta_list(&stas) == ESP_OK && stas.num > 0) staRssi = stas.sta[0].rssi;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.0-zeroshot\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.1-cinema-ai\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

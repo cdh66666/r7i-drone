@@ -396,7 +396,8 @@ class CfEkfController {
   // 2 latched descent. traj_mode=1 runs onboard 250Hz analytic Taiji (zero Wi-Fi step jitter!).
   bool computeMixer(float sp_px, float sp_py, float base_thr_pm, float gx_rps, float gy_rps, float dt,
                     int out[4], float cmd_roll_rad = 0.0f, float cmd_pitch_rad = 0.0f, int hover_mode = 0,
-                    float cmd_yaw_rps = 0.0f, float gz_rps = 0.0f, float alt_sp_m = 0.45f, int traj_mode = 0) {
+                    float cmd_yaw_rps = 0.0f, float gz_rps = 0.0f, float alt_sp_m = 0.45f, int traj_mode = 0,
+                    float ext_ff_vx = 0.0f, float ext_ff_vy = 0.0f) {
     for (int i = 0; i < 4; ++i) out[i] = 0;
     if (!(dt > 0.0f && dt <= 0.02f) || !isfinite(s.roll) || !isfinite(s.pitch) || !isfinite(s.yaw) ||
         !isfinite(s.pz) || !isfinite(gx_rps) || !isfinite(gy_rps) || !isfinite(gz_rps) || !isfinite(s.px) ||
@@ -682,6 +683,9 @@ class CfEkfController {
         const float a_sp = dt / (0.065f + dt);
         sp_px_f_ += a_sp * (sp_px - sp_px_f_);
         sp_py_f_ += a_sp * (sp_py - sp_py_f_);
+        // V6.1-cinema-ai：支持机载自主巡航传入平滑速度前馈，消除“动起来滞后猛点头”！
+        ff_vx = ext_ff_vx;
+        ff_vy = ext_ff_vy;
       }
 
       const float ex_raw = hold_x_ + sp_px_f_ - s.px;
