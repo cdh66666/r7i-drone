@@ -82,11 +82,14 @@ const owns = () =>
   session !== null && st.owner && sessionBoot === st.boot && session === st.armSeq && st.arm === 1;
 const mine = () => owns() && alive() && !st.controlPaused;
 const flying = () => mine() && st.hov === 1 && !land && !st.requiresNeutral && !st.fault;
+// 定点模式的两个通道编码坐标，不能把手飞速度键当作绝对位置。
+const planarKey = (k) => ["w", "a", "s", "d"].includes(k);
 function release(reason) {
   resetLocal();
   navigator.sendBeacon("/api/stop?unload=1&cid=" + cid + "&reason=" + reason);
 }
 function clearMotion() {
+  boost = false;
   keys.clear();
   turn.clear();
   cancelHold();
@@ -121,11 +124,9 @@ function resetLocal() {
   session = sessionBoot = null;
   originYaw = null;
   arming = false;
-  keys.clear();
-  turn.clear();
+  clearMotion();
   goal = 45;
   land = false;
-  cancelHold();
 }
 async function emergency() {
   resetLocal();
@@ -211,8 +212,8 @@ async function command() {
   }
   const id = serial,
     seq = session;
-  const rx = direction("d", "a"),
-    py = direction("s", "w");
+  const rx = st.visMode === 3 ? 0 : direction("d", "a"),
+    py = st.visMode === 3 ? 0 : direction("s", "w");
   // 普通档 95（斜向 67），按住 Shift 加速档 148（斜向 105）
   const stickAmp = boost ? (rx && py ? 105 : 148) : (rx && py ? 67 : 95);
   const rawYaw = turn.tick(
@@ -220,11 +221,13 @@ async function command() {
     clock(),
     flying() && !document.hidden && st.imuAge <= 15 && clock() - seen < 210,
   );
-  // 提升长按持续偏航手感：普通档 680 mrad/s，按住 Shift 加速至 800 mrad/s；点按 10° 自动保持精准
-  const yawCmd =
-    turn.target === null && rawYaw !== 0
-      ? Math.sign(rawYaw) * (boost ? 800 : 680)
-      : rawYaw;
+  // 180ms 内点转沿用 TurnInput 的 400 mrad/s 上限。判为长按后再用
+  // 200ms 平滑过渡至持续转速，避免点按时先给满速、松手又降速。
+  let yawCmd = rawYaw;
+  if (turn.target === null && rawYaw !== 0) {
+    const t = Math.max(0, Math.min(1, (clock() - turn.downAt - 180) / 200));
+    yawCmd = Math.round(rawYaw + (Math.sign(rawYaw) * (boost ? 800 : 680) - rawYaw) * t * t * (3 - 2 * t));
+  }
   const q = new URLSearchParams({
     cid,
     seq,
@@ -246,8 +249,7 @@ async function command() {
 function descend() {
   if (mine() && !land) {
     land = true;
-    keys.clear();
-    turn.clear();
+    clearMotion();
     command();
     render();
   }
@@ -260,7 +262,7 @@ function adjust(d) {
   }
 }
 function key(k, down) {
-  if (down && !flying()) return;
+  if (down && (!flying() || (st.visMode === 3 && planarKey(k)))) return;
   if (down === keys.has(k)) return;
   if (k === "q" || k === "e") {
     const sign = k === "q" ? -1 : 1;
@@ -362,10 +364,7 @@ window.addEventListener("keyup", (e) => {
   key(keyName(e), false);
 });
 function neutral() {
-  cancelHold();
-  boost = false;
-  keys.clear();
-  turn.clear();
+  clearMotion();
   if (mine()) command();
 }
 window.addEventListener("blur", neutral);
@@ -609,7 +608,8 @@ async function poll() {
       live = [];
     }
   }
-  setTimeout(poll, 70);
+  // 仅在偏航期间加快本机遥测反馈；HTTP 状态请求不触发机端轮询。
+  setTimeout(poll, turn.dir ? 35 : 70);
 }
 async function flowPoll() {
   try {
@@ -773,7 +773,7 @@ function render() {
   $("down").disabled = !flying() || st.altEst < 110 || goal <= 15;
   $("up").disabled = !flying() || st.altEst < 110 || goal >= 150;
   for (const el of all("[data-key]")) {
-    el.disabled = !flying();
+    el.disabled = !flying() || (st.visMode === 3 && planarKey(el.dataset.key));
     const moving = turn.rate !== 0 && el.dataset.key === (turn.rate < 0 ? "q" : "e");
     el.classList.toggle("pressed", keys.has(el.dataset.key) || moving);
   }
@@ -1024,6 +1024,7 @@ function drawPath(rows, d) {
     rows.length && !rows.some(good) ? "位置无有效来源" : "半径 " + Math.round(ext * 100) + " cm",
   );
   const ratio = (b - 12) / ext;
+  $("xy").dataset.pxPerM = String(ratio);
   for (let i = 1; i <= 3; i++) {
     c.beginPath();
     c.arc(a, b, (ext * ratio * i) / 3, 0, Math.PI * 2);
@@ -1197,21 +1198,33 @@ if ($("otaFile")) {
 $("xy").addEventListener("click", (e) => {
   if (!flying() || st.visMode !== 3) return;
   const rect = $("xy").getBoundingClientRect();
-  const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
-  const ny = (0.5 - (e.clientY - rect.top) / rect.height) * 2;
-  const cmdR = Math.max(-1000, Math.min(1000, Math.round(nx * 400)));
-  const cmdP = Math.max(-1000, Math.min(1000, Math.round(ny * 400)));
+  const scale = Number($("xy").dataset.pxPerM);
+  if (!Number.isFinite(scale) || scale <= 0) return;
+  // 与机端和 jepa_explorer 的 m=3 约定一致，r 为前方 X、p 为右方 Y。
+  // 复用轨迹图实际比例，每格 5mm，保留原点击指令的 ±400 格上限。
+  const toGrid = (px) => Math.max(-400, Math.min(400, Math.round(px / (scale * 0.005))));
+  const cmdR = toGrid(rect.top + rect.height / 2 - e.clientY);
+  const cmdP = toGrid(e.clientX - rect.left - rect.width / 2);
   const q = new URLSearchParams({
     cid, seq: session, frame: ++frame, recovery: st.recoveryId || 0,
     v: 0, h: 1, a: goal, r: cmdR, p: cmdP, y: 0,
   });
   request("/api/thr?" + q, true, 400)
-    .then(() => warn("Click-to-Go 已下发目标偏移 (" + (cmdP * 0.25).toFixed(0) + ", " + (cmdR * 0.25).toFixed(0) + ") cm", 2000))
+    .then(() => warn("定点指令已提交 (" + (cmdR * 0.5).toFixed(1) + ", " + (cmdP * 0.5).toFixed(1) + ") cm", 2000))
     .catch((err) => warn("Click-to-Go 失败 · " + err.message, 2500));
 });
 poll();
 flowPoll();
 setInterval(render, 85);
-setInterval(() => {
-  if (mine()) command();
-}, 100);
+// 按键、松手和急停仍立即发送；周期刷新只允许一个未完成的请求，
+// 避免本地 HTTP 堵塞时堆积旧指令。无线发射节拍由 GCS 独立维护。
+let refreshing = false;
+setInterval(async () => {
+  if (!mine() || refreshing) return;
+  refreshing = true;
+  try {
+    await command();
+  } finally {
+    refreshing = false;
+  }
+}, 40);

@@ -50,6 +50,13 @@ int main() {
     b.warm(.15f);
     a.step(0, .15f, 0, 0, 160, sign * .060f, 0);
     b.step(0, .15f, 0, 0, 160, 0, sign * .060f);
+    // 首毫秒检查连续目标方向，允许电机差分尚小于整数分辨率。
+    CHECK(-a.f.target_native_pitch * sign > 0 && -b.f.target_native_roll * sign > 0);
+    CHECK(a.right() * sign >= 0 && b.noseUp() * sign >= 0);
+    for (int i = 1; i < 20; ++i) {
+      a.step(i, .15f, 0, 0, 160, sign * .060f, 0);
+      b.step(i, .15f, 0, 0, 160, 0, sign * .060f);
+    }
     CHECK(a.right() * sign > 0 && abs(a.noseUp()) <= 2);
     CHECK(b.noseUp() * sign > 0 && abs(b.right()) <= 2);
     Fixture c;

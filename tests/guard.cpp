@@ -48,6 +48,9 @@ int main() {
                            "0,-151,0,1,0,45,1,2,900",
                            "0,0,0,1,0,45,1,2,0"};
   for (auto packet : invalid) CHECK(!decode(packet, a));
+  CHECK(decode("0,-1000,1000,1,0,45,1,2,900", a, true));
+  CHECK(!decode("0,-1001,0,1,0,45,1,2,900", a, true));
+  CHECK(!decode("0,0,151,0,0,45,1,2,900", a, true));
   CHECK(!g.arm(899, 1, 4000, h));
   CHECK(!g.arm(900, 1, 1000, h));
   CHECK(g.arm(900, 1, 4000, h));
@@ -96,6 +99,21 @@ int main() {
   h.height = 0.01f;
   CHECK(g.arm(900, 12, 20000, h));
   g.check(20501, h);
+  CHECK(!g.armed);
+  // 长返航时丢光流也必须降落，不能因命令年龄已超过普通模式上限而在空中立即切断。
+  g.stop(14);
+  CHECK(g.arm(900, 15, 22000, h));
+  a.seq = 15;
+  CHECK(g.accept(a, 22020));
+  h.height = .45f;
+  g.check(23000, h, true);
+  CHECK(g.armed && g.cmd.mode == 1 && g.fault == LINK);
+  h.flowAge = 351;
+  g.check(36000, h, true);
+  CHECK(g.armed && g.cmd.mode == 2 && g.fault == FLOW);
+  a.frame++;
+  CHECK(!g.accept(a, 36001));
+  g.check(46001, h, true);
   CHECK(!g.armed);
   puts("PASS command framing, arm, idle landing, stale commands, loss, lockout");
 }

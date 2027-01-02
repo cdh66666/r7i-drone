@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "esp_attr.h"
 #include "esp_idf_version.h"
 #include "driver/spi_master.h"
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
@@ -16,15 +17,13 @@
 #include "freertos/task.h"
 #include "r7i_pins.h"
 
-// Native ESP-IDF 6.x Hardware Peripheral Drivers for R7i v26b:
-// - QMI8658A IMU: Hardware SPI2 (3-wire half-duplex, 8 MHz)
-// - PMW3901 Flow: Hardware SPI3 (4-wire full-duplex, 2 MHz)
-// - VL53L1X ToF:  Hardware I2C0 (400 kHz)
-// - VBAT:         Hardware ADC1_CH1 (GPIO2)
+// QMI8658A 优先使用独占 SPI2（三线半双工 8 MHz），握手失败时切换到独占 I2C1（1 MHz）。
+// PMW3901 独占 SPI3，VL53L1X、气压计和相机共用 I2C0，与 IMU 总线分离。
 class SensorsHw {
  public:
   bool imu_ok = false;
   bool imu_is_spi = false;
+  uint32_t imu_errors = 0;
   uint8_t spi_who_dbg = 0;
   uint8_t spi_diag[4] = {0, 0, 0, 0};
   bool flow_ok = false;
@@ -32,50 +31,6 @@ class SensorsHw {
   bool baro_ok = false;
   float baro_temp_c = 0.0f;
   float imu_temp_c = 0.0f;
-
-  // Async non-blocking I2C1 hardware FIFO double-buffer
-  volatile bool imu_async_ready = false;
-  volatile bool imu_async_busy = false;
-  uint8_t imu_rx_buf_[12] = {};
-  uint8_t imu_reg_tx_ = 0x35;
-
-  static bool IRAM_ATTR on_i2c_done_cb(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* edata,
-                                       void* user_ctx) {
-    SensorsHw* self = (SensorsHw*)user_ctx;
-    self->imu_async_busy = false;
-    self->imu_async_ready = true;
-    return false;
-  }
-
-  // Kick off a non-blocking 12-byte I2C1 hardware FIFO read (returns in <10 us!)
-  void kickImuAsync() {
-    if (!imu_ok || !imu_i2c_dev_ || imu_async_busy) return;
-    imu_async_busy = true;
-    if (i2c_master_transmit_receive(imu_i2c_dev_, &imu_reg_tx_, 1, imu_rx_buf_, 12, -1) != ESP_OK) {
-      imu_async_busy = false;
-    }
-  }
-
-  // Consume the latest completed 12-byte IMU buffer (zero bus wait, <2 us!)
-  bool consumeImuAsync(float a_g[3], float g_rps[3]) {
-    if (!imu_async_ready) return false;
-    imu_async_ready = false;
-    const uint8_t* b = imu_rx_buf_;
-    int16_t ax = (int16_t)((uint16_t)b[1] << 8 | b[0]);
-    int16_t ay = (int16_t)((uint16_t)b[3] << 8 | b[2]);
-    int16_t az = (int16_t)((uint16_t)b[5] << 8 | b[4]);
-    int16_t gx = (int16_t)((uint16_t)b[7] << 8 | b[6]);
-    int16_t gy = (int16_t)((uint16_t)b[9] << 8 | b[8]);
-    int16_t gz = (int16_t)((uint16_t)b[11] << 8 | b[10]);
-    a_g[0] = ax / 4096.0f;
-    a_g[1] = ay / 4096.0f;
-    a_g[2] = az / 4096.0f;
-    constexpr float G2R = 0.0174532925f / 64.0f;
-    g_rps[0] = gx * G2R;
-    g_rps[1] = gy * G2R;
-    g_rps[2] = gz * G2R;
-    return true;
-  }
 
   bool initImuOnly() {
     initImu();
@@ -96,10 +51,16 @@ class SensorsHw {
     return imu_ok;
   }
 
-  bool readImu(float a_g[3], float g_rps[3]) {
+  // 在当前 DRDY 周期取完整样本。测温帧从 0x33 连读，避免在控制段再发一笔事务。
+  bool IRAM_ATTR readImu(float a_g[3], float g_rps[3], bool readTemp = false) {
     if (!imu_ok) return false;
-    uint8_t b[12] = {};
-    if (!imuReadRegs(0x35, b, 12)) return false;
+    alignas(4) uint8_t raw[16];
+    if (!imuReadRegs(readTemp ? 0x33 : 0x35, raw, readTemp ? 14 : 12, 2)) {
+      __atomic_fetch_add(&imu_errors, 1u, __ATOMIC_RELAXED);
+      return false;  // 不补读，不把上一帧当成新样本
+    }
+    if (readTemp) imu_temp_c = (int16_t)((uint16_t)raw[1] << 8 | raw[0]) * (1.0f / 256.0f);
+    const uint8_t* b = raw + (readTemp ? 2 : 0);
     int16_t ax = (int16_t)((uint16_t)b[1] << 8 | b[0]);
     int16_t ay = (int16_t)((uint16_t)b[3] << 8 | b[2]);
     int16_t az = (int16_t)((uint16_t)b[5] << 8 | b[4]);
@@ -107,14 +68,14 @@ class SensorsHw {
     int16_t gy = (int16_t)((uint16_t)b[9] << 8 | b[8]);
     int16_t gz = (int16_t)((uint16_t)b[11] << 8 | b[10]);
 
-    // R7i bottom-mount sign convention
-    a_g[0] = -(float)ax / 4096.0f;
-    a_g[1] = (float)ay / 4096.0f;
-    a_g[2] = -(float)az / 4096.0f;
-    constexpr float DPS_TO_RPS = 3.14159265f / 180.0f;
-    g_rps[0] = (-(float)gx / 64.0f) * DPS_TO_RPS;
-    g_rps[1] = ((float)gy / 64.0f) * DPS_TO_RPS;
-    g_rps[2] = (-(float)gz / 64.0f) * DPS_TO_RPS;
+    // 保持底装坐标系两组 X/Z 反号；把量程换算合并成编译期单精度常量。
+    constexpr float A = 1.0f / 4096.0f, G = (3.14159265f / 180.0f) / 64.0f;
+    a_g[0] = ax * -A;
+    a_g[1] = ay * A;
+    a_g[2] = az * -A;
+    g_rps[0] = gx * -G;
+    g_rps[1] = gy * G;
+    g_rps[2] = gz * -G;
     return true;
   }
 
@@ -232,17 +193,6 @@ class SensorsHw {
     return ((float)raw / 4095.0f) * 3.10f * 2.2583f;
   }
 
-  // 读取 QMI8658A 片内温度（仅在 Core 1 持有 IMU 总线时低频调用）
-  bool readImuTemp(float& out_c) {
-    if (!imu_ok) return false;
-    uint8_t b[2] = {};
-    if (!imuReadRegs(0x33, b, 2)) return false;
-    int16_t raw = (int16_t)((uint16_t)b[1] << 8 | b[0]);
-    imu_temp_c = (float)raw / 256.0f;
-    out_c = imu_temp_c;
-    return true;
-  }
-
   // 读取 SPA06-003 气压计温度（I2C0 后台 1 Hz 采样）
   bool readBaroTemp(float& out_c) {
 #if R7I_USE_I2C_NG
@@ -293,7 +243,7 @@ class SensorsHw {
 #endif
   }
 
-  bool imuReadRegs(uint8_t reg, uint8_t* out, size_t len) {
+  bool IRAM_ATTR imuReadRegs(uint8_t reg, uint8_t* out, size_t len, int timeoutMs = 5) {
     if (imu_spi_dev_) {
       spi_transaction_t t = {};
       t.cmd = (uint8_t)(reg | 0x80);
@@ -302,11 +252,32 @@ class SensorsHw {
       return spi_device_polling_transmit(imu_spi_dev_, &t) == ESP_OK;
     }
 #if R7I_USE_I2C_NG
-    return i2c_master_transmit_receive(imu_i2c_dev_, &reg, 1, out, len, 5) == ESP_OK;
+    // 本项目 FreeRTOS 为 1 kHz。探测保留 5 ms，采样给 2 tick，避免 1 tick 在边界提前超时。
+    return i2c_master_transmit_receive(imu_i2c_dev_, &reg, 1, out, len, timeoutMs) == ESP_OK;
 #else
-    return i2c_master_write_read_device(I2C_NUM_1, imu_i2c_addr_, &reg, 1, out, len, pdMS_TO_TICKS(5)) ==
+    return i2c_master_write_read_device(I2C_NUM_1, imu_i2c_addr_, &reg, 1, out, len, pdMS_TO_TICKS(timeoutMs)) ==
            ESP_OK;
 #endif
+  }
+
+  // 只有量程、速率、滤波和 DRDY 配置均写入成功才允许使用对应的样本换算。
+  bool configureImu(bool spi) {
+    return imuWriteReg(0x02, spi ? 0xD0 : 0x50) && imuWriteReg(0x03, 0x23) &&
+           imuWriteReg(0x04, 0x53) && imuWriteReg(0x06, 0x11) && imuWriteReg(0x08, 0x03);
+  }
+
+  bool startImuSpi(spi_device_interface_config_t& cfg) {
+    if (!configureImu(true) || spi_bus_remove_device(imu_spi_dev_) != ESP_OK) return false;
+    imu_spi_dev_ = nullptr;
+    cfg.clock_speed_hz = 8000000;
+    if (spi_bus_add_device(SPI2_HOST, &cfg, &imu_spi_dev_) != ESP_OK) return false;
+    uint8_t who = 0;
+    if (!imuReadRegs(0x00, &who, 1) || who != 0x05) return false;
+    // SPI2 仅供 Core 1 的 IMU 使用。初始化阶段独占，轮询采样不再反复申请和释放总线。
+    if (spi_device_acquire_bus(imu_spi_dev_, portMAX_DELAY) != ESP_OK) return false;
+    imu_is_spi = true;
+    imu_ok = true;
+    return true;
   }
 
   void initImu() {
@@ -374,9 +345,6 @@ class SensorsHw {
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 1);
     uint8_t bb_who = (spi_diag[0] == 0x05 || spi_diag[1] == 0x05) ? 0x05 : spi_diag[0];
     spi_who_dbg = bb_who;
-    if (bb_who == 0x05) {
-      // Bit-bang 3-wire SPI ALREADY succeeded! Switch straight to 8 MHz hardware SPI2
-    }
 
     spi_bus_config_t sbus = {};
     sbus.mosi_io_num = r7i::PIN_IMU_SDIO;
@@ -404,22 +372,12 @@ class SensorsHw {
             imuReadRegs(0x00, &who, 1);
             spi_who_dbg = (bb_who == 0x05) ? 0x55 : who;
             if (who == 0x05) {
-              imuWriteReg(0x02, 0xD0);  // Enable INT2 DRDY on GPIO46!
-              imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
-              imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
-              imuWriteReg(0x06, 0x11);  // LPF
-              imuWriteReg(0x08, 0x03);  // Enable Accel + Gyro
-              // Upgrade SPI2 clock to 8 MHz now that handshake succeeded!
-              spi_bus_remove_device(imu_spi_dev_);
-              sdev.clock_speed_hz = 8000000;
-              spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_);
-              imu_ok = true;
-              imu_is_spi = true;
-              return;
+              if (startImuSpi(sdev)) return;
+              break;
             }
             vTaskDelay(pdMS_TO_TICKS(10));
           }
-          spi_bus_remove_device(imu_spi_dev_);
+          if (imu_spi_dev_) spi_bus_remove_device(imu_spi_dev_);
           imu_spi_dev_ = nullptr;
         }
       }
@@ -477,20 +435,8 @@ class SensorsHw {
             uint8_t who = 0;
             imuReadRegs(0x00, &who, 1);
             if (bb_who != 0x05) spi_who_dbg = who;
-            if (who == 0x05) {
-              imuWriteReg(0x02, 0xD0);  // SIM=1 + ADDR_AI=1 + INT2_EN=1
-              imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
-              imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
-              imuWriteReg(0x06, 0x11);  // LPF
-              imuWriteReg(0x08, 0x03);  // Enable Accel + Gyro
-              spi_bus_remove_device(imu_spi_dev_);
-              sdev.clock_speed_hz = 8000000;
-              spi_bus_add_device(SPI2_HOST, &sdev, &imu_spi_dev_);
-              imu_ok = true;
-              imu_is_spi = true;
-              return;
-            }
-            spi_bus_remove_device(imu_spi_dev_);
+            if (who == 0x05 && startImuSpi(sdev)) return;
+            if (imu_spi_dev_) spi_bus_remove_device(imu_spi_dev_);
             imu_spi_dev_ = nullptr;
           }
         }
@@ -499,7 +445,7 @@ class SensorsHw {
     }
 #endif
 
-    // 2. Fallback to I2C1 + GPIO46 DRDY (451 Hz) if SPI2 did not handshake
+    // SPI2 探测失败后重新上电，使用 I2C1 和同一根 GPIO46 数据就绪线。
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_PWR, 0);
     gpio_set_direction((gpio_num_t)r7i::PIN_IMU_CS, GPIO_MODE_OUTPUT);
     gpio_set_level((gpio_num_t)r7i::PIN_IMU_CS, 0);
@@ -527,12 +473,7 @@ class SensorsHw {
       dcfg.scl_speed_hz = 1000000;  // 1 MHz Fast-Mode Plus for 1000 Hz ODR!
       if (i2c_master_bus_add_device(imu_i2c_bus_, &dcfg, &imu_i2c_dev_) == ESP_OK) {
         uint8_t who = 0;
-        if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
-          imuWriteReg(0x02, 0x50);  // ADDR_AI=1 (bit6) + INT2_EN=1 (bit4 -> GPIO46 hardware DRDY!)
-          imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
-          imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
-          imuWriteReg(0x06, 0x11);  // LPF
-          imuWriteReg(0x08, 0x03);  // Enable Accel + Gyro
+        if (imuReadRegs(0x00, &who, 1) && who == 0x05 && configureImu(false)) {
           imu_ok = true;
           return;
         }
@@ -554,12 +495,7 @@ class SensorsHw {
     for (int k = 0; k < 2; ++k) {
       imu_i2c_addr_ = addrs[k];
       uint8_t who = 0;
-      if (imuReadRegs(0x00, &who, 1) && who == 0x05) {
-        imuWriteReg(0x02, 0x50);  // ADDR_AI=1 + INT2_EN=1 (GPIO46 1000Hz DRDY)
-        imuWriteReg(0x03, 0x23);  // Accel 1000 Hz ODR, ±8g
-        imuWriteReg(0x04, 0x53);  // Gyro 1000 Hz ODR, ±512 dps
-        imuWriteReg(0x06, 0x11);
-        imuWriteReg(0x08, 0x03);
+      if (imuReadRegs(0x00, &who, 1) && who == 0x05 && configureImu(false)) {
         imu_ok = true;
         return;
       }

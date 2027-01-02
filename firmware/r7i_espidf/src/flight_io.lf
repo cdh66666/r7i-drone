@@ -1,0 +1,38 @@
+# 仅搬移运行期同步事务，设备初始化、诊断和恢复留在 Flash。
+[mapping:r7i_i2c]
+archive: libesp_driver_i2c.a
+entries:
+    i2c_master: i2c_master_transmit_receive (noflash)
+    i2c_master: s_i2c_synchronous_transaction (noflash)
+    i2c_master: s_i2c_transaction_start (noflash)
+    i2c_master: s_i2c_send_commands (noflash)
+    i2c_master: s_i2c_start_end_command (noflash)
+    i2c_master: s_i2c_read_command (noflash)
+    i2c_master: s_i2c_write_command (noflash)
+
+[mapping:r7i_i2c_hal]
+archive: libesp_hal_i2c.a
+entries:
+    i2c_hal: _i2c_hal_set_bus_timing (noflash)
+    i2c_hal: i2c_hal_master_set_scl_timeout_val (noflash)
+    i2c_hal: i2c_hal_master_trans_start (noflash)
+
+[mapping:r7i_rmt]
+archive: libesp_driver_rmt.a
+entries:
+    rmt_tx: rmt_transmit (noflash)
+
+# 使用工具链的单精度实现，保留非有限值检查和原来的舍入语义。
+[mapping:r7i_math]
+archive: libc.a
+entries:
+    libm_common_sf_fmin (noflash)
+    libm_common_sf_fmax (noflash)
+    libm_common_sf_fpclassify (noflash)
+    libm_common_sf_lrint (noflash)
+    libm_machine_xtensa_sf_sqrt (noflash)
+
+[mapping:r7i_sqrt]
+archive: libgcc.a
+entries:
+    _sqrtf (noflash)

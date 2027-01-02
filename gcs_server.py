@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict, deque
+from contextlib import ExitStack
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +34,7 @@ DRONE_IP = str(ipaddress.IPv4Address(os.getenv("R7I_DRONE_IP", "192.168.4.1")))
 UI_TIMEOUT_S, DRONE_TIMEOUT_S, STICK_TIMEOUT_S = 0.5, 1.0, 0.35
 LINK_WINDOW_S, LINK_FRESH_S, LINK_GAP_S = 1.0, 0.10, 0.12
 START_ABOVE_MV, START_MAX_MV = 3000, 4230
+OTA_LIMIT_BYTES = 1_043_000  # 现有 1 MiB 应用分区保留余量，按实际发送镜像的大小判断。
 UINT32 = 2**32 - 1
 INT32_MAX = 2**31 - 1  # flight_guard.h uses strtol on the ESP32
 CONTROL_KEYS = ("v", "r", "p", "h", "y", "a")
@@ -52,6 +54,7 @@ SLOW = (
     "txPwr",
     "execUs",
     "camFps",
+    "hwJpeg",
     "camFrames",
     "baroOk",
     "baroTempC",
@@ -81,7 +84,8 @@ LOG_KEYS = (
     "frameLag ackDelayMs droppedUdp rollSp pitchSp imuReadUs controllerUs outputUs "
     "cameraStateMs camFrames visDx visDy visConf visEdges "
     "linkState linkStableMs linkDropPct controlPaused requiresNeutral recoveryId resumeAfterFrame "
-    "feedbackOnly uiAgeMs releaseReason"
+    "feedbackOnly uiAgeMs releaseReason "
+    "imuSpi imuErr imuSkip imuTimeout mixUs dshotUs overCtrl overLoop camFps hwJpeg visMode vidFps"
 ).split()
 
 
@@ -188,6 +192,7 @@ class Station:
         self.token = secrets.token_hex(16)
         self.motion_reset()
         self.stop_seq = None
+        self.stop_wakeup = None
         self.stop_until = 0
         self.stop_confirmed = None
         self.http_stops = 0
@@ -706,9 +711,12 @@ class Station:
             if self.control_paused or recovery != self.recovery_id:
                 raise Rejected("链路短时中断，请等待最新状态")
             v, r, p, h, y, a = command
+            # 机端只在路线 A 将这两列解释为坐标。其他模式拒绝超限倾角，
+            # 避免地面站持续转发机端将丢弃的帧，最终误触断链。
+            coordinates = h == 1 and self.raw.get("visMode", self.extra.get("visMode")) == 3
             if (
                 not 0 <= v <= 750
-                or max(abs(r), abs(p)) > 1000
+                or max(abs(r), abs(p)) > (1000 if coordinates else 150)
                 or abs(y) > 800
                 or h not in (0, 1, 2)
                 or not 15 <= a <= 150
@@ -761,6 +769,8 @@ class Station:
             self.stop_seq = self.seq
         self.stop_confirmed = False
         self.stop_until = self.clock() + 1.5
+        if self.stop_wakeup is not None:
+            self.stop_wakeup()
         self.event("STOP")
         return self.stop_seq
 
@@ -977,7 +987,12 @@ class Radio:
         s = self.station
         wire = s.next_packet()
         now = s.clock()
-        self.due = now + self.period
+        # 依据绝对截止时间排程，避免每次调度迟到都积累到下一帧。
+        # 严重迟到时从当前时刻重排，禁止突发补发旧方向。急停始终抢占。
+        if self.due <= now < self.due + self.period / 2:
+            self.due += self.period
+        else:
+            self.due = now + self.period
         self.last_stop = int(wire[5:]) if wire.startswith("STOP=") else None
         self.last_tx = None
         try:
@@ -1130,16 +1145,74 @@ class Radio:
             self.transmit()
 
 
+def _radio_waiter(radio, cleanup):
+    """Windows 使用线程专属高分辨率定时器，保留可抢占的急停唤醒。"""
+    station = radio.station
+
+    def wait_cv(seconds):
+        with station.cv:
+            station.cv.wait_for(radio.urgent, timeout=seconds)
+
+    if os.name != "nt":
+        return wait_cv
+    # Windows 上 Condition.wait(4ms) 可能耗去约 15ms。只改善本线程的
+    # 唤醒粒度，不更改全系统定时器。无此能力的主机沿用条件变量。
+    try:
+        import _winapi
+        import ctypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateWaitableTimerExW.restype = ctypes.c_void_p
+        # CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZE | TIMER_MODIFY_STATE
+        timer = kernel.CreateWaitableTimerExW(None, None, 2, 0x100002)
+        if not timer:
+            return wait_cv
+        cleanup.callback(_winapi.CloseHandle, timer)
+        wake = _winapi.CreateEventW(0, False, False, None)
+        cleanup.callback(_winapi.CloseHandle, wake)
+    except (ImportError, AttributeError, OSError):
+        return wait_cv
+
+    def detach():
+        with station.cv:
+            station.stop_wakeup = None
+
+    def wake_now():
+        try:
+            _winapi.SetEvent(wake)
+        except OSError:
+            # 高分辨率定时器失败不能中断急停处理或阻塞 HTTP 后备通道。
+            detach()
+
+    cleanup.callback(detach)
+    with station.cv:
+        station.stop_wakeup = wake_now
+
+    def wait_precise(seconds):
+        # 相对时间以负的 100ns 为单位。自动复位的唤醒事件不会丢失并发急停。
+        delay = ctypes.c_longlong(-max(1, round(seconds * 10_000_000)))
+        if station.stop_wakeup is not None:
+            try:
+                if kernel.SetWaitableTimer(ctypes.c_void_p(timer), ctypes.byref(delay), 0, None, None, 0):
+                    _winapi.WaitForMultipleObjects([wake, timer], False, 10)
+                    return
+            except OSError:
+                pass
+            detach()
+        wait_cv(seconds)
+
+    return wait_precise
+
+
 def radio_loop(station):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, ExitStack() as cleanup:
         radio = Radio(station, sock)
+        wait = _radio_waiter(radio, cleanup)
         while True:
             radio.step()
-            with station.cv:
-                # stop_locked() notifies the condition. No wait for a scheduled
-                # tick, regular telemetry or the HTTP fallback on emergency stop.
-                remaining = max(0.0, radio.due - station.clock())
-                station.cv.wait_for(radio.urgent, timeout=min(0.004, remaining))
+            remaining = radio.due - station.clock()
+            if remaining > 0 and not radio.urgent():
+                wait(min(0.004, remaining))
 
 
 def telemetry_loop(station):
@@ -1240,7 +1313,10 @@ def video_loop(station):
                         if jpg_bytes:
                             arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
                             bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                            if bgr is not None and bgr.shape[1] <= 240:
+                            if bgr is None:
+                                continue
+                            # 硬件 JPEG 为 320×240，回退软件编码为 160×120。
+                            if bgr.shape[1] <= 240 or bgr.shape[:2] == (240, 320):
                                 up = cv2.resize(bgr, (480, 360), interpolation=cv2.INTER_CUBIC)
                                 blur = cv2.GaussianBlur(up, (0, 0), 1.0)
                                 sharp = cv2.addWeighted(up, 1.35, blur, -0.35, 0)
@@ -1471,9 +1547,11 @@ class Handler(BaseHTTPRequestHandler):
                 s.token = secrets.token_hex(16)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if length < 1024 or length > 2 * 1024 * 1024:
-                    raise Rejected("固件大小异常（需 1KB ~ 2MB）", 400)
+                if not 1024 <= length < OTA_LIMIT_BYTES:
+                    raise Rejected(f"固件必须至少 1024 字节且小于 {OTA_LIMIT_BYTES} 字节", 400)
                 fw = self.rfile.read(length)
+                if len(fw) != length:
+                    raise Rejected("上传未完成，已取消升级", 400)
                 ok = s.transport.post(
                     "/api/ota",
                     timeout=35.0,

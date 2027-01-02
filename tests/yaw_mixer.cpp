@@ -58,9 +58,13 @@ int main() {
     CHECK(guard.armed && cmd.mode == mode);
     CHECK(cmd.roll == 0 && cmd.pitch == 0 && cmd.thrust == 0);
     CHECK((expected ? expected * cmd.yaw > 0 : cmd.yaw == 0));
-    CHECK(!controller.computeMixer(0, 0, 0, 0, 0, dt, m, cmd.roll * .001f, cmd.pitch * .001f, cmd.mode,
-                                   cmd.yaw * .001f, 0, cmd.cm * .01f));
-    for (int demand : m) CHECK(demand >= 0 && demand <= 980);
+    // 每个无线包持续 20 ms，不能将整包误当成一次 1 ms 内环更新。
+    controller.updateTof(.45f, .020f);
+    for (int tick = 0; tick < 20; ++tick) {
+      CHECK(!controller.computeMixer(0, 0, 0, 0, 0, dt, m, cmd.roll * .001f, cmd.pitch * .001f, cmd.mode,
+                                     cmd.yaw * .001f, 0, cmd.cm * .01f));
+      for (int demand : m) CHECK(demand >= 0 && demand <= 980);
+    }
     const int delta = m[0] - m[1] - m[2] + m[3];
     if (expected) {
       CHECK(m[0] == m[3] && m[1] == m[2] && delta != 0);

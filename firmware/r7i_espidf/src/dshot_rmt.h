@@ -1,22 +1,17 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "esp_attr.h"
 #include "driver/rmt_tx.h"
 #include "driver/gpio.h"
 #include "r7i_pins.h"
 
-// Native ESP-IDF 5.x 4-Channel Concurrent Hardware RMT DShot300 Driver
-// - 40 MHz clock (25 ns resolution)
-// - Bit 0: 1.000 us HIGH (40 ticks) + 2.325 us LOW (93 ticks)
-// - Bit 1: 2.325 us HIGH (93 ticks) + 1.000 us LOW (40 ticks)
-// - Zero interrupts disabled, < 15 us total CPU time for all 4 motors!
+// 四路硬件 RMT，DShot300。每路独立提交，16 位的完整线时为 53.2 µs。
 class DShotRmt4 {
  public:
   bool init() {
     rmt_bytes_encoder_config_t enc_cfg = {};
-    // Exact DShot300 spec @ 40 MHz (3.325 us/bit = 133 ticks):
-    // Bit 0: 1.250 us HIGH (50 ticks) + 2.075 us LOW (83 ticks)
-    // Bit 1: 2.500 us HIGH (100 ticks) + 0.825 us LOW (33 ticks)
+    // 40 MHz，每位 133 个计数，0 和 1 的高电平分别为 1.25 和 2.5 µs。
     enc_cfg.bit0.level0 = 1;
     enc_cfg.bit0.duration0 = 50;
     enc_cfg.bit0.level1 = 0;
@@ -34,7 +29,7 @@ class DShotRmt4 {
       tx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
       tx_cfg.resolution_hz = 40000000;  // 40 MHz = 25 ns/tick
       tx_cfg.mem_block_symbols = 48;
-      tx_cfg.trans_queue_depth = 2;
+      tx_cfg.trans_queue_depth = kQueueDepth;
       tx_cfg.flags.invert_out = false;
       tx_cfg.flags.with_dma = false;
 
@@ -49,12 +44,14 @@ class DShotRmt4 {
     return all_ok;
   }
 
-  // throttle_pm: 0..1000 per motor (0 = disarmed/stop, 1..1000 -> DShot 48..2047)
-  bool send(const int throttle_pm[4]) {
+  // 0 始终发送停转帧，正油门沿用原有映射和校验顺序。
+  bool IRAM_ATTR send(const int throttle_pm[4]) {
     bool success = true;
     rmt_transmit_config_t tcfg = {};
     tcfg.loop_count = 0;
-    tcfg.flags.eot_level = 0;  // Idle LOW for standard DShot300
+    tcfg.flags.eot_level = 0;
+    // 队列满时立即将故障交给主循环的 DRIVE 保护，不能卡在等待描述符上。
+    tcfg.flags.queue_nonblocking = 1;
     for (int i = 0; i < 4; ++i) {
       if (!ok_[i]) {
         success = false;
@@ -67,9 +64,15 @@ class DShotRmt4 {
       uint16_t p = (uint16_t)(v11 << 1);
       uint16_t crc = (p ^ (p >> 4) ^ (p >> 8)) & 0x0Fu;
       uint16_t frame = (uint16_t)((p << 4) | crc);
-      buf_[i][0] = (uint8_t)(frame >> 8);
-      buf_[i][1] = (uint8_t)(frame & 0xFF);
-      if (rmt_transmit(ch_[i], enc_[i], buf_[i], 2, &tcfg) != ESP_OK) success = false;
+      // IDF 异步持有源指针。每路最多两笔在途，另留一槽供本次提交，失败不推进。
+      auto& payload = buf_[i][next_[i]];
+      payload[0] = (uint8_t)(frame >> 8);
+      payload[1] = (uint8_t)frame;
+      if (rmt_transmit(ch_[i], enc_[i], payload, sizeof(payload), &tcfg) == ESP_OK) {
+        if (++next_[i] == kQueueDepth + 1) next_[i] = 0;
+      } else {
+        success = false;
+      }
     }
     return success;
   }
@@ -92,8 +95,10 @@ class DShotRmt4 {
   }
 
  private:
+  static constexpr int kQueueDepth = 2;
   rmt_channel_handle_t ch_[4] = {};
   rmt_encoder_handle_t enc_[4] = {};
-  uint8_t buf_[4][2] = {};
+  uint8_t buf_[4][kQueueDepth + 1][2] = {};
+  uint8_t next_[4] = {};
   bool ok_[4] = {};
 };

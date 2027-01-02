@@ -149,15 +149,21 @@ void flowTravelAndLoss() {
   CHECK(fabsf(r.f.s.px - expected) < .0001f && r.f.s.py == 0);
   CHECK(!r.mix(1));
   CHECK(r.pitch() > 0);  // Moving forward must request nose up to return.
-  const float x = r.f.s.px;
   r.f.s.pitch = .06f;
+  // 失去光流时仍有短暂的惯性预测。用相同 IMU 输入作对照，只隔离无效观测的影响。
+  FC missing = r.f;
   for (int i = 0; i < 800; i++) {
     r.f.predictImu(-.06f, 0, .9982f, 0, 0, 0, dt);
+    missing.predictImu(-.06f, 0, .9982f, 0, 0, 0, dt);
     if (i < 100 && i % 10 == 9) r.f.updateFlow(800, 0, .01f, 0, 0, 0);
+    CHECK(r.f.s.px == missing.s.px && r.f.s.vx == missing.s.vx);
   }
+  const float x = missing.s.px;
   CHECK(r.f.flow_trust_ < .001f);
   CHECK(r.f.s.px == x);
   r.f.updateFlow(800, 0, .2f, 0, 0, 1);
+  CHECK(r.f.s.px == x);
+  r.f.updateFlow(0, 0, .01f, 0, 0, 1);
   CHECK(r.f.s.px == x);
   r.f.resetFlight();
   CHECK(r.f.s.px == 0 && r.f.s.vx == 0 && r.f.flow_trust_ == 0);
@@ -259,15 +265,19 @@ void altitudeReference() {
     CHECK(!r.f.computeMixer(0, 0, 0, 0, 0, interval, r.m, 0, 0, 1, 0, 0, goal));
   };
   r.f.s.pz = .010f;
-  for (int i = 0; i < 1400; ++i) {
+  // 从地面高度起步，逐步达到原有 45 cm 上限，不允许首帧跳到终点。
+  for (int i = 0; i < 2000; ++i) {
     if (i % 20 == 0) r.f.updateTof(.010f);
+    const float before = i ? r.f.alt_ref_m_ : .010f;
     request(1.50f, dt);
-    CHECK(r.f.alt_ref_m_ == .45f);
+    CHECK(r.f.alt_ref_m_ >= before && r.f.alt_ref_m_ <= .45f);
+    CHECK(r.f.alt_ref_m_ - before <= .38f * dt + 1e-7f);
   }
+  CHECK(r.f.alt_ref_m_ == .45f);
   // Simulated airborne set-point changes applied at varying loop intervals.
   r.f.s.pz = .45f;
   for (float goal : {1.50f, .15f, .45f}) {
-    for (int i = 0; i < 4000; ++i) {
+    for (int i = 0; i < 4800; ++i) {
       const float before = r.f.alt_ref_m_;
       const float interval = i % 2 ? .0011f : .0014f;
       r.f.s.pz = before;
@@ -280,7 +290,8 @@ void altitudeReference() {
   }
   r.f.resetFlight();
   CHECK(r.f.alt_ref_m_ == 0);
-  request(.15f, dt);
+  r.f.s.pz = .01f;
+  for (int i = 0; i < 1000; ++i) request(.15f, dt);
   CHECK(r.f.alt_ref_m_ == .15f);
 }
 }  // namespace
@@ -315,7 +326,13 @@ void installedYaw() {
     CHECK(!r.f.computeMixer(0, 0, 0, 0, 0, dt, r.m, 0, 0, 1, sign * .4f, .015f + sign * .4f, .45f));
     CHECK(diagonal() * sign > 0);
     CHECK(!r.f.computeMixer(0, 0, 0, 0, 0, dt, r.m, 0, 0, 1, sign * .4f, .015f - sign * .4f, .45f));
-    CHECK(abs(diagonal()) <= 2);  // measured rate equals requested rate
+    // 新指令先经过 80 ms 平滑。模拟跟随参考航向，稳态同速时不得再叠加反扭矩。
+    CHECK(diagonal() * sign < 0);
+    for (int i = 0; i < 800; ++i) {
+      r.f.s.yaw = r.f.yaw_sp_;
+      CHECK(!r.f.computeMixer(0, 0, 0, 0, 0, dt, r.m, 0, 0, 1, sign * .4f, .015f - sign * .4f, .45f));
+    }
+    CHECK(abs(diagonal()) <= 2);
   }
 }
 int main() {

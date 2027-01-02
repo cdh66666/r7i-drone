@@ -85,9 +85,20 @@ class GroundStationTest(unittest.TestCase):
             station.receive_udp(packet(**field))
             self.assertFalse(station.snapshot()["canArm"])
 
+    def test_coordinate_range_is_not_a_manual_stick_range(self):
+        self.hover()
+        command = (0, 151, -1000, 1, 0, 45)
+        with self.assertRaises(g.Rejected):
+            self.s.motion(self.cid, 101, 2, command)
+        self.s.receive_udp(packet(arm=1, ms=3004, seq=101, hov=1, visMode=3))
+        self.s.motion(self.cid, 101, 3, command)
+        self.assertEqual(self.s.cmd, command)
+
     def test_waits_for_registered_aircraft_before_starting_radio(self):
         self.s = g.Station(self.transport, self.rec, clock=lambda: self.now)
         with (
+            # 自动发现早于 AirLink.check；离线测试不能探测真实设备。
+            patch.object(g, "discover_drone_ip", return_value=g.DRONE_IP),
             patch("air_link.AirLink") as target,
             patch.object(g.threading, "Thread") as worker,
             patch.object(g.time, "sleep") as pause,
@@ -275,6 +286,49 @@ class GroundStationTest(unittest.TestCase):
         handler.respond.assert_called_once_with(
             200, b"ms,pxMm,pyMm", "text/csv; charset=utf-8", attachment=True
         )
+
+    def test_ota_rejects_oversize_and_short_body_locally(self):
+        handler = SimpleNamespace(station=self.s, headers={"Content-Length": "1043000"}, rfile=Mock())
+        with self.assertRaises(g.Rejected):
+            g.Handler.post(handler, "/api/ota_upload", {})
+        handler.rfile.read.assert_not_called()
+        handler.headers["Content-Length"] = "4096"
+        handler.rfile.read.return_value = b"x" * 1024
+        with self.assertRaises(g.Rejected):
+            g.Handler.post(handler, "/api/ota_upload", {})
+        self.transport.post.assert_not_called()
+        self.assertFalse(self.s.maintenance)
+
+    def test_radio_handles_jitter_without_drift_or_bursts(self):
+        sock = Mock()
+        sock.recvfrom.side_effect = BlockingIOError
+        radio = g.Radio(self.s, sock)
+        radio.step()
+        self.now += 0.023
+        radio.step()
+        self.assertAlmostEqual(radio.due, 10.040)
+        self.now += 0.080
+        radio.step()
+        radio.step()
+        self.assertEqual(sock.sendto.call_count, 3)
+        self.assertAlmostEqual(radio.due, self.now + 0.020)
+        with self.s.cv:
+            self.s.stop_locked("离线抢占测试")
+        radio.step()
+        self.assertEqual(sock.sendto.call_args.args[0], b"STOP=101")
+
+    def test_control_diagnostics_are_saved_from_udp(self):
+        self.hover()
+        details = dict(
+            imuSpi=1, imuErr=2, imuSkip=3, imuTimeout=4, mixUs=75, dshotUs=55,
+            overCtrl=6, overLoop=7, camFps=20, hwJpeg=1, visMode=0,
+        )
+        self.s.receive_http(dict(hwJpeg=0, camFps=5))
+        self.s.receive_udp(packet(ms=3004, seq=101, arm=1, hov=1, m=[500] * 4, **details))
+        row = self.s.events.queue[-1]
+        for k, v in details.items():
+            self.assertIn(k, g.LOG_KEYS)
+            self.assertEqual(row[k], v)
 
     def test_land_cancels_start_before_motor_feedback(self):
         self.arm()

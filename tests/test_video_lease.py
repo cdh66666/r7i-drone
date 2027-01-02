@@ -6,6 +6,30 @@ import gcs_server as g
 
 
 class VideoLeaseTest(unittest.TestCase):
+    def test_qvga_and_qqvga_both_use_sharpened_480x360(self):
+        import cv2
+        import numpy as np
+
+        for h, w in ((240, 320), (120, 160)):
+            station = g.Station(Mock())
+            station.viewers = 1
+            img = np.zeros((h, w, 3), dtype=np.uint8)
+            img[:, w // 2:] = 150
+            ok, jpeg = cv2.imencode(".jpg", img)
+            self.assertTrue(ok)
+            packet = bytes((0x52, 0x37, 1, 0, 0, 1, 0xFE, 0xFF)) + jpeg.tobytes()
+            with (
+                patch.object(g.socket, "socket") as sock,
+                patch.object(cv2, "addWeighted", wraps=cv2.addWeighted) as sharpen,
+            ):
+                reader = sock.return_value.__enter__.return_value
+                reader.recvfrom.side_effect = [(packet, (g.DRONE_IP, 14552)), StopIteration()]
+                with self.assertRaises(StopIteration):
+                    g.video_loop(station)
+            delivered = cv2.imdecode(np.frombuffer(station.jpg, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(delivered.shape, (360, 480, 3))
+            sharpen.assert_called_once()
+
     def test_no_udp_subscription_without_viewer(self):
         station = g.Station(Mock())
         with (

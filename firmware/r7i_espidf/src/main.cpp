@@ -52,6 +52,7 @@ static bool g_autoAvoidLatch = false;
 static float g_stuckRefX = 0.0f, g_stuckRefY = 0.0f;
 static uint32_t g_stuckMs = 0;
 static volatile bool g_otaConfirmed = false;
+static bool otaConfirming = false;
 // #090 在线热调参数（持久化到 NVS）+ #073 ADC 分压校准 + #093 可选轻量 API 鉴权 Token
 static volatile float g_paramAvoidM = 0.25f;
 static volatile float g_paramCruiseSpd = 0.32f;
@@ -88,6 +89,8 @@ struct Snapshot {
   int yawIn = 0, yawRate = 0;
   float bodyRollSp = 0, bodyPitchSp = 0;
   uint32_t imuReadUs = 0, controllerUs = 0, outputUs = 0;
+  uint32_t mixUs = 0, dshotUs = 0, imuSkip = 0, imuTimeout = 0, imuErr = 0;
+  uint32_t overCtrl = 0, overLoop = 0;
   int m[4] = {};
 };
 static Sensors incoming;
@@ -105,7 +108,7 @@ static void stopFlight(uint32_t seq = 0) {
   control.stop(seq);
 }
 
-static flight::Health health(const Snapshot& t, uint32_t us) {
+static flight::Health IRAM_ATTR health(const Snapshot& t, uint32_t us) {
   auto age = [us](uint32_t stamp) -> uint32_t {
     if (!stamp) return 999999u;
     int32_t d = (int32_t)(us - stamp);
@@ -127,7 +130,7 @@ static volatile uint32_t g_execMaxUs = 0;
 static volatile uint32_t g_lateCnt = 0;
 static volatile uint32_t g_imuCnt = 0, g_flowCnt = 0, g_tofCnt = 0, g_mavCnt = 0;
 static volatile float g_imuHz = 0, g_flowHz = 0, g_tofHz = 0, g_mavHz = 0;
-static volatile uint8_t g_visMode = 0;  // 0=Hover, 1=ObstacleAvoid, 2=TargetTrack
+static volatile uint8_t g_visMode = 0;  // 0 手飞，3 外部坐标，4 轨迹，5 机载探索
 static volatile int8_t g_txPwrQ = 56;   // quarter-dBm (56=14.0dBm empirical sweet spot)
 static volatile bool g_chargeMode = false;
 static volatile bool g_vinPlugged = false;
@@ -165,6 +168,34 @@ static uint32_t tailUntil = 0;
 static bool bbOpen = false;
 static BbCamera latestCamera{};
 
+// 单生产者、单消费者。Core 1 只排入内存，Core 0 在传感器轮询时落盘到 PSRAM。
+// 队首直到写完才释放，读黑匣子时还要检查队列已经完全排空。
+static constexpr unsigned BB_QUEUE = 12;
+static BbSample bbPending[BB_QUEUE];
+static unsigned bbRead = 0, bbWrite = 0, bbDropped = 0;
+static void drainBlackbox() {
+  for (unsigned n = 0; n < BB_QUEUE; ++n) {
+    unsigned read;
+    int idx;
+    BbSample row;
+    {
+      Lock l;
+      if (bbRead == bbWrite || bbOpen) return;
+      read = bbRead;
+      row = bbPending[read % BB_QUEUE];
+      idx = g_bbHead;
+    }
+    g_bb[idx] = row;
+    {
+      Lock l;
+      if (bbRead != read) continue;  // 写入期间换了飞行会话
+      ++bbRead;
+      g_bbHead = (idx + 1) % BB_CAP;
+      if (g_bbCount < BB_CAP) ++g_bbCount;
+    }
+  }
+}
+
 static TaskHandle_t g_ctrlTaskHandle = nullptr;
 static TaskHandle_t g_visTaskHandle = nullptr;
 static volatile uint32_t g_drdyIrqCnt = 0;
@@ -178,9 +209,10 @@ static void IRAM_ATTR on_imu_drdy_isr(void* arg) {
 }
 
 // Core 1 (APP_CPU): Hardware-DRDY Synchronized Flight Control Loop
-static void ctrl_task(void* arg) {
+static void IRAM_ATTR __attribute__((optimize("O2"))) ctrl_task(void* arg) {
   g_ctrlTaskHandle = xTaskGetCurrentTaskHandle();
   // Init IMU on Core 1 so I2C1 + GPIO46 DRDY ISR both live on Core 1 (ZERO Core 0 contention!)
+  driveReady = g_dshot.init();  // RMT 完成中断与飞控同核，避开 Core 0 图传任务
   g_hw.initImuOnly();
 
   gpio_config_t icfg = {};
@@ -196,14 +228,18 @@ static void ctrl_task(void* arg) {
   uint32_t loop_cnt = 0, activeSeq = 0, nextRecord = 0, liftStart = 0;
   uint32_t recordStart = 0, lastCamera = 0;
   bool wasArmed = false;
+  uint8_t previousMode = 0;
   uint8_t crashSpikeCnt = 0;
   flight::LiftWatch lift;
   float rates[3] = {}, accel[3] = {};
   Snapshot t;
+  uint32_t lastSampleUs = 0;
   uint32_t lastBat = 0, lastFlow = 0, lastTof = 0, lastGoodFlow = 0;
 
   while (true) {
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(4));
+    const uint32_t edges = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(4));
+    if (!edges) ++t.imuTimeout;
+    if (edges > 1) t.imuSkip += edges - 1;
     int64_t t0_us = esp_timer_get_time();
     uint32_t dt_us = (uint32_t)(t0_us - last_us);
     last_us = t0_us;
@@ -212,7 +248,8 @@ static void ctrl_task(void* arg) {
     if (dt_s > 0.0030f) dt_s = 0.0030f;
 
     float a_g[3] = {}, g[3] = {};
-    bool validImu = g_hw.readImu(a_g, g);
+    const bool readTemp = (loop_cnt % 1000u) == 0;
+    const bool validImu = g_hw.readImu(a_g, g, readTemp);
     int64_t t1_us = esp_timer_get_time();
     uint32_t now_ms = (uint32_t)(t1_us / 1000), us = (uint32_t)t1_us;
     t.ms = now_ms;
@@ -220,18 +257,22 @@ static void ctrl_task(void* arg) {
     const bool stalled = t.imuUs && us - t.imuUs > 15000;
     if (validImu && (a_g[0] != 0 || a_g[1] != 0 || a_g[2] != 0)) {
       g_imuCnt = g_imuCnt + 1;
+      const uint32_t interval = lastSampleUs ? (uint32_t)t0_us - lastSampleUs : dt_us;
+      lastSampleUs = (uint32_t)t0_us;
+      g_ekf.sampleInterval(interval);
       memcpy(rates, g, sizeof(rates));
       memcpy(accel, a_g, sizeof(accel));
       t.imuUs = us;
       g_ekf.predictImu(a_g[0], a_g[1], a_g[2], g[0], g[1], g[2], dt_s);
-      if ((loop_cnt % 1000u) == 0u) {
-        float tc = 0.0f;
-        if (g_hw.readImuTemp(tc)) {
-          g_imuTempC = tc;
-          g_ekf.updateImuTemp(tc);  // #022 IMU 温漂在线补偿
-        }
+      if (readTemp) {
+        g_imuTempC = g_hw.imu_temp_c;
+        g_ekf.updateImuTemp(g_hw.imu_temp_c);
       }
+    } else {
+      g_ekf.sampleInterval(0);  // 读失败不对旧角速度求导，也不刷新 IMU 健康时间戳
     }
+    t.imuErr = __atomic_load_n(&g_hw.imu_errors, __ATOMIC_RELAXED);
+    uint8_t visMode;
     {
       Lock l;
       // A zero return can occur on the pad. In flight do not turn a string
@@ -259,7 +300,7 @@ static void ctrl_task(void* arg) {
       lastFlow = f.flowUs;
     }
     if (f.batUs != lastBat) {
-      g_ekf.voltageFeedforward(0, f.battery);
+      g_ekf.voltageFeedforward(0, f.battery, lastBat ? (f.batUs - lastBat) * 1e-6f : .1f);
       lastBat = f.batUs;
     }
     // Do not rotate and publish the full state twice per sample.
@@ -279,7 +320,8 @@ static void ctrl_task(void* arg) {
         crashSpikeCnt = 0;
       }
       // #049 路线 B 纯机载自主探索断链容错
-      control.check(now_ms, h, g_visMode == 5);
+      visMode = g_visMode;
+      control.check(now_ms, h, visMode == 5);
       if (control.armed && control.cmd.mode == 1 && lift.lifted && control.seq == activeSeq &&
           now_ms - lastGoodFlow > 1000) {
         control.cmd.mode = 2;
@@ -316,23 +358,32 @@ static void ctrl_task(void* arg) {
       liftStart = 0;
       lift = flight::LiftWatch{};
       activeSeq = c.seq;
+      previousMode = 0;
       lastGoodFlow = now_ms;
       crashSpikeCnt = 0;
     }
     if (newSession) {
       Lock l;
       g_bbCount = g_bbHead = 0;
+      bbRead = bbWrite;
+      bbDropped = 0;
+      t.overLoop = t.overCtrl = t.imuSkip = t.imuTimeout = 0;
       nextRecord = recordStart = now_ms;
       lastCamera = 0;
     }
     int motors[4] = {};
     bool done = false;
+    t.mixUs = 0;
     if (c.armed && (cmd.mode || cmd.thrust || g_ekf.land_active_)) {
       if (cmd.mode == 1 && !liftStart) liftStart = now_ms;
-      const bool posMode = (g_visMode == 3 && cmd.mode == 1);
-      const bool autoJepa = (g_visMode == 5 && cmd.mode == 1);
-      const int trajMode = (g_visMode == 4 && cmd.mode == 1) ? 1 : 0;
-      // 路线 A (m=3) 支持 ±5.0m 广域坐标控制（cmd ±1000 * 0.005m），并做坐标轴对齐与手飞安全限幅
+      const bool posMode = (visMode == 3 && cmd.mode == 1);
+      const bool autoJepa = (visMode == 5 && cmd.mode == 1);
+      const int trajMode = (visMode == 4 && cmd.mode == 1) ? 1 : 0;
+      const uint8_t navMode = cmd.mode == 1 ? visMode : 0;
+      const bool changed = previousMode != navMode;
+      if (changed) g_ekf.changeReference(posMode || autoJepa || trajMode);
+      previousMode = navMode;
+      // m=3 沿用路线 A 的绝对坐标，roll 是前向、pitch 是右向，原生轴顺序为右、前。
       float spPx = posMode ? (cmd.pitch * 0.005f) : 0.0f;
       float spPy = posMode ? (cmd.roll * 0.005f) : 0.0f;
       float ffVx = 0.0f, ffVy = 0.0f, ffAx = 0.0f, ffAy = 0.0f;
@@ -344,7 +395,7 @@ static void ctrl_task(void* arg) {
         ai = g_ai;
         portEXIT_CRITICAL(&mutexAi);
         const auto bs = g_ekf.bodyState();
-        if (bs.pz < 0.25f) {
+        if (changed || bs.pz < 0.25f) {
           g_autoPx = bs.px; g_autoPy = bs.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
           g_autoAvoidLatch = false;
           g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
@@ -363,14 +414,15 @@ static void ctrl_task(void* arg) {
             const bool soft_avoid = (!hard_avoid && jc < avoid_m + 0.18f);
             if ((hard_avoid || soft_avoid) && fabsf(jl - jr) > 0.06f) g_autoBias = (jl >= jr) ? 1.0f : -1.0f;
 
-            if (hypotf(bs.px - g_stuckRefX, bs.py - g_stuckRefY) > 0.15f) {
+            const float sx = bs.px - g_stuckRefX, sy = bs.py - g_stuckRefY;
+            if (sx * sx + sy * sy > .15f * .15f) {
               g_stuckRefX = bs.px; g_stuckRefY = bs.py; g_stuckMs = now_ms;
             }
             const bool stuck_escape = ((int32_t)(now_ms - g_stuckMs) > 3500) && (ai.mapMode == 0);
 
             float dx_t = ai.tgtX - bs.px, dy_t = ai.tgtY - bs.py;
             float dist_t = sqrtf(dx_t * dx_t + dy_t * dy_t);
-            float des_yaw = (dist_t > 0.22f) ? atan2f(dy_t, dx_t) : bs.yaw;
+            float des_yaw = (dist_t > 0.22f) ? CfEkfController::fast_atan2f(dy_t, dx_t) : bs.yaw;
             float yerr = des_yaw - bs.yaw;
             while (yerr > 3.14159265f) yerr -= 6.28318531f;
             while (yerr < -3.14159265f) yerr += 6.28318531f;
@@ -439,8 +491,10 @@ static void ctrl_task(void* arg) {
       }
       const float cRoll = (posMode || trajMode || autoJepa) ? 0.0f : CfEkfController::clampf(cmd.roll * 0.001f, -0.15f, 0.15f);
       const float cPitch = (posMode || trajMode || autoJepa) ? 0.0f : CfEkfController::clampf(cmd.pitch * 0.001f, -0.15f, 0.15f);
+      const int64_t mixStart = esp_timer_get_time();
       done = g_ekf.mixBody(cmd.thrust, rates[0], rates[1], dt_s, motors, cRoll,
                            cPitch, cmd.mode, yawInCmd, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode, ffVx, ffVy, ffAx, ffAy);
+      t.mixUs = (uint32_t)(esp_timer_get_time() - mixStart);
     } else
       g_ekf.resetIntegrators();
     bool enabled;
@@ -463,6 +517,7 @@ static void ctrl_task(void* arg) {
       g_dshot.send(motors);
       enabled = false;
     }
+    t.dshotUs = (uint32_t)(esp_timer_get_time() - t2_us);
     t.s = g_ekf.bodyState();
     t.eff = enabled ? g_ekf.last_eff_thr_ : 0;
     t.bodyRollSp = enabled ? -g_ekf.target_native_pitch : 0;
@@ -471,30 +526,28 @@ static void ctrl_task(void* arg) {
     t.ref = g_ekf.alt_ref_m_;
     // Authority-adjusted yaw demand and measured body rate, both mrad/s.
     t.yawIn = enabled ? cmd.yaw : 0;
-    t.yawRate = (int)lrintf(CfEkfController::yawRight(rates[2] - g_ekf.s.gz_bias) * 1000.0f);
+    t.yawRate = (int)lrintf(g_ekf.correctedYawRate(rates[2]) * 1000.0f);
     memcpy(t.m, motors, sizeof(motors));
     t.imuReadUs = (uint32_t)(t1_us - t0_us);
     t.controllerUs = (uint32_t)(t2_us - t1_us);
     t.outputUs = (uint32_t)(esp_timer_get_time() - t2_us);
     {
       Lock l;
+      if (c.armed) tailUntil = now_ms + 500;
       published = t;
     }
     const uint32_t ex_us = (uint32_t)(esp_timer_get_time() - t0_us);
-    g_execUs = ex_us;
+    if (t.mixUs && t.controllerUs >= 150) ++t.overCtrl;
+    if (t.mixUs && t.imuReadUs + t.controllerUs + t.outputUs >= 700) ++t.overLoop;
 
     if (++loop_cnt > 50) {
       if (dt_us > g_dtMaxUs) g_dtMaxUs = dt_us;
       if (dt_us < g_dtMinUs) g_dtMinUs = dt_us;
-      if (ex_us > g_execMaxUs) g_execMaxUs = ex_us;
+
       if (dt_us > 2050u) g_lateCnt = g_lateCnt + 1u;
     }
 
     // Wall-clock 50 Hz blackbox. Never stream the ring until the tail is frozen.
-    if (c.armed) {
-      Lock l;
-      tailUntil = now_ms + 500;
-    }
     wasArmed = c.armed;
     if (g_bb && (c.armed || (tailUntil && (int32_t)(tailUntil - now_ms) > 0)) &&
         (int32_t)(now_ms - nextRecord) >= 0) {
@@ -554,12 +607,17 @@ static void ctrl_task(void* arg) {
         capture = latestCamera;
       }
       row.camera = newCameraSample(capture, recordStart, now_ms, lastCamera);
-      int idx = g_bbHead;
-      g_bb[idx] = row;
       Lock l;
-      g_bbHead = (idx + 1) % BB_CAP;
-      if (g_bbCount < BB_CAP) ++g_bbCount;
+      if (bbWrite - bbRead < BB_QUEUE) {
+        bbPending[bbWrite % BB_QUEUE] = row;
+        ++bbWrite;
+      } else {
+        ++bbDropped;
+      }
     }
+    // 完整周期计入抽样和入队；保留三段遥测的历史口径。
+    g_execUs = (uint32_t)(esp_timer_get_time() - t0_us);
+    if (loop_cnt > 50 && g_execUs > g_execMaxUs) g_execMaxUs = g_execUs;
   }
 }
 
@@ -573,6 +631,7 @@ static void sensor_task(void* arg) {
   if (vinDebounced && !armed()) setChargeMode(true);
   int64_t nextVinUs = esp_timer_get_time() + 100000LL;
   for (uint32_t tick = 0;; ++tick) {
+    drainBlackbox();
     int64_t nowUs = esp_timer_get_time();
     if (nowUs >= nextVinUs) {
       nextVinUs = nowUs + 100000LL;  // 10 Hz 采样 GPIO43 (VIN_DET)
@@ -812,11 +871,15 @@ static void vision_task(void* arg) {
   TickType_t wake = xTaskGetTickCount();
   int64_t t_fps = esp_timer_get_time();
   uint32_t f_cnt = 0;
+  int64_t healthySince = 0, previousFrame = 0;
+  uint32_t previousImu = 0;
+  const auto* running = esp_ota_get_running_partition();
+  const bool otaSlot = running && running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY;
   while (true) {
     esp_task_wdt_reset();
     // #070 过温保护：IMU 或气压计超 72°C 自动降帧降温
     g_thermalThrottle = (g_imuTempC > 72.0f || g_baroTempC > 72.0f);
-    if (g_chargeMode && !armed()) {
+    if (g_chargeMode && !armed() && (!otaSlot || g_otaConfirmed)) {
       vTaskDelay(pdMS_TO_TICKS(250));
       wake = xTaskGetTickCount();
       continue;
@@ -945,10 +1008,32 @@ static void vision_task(void* arg) {
             portEXIT_CRITICAL(&mutexAi);
           }
         }
-        // #086 OTA 正式防变砖确认：必须安全跑满 5 秒且 IMU + 视觉均正常才取消自动回滚！
-        if (!g_otaConfirmed && g_camFrames > 15 && g_imuCnt > 1000 && esp_timer_get_time() > 5000000LL) {
-          esp_ota_mark_app_valid_cancel_rollback();
-          g_otaConfirmed = true;
+        // #086 从首个健康帧计时，断流、IMU 停更或进入飞行都重新计时。
+        // 确认调用可能写 Flash，须与解锁互斥，且不能持自旋锁调用。
+        if (otaSlot && !g_otaConfirmed) {
+          const auto state = snapshot();
+          const auto nowUs = esp_timer_get_time();
+          const auto imu = g_imuCnt;
+          if (!driveReady || armed() || imu == previousImu || nowUs - previousFrame > 250000 ||
+              health(state, (uint32_t)nowUs).imuAge > 15) {
+            healthySince = 0;
+          } else if (!healthySince) {
+            healthySince = nowUs;
+          } else if (nowUs - healthySince >= 5000000LL && g_camFrames > 15 && imu > 1000) {
+            bool ready;
+            {
+              Lock l;
+              ready = otaConfirming = !control.armed;
+            }
+            if (ready) {
+              g_otaConfirmed = esp_ota_mark_app_valid_cancel_rollback() == ESP_OK;
+              Lock l;
+              otaConfirming = false;
+            }
+            healthySince = 0;
+          }
+          previousFrame = nowUs;
+          previousImu = imu;
         }
         uint32_t blinkDiv = armed() ? 2u : 5u;
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
@@ -1068,8 +1153,10 @@ static esp_err_t resetstats_post_handler(httpd_req_t* req) {
 static int telemetry(char* b, size_t len, bool full) {
   flight::Guard c;
   Snapshot t;
+  unsigned dropped;
   {
     Lock l;
+    dropped = bbDropped;
     c = control;
     t = published;
   }
@@ -1106,6 +1193,14 @@ static int telemetry(char* b, size_t len, bool full) {
       t.bodyPitchSp * 57.29578, (unsigned long)t.imuReadUs, (unsigned long)t.controllerUs,
       (unsigned long)t.outputUs);
   if (n <= 0 || (size_t)n + 2 > len) return -1;
+  int extra = snprintf(b + n, len - n,
+      ",\"imuSpi\":%d,\"imuErr\":%lu,\"imuSkip\":%lu,\"imuTimeout\":%lu,\"mixUs\":%lu,\"dshotUs\":%lu,"
+      "\"overCtrl\":%lu,\"overLoop\":%lu,\"camFps\":%.1f,\"hwJpeg\":%d,\"visMode\":%u",
+      g_hw.imu_is_spi, (unsigned long)t.imuErr, (unsigned long)t.imuSkip, (unsigned long)t.imuTimeout,
+      (unsigned long)t.mixUs, (unsigned long)t.dshotUs, (unsigned long)t.overCtrl,
+      (unsigned long)t.overLoop, (double)g_camFps, g_camHwJpeg, g_visMode);
+  if (extra <= 0 || (size_t)(n + extra) + 2 > len) return -1;
+  n += extra;
   if (full) {
     int staRssi = 0;
     wifi_sta_list_t stas = {};
@@ -1131,10 +1226,10 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.10-fast-fpv\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
-                     "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"hwJpeg\":%d,\"camErr\":%d,"
-                     "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
-                     "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
+                     ",\"ver\":\"r7i-hover-v7.0-dji-feel\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"otaConfirmed\":%d,\"camErr\":%d,"
+                     "\"camFrames\":%lu,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
+                     "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"bbDropped\":%u,"
                      "\"apCh\":%d,\"chScore\":%d,\"txPwr\":%d,\"staIp\":\"%s\","
                      "\"imu\":%d,\"flowOk\":%d,\"tofOk\":%d,"
                      "\"tofEvents\":%lu,\"tofDup\":%lu,\"tofErr\":%lu,\"tofCounter\":%d,"
@@ -1143,9 +1238,9 @@ static int telemetry(char* b, size_t len, bool full) {
                      "\"socPct\":%.0f,\"mapMode\":%u,\"rthDistM\":%.2f,\"mapCovPct\":%u,\"mapObsCnt\":%u,"
                      "\"thermal\":%d,\"mImbal\":%d,\"ctrlStk\":%lu,\"visStk\":%lu,\"hoverThr\":%.1f",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
-                     (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camHwJpeg ? 1 : 0, g_camErr,
-                     (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
-                     (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, (int)(ai_t.jColl * 100.0f), g_visMode,
+                     (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_otaConfirmed, g_camErr,
+                     (unsigned long)g_camFrames, (double)g_visDx, (double)g_visDy,
+                     (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, (int)(ai_t.jColl * 100.0f), dropped,
                      g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
                      (unsigned long)f.tofEvents, (unsigned long)f.tofDup, (unsigned long)f.tofErr,
                      f.tofCounter, f.rawMm, f.tofPin, (unsigned)g_hw.tofPll, g_hw.baro_ok ? 1 : 0,
@@ -1161,7 +1256,7 @@ static int telemetry(char* b, size_t len, bool full) {
   return n;
 }
 static esp_err_t state_get_handler(httpd_req_t* req) {
-  char buf[1920];
+  char buf[2304];
   int n = telemetry(buf, sizeof(buf), true);
   if (n < 0) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "telemetry");
   httpd_resp_set_type(req, "application/json");
@@ -1173,7 +1268,7 @@ static esp_err_t bb_get_handler(httpd_req_t* req) {
   bool busy;
   {
     Lock l;
-    busy = !g_bb || control.armed || bbOpen || (tailUntil && (int32_t)(tailUntil - now) > 0);
+    busy = !g_bb || control.armed || bbOpen || bbRead != bbWrite || (tailUntil && (int32_t)(tailUntil - now) > 0);
     if (!busy) bbOpen = true;
   }
   if (busy) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no frozen recording");
@@ -1243,7 +1338,7 @@ static esp_err_t arm_post_handler(httpd_req_t* req) {
       auto now = esp_timer_get_time();
       auto h = health(snapshot(), (uint32_t)now);
       Lock l;
-      ok = g_bb && !bbOpen && control.arm(boot, seq, (uint32_t)(now / 1000), h);
+      ok = g_bb && !bbOpen && !otaConfirming && control.arm(boot, seq, (uint32_t)(now / 1000), h);
     }
   }
   if (!ok) httpd_resp_set_status(req, "409 Conflict");
@@ -1285,7 +1380,7 @@ static esp_err_t ota_post_handler(httpd_req_t* req) {
   char contentType[96] = {};
   if (httpd_req_get_hdr_value_str(req, "Content-Type", contentType, sizeof(contentType)) != ESP_OK ||
       strcmp(contentType, "application/octet-stream") || !part || req->content_len < 1024 ||
-      req->content_len > part->size)
+      req->content_len >= 1043000 || req->content_len > part->size)
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "raw app binary required");
   esp_ota_handle_t h = 0;
   if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &h) != ESP_OK) {
@@ -1362,16 +1457,18 @@ static esp_err_t mode_post_handler(httpd_req_t* req) {
     if (m >= 0 && m <= 5) {
       if (armed() && m != 0 && m != 5) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "armed");
       if (m == 5 && g_visMode != 5) {
-        // 空中切入路线 B 时以当前位置重置探索计时器与起飞缓冲，立即丝滑出发
+        // 这里只发模式和计时信息，轨迹状态统一由 Core 1 在切换时重置。
         Snapshot s = snapshot();
-        g_autoPx = s.s.px; g_autoPy = s.s.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
-        g_autoAvoidLatch = false;
-        g_stuckRefX = s.s.px; g_stuckRefY = s.s.py; g_stuckMs = s.ms;
         portENTER_CRITICAL(&mutexAi);
         g_ai.autoStartMs = s.ms;
         portEXIT_CRITICAL(&mutexAi);
       }
-      g_visMode = (uint8_t)m;
+      Lock l;
+      if (control.armed && m != 0 && m != 5) return ESP_FAIL;
+      if (g_visMode != m) {
+        control.cmd.roll = control.cmd.pitch = control.cmd.yaw = 0;
+        g_visMode = (uint8_t)m;
+      }
     }
   }
   char out[48];
@@ -1452,6 +1549,10 @@ static esp_err_t wifi_post_handler(httpd_req_t* req) {
   httpd_query_key_value(body, "pass", pass, sizeof(pass));
   url_decode_inplace(ssid);
   url_decode_inplace(pass);
+  wifi_config_t sta_cfg = {};
+  if (strlcpy((char*)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid)) >= sizeof(sta_cfg.sta.ssid) ||
+      strlcpy((char*)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password)) >= sizeof(sta_cfg.sta.password))
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "wifi field too long");
   nvs_handle_t nh;
   if (nvs_open("r7i_wifi", NVS_READWRITE, &nh) == ESP_OK) {
     nvs_set_str(nh, "ssid", ssid);
@@ -1464,9 +1565,6 @@ static esp_err_t wifi_post_handler(httpd_req_t* req) {
     g_staIp[0] = '\0';
     return httpd_resp_sendstr(req, "{\"ok\":1,\"sta\":\"disconnected\"}");
   }
-  wifi_config_t sta_cfg = {};
-  snprintf((char*)sta_cfg.sta.ssid, sizeof(sta_cfg.sta.ssid), "%s", ssid);
-  snprintf((char*)sta_cfg.sta.password, sizeof(sta_cfg.sta.password), "%s", pass);
   esp_wifi_disconnect();
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
   esp_wifi_connect();
@@ -1738,7 +1836,7 @@ static void udp_fast_task(void* arg) {
   setsockopt(s_rc, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(s_vid, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-  char rx[112], tx[960];
+  char rx[112], tx[1360];
   while (true) {
     struct sockaddr_in peer = {};
     socklen_t plen = sizeof(peer);
@@ -1750,10 +1848,11 @@ static void udp_fast_task(void* arg) {
         stopFlight(seq <= 2147483647 ? seq : 0);
       } else if (n < (int)sizeof(rx) - 1 && !strncmp(rx, "THR=", 4) && (int)strlen(rx) == n) {
         flight::Input in;
-        if (flight::decode(rx + 4, in)) {
+        const uint8_t mode = g_visMode;
+        if (flight::decode(rx + 4, in, mode == 3)) {
           const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
           Lock l;
-          control.accept(in, now);
+          if (mode == g_visMode) control.accept(in, now);
         }
       }
       int m = telemetry(tx, sizeof(tx), false);
@@ -1787,7 +1886,6 @@ extern "C" void app_main(void) {
   init_wifi_ap_low_latency();
   control.boot = (esp_random() & 0x7fffffffu) | 1u;
 
-  driveReady = g_dshot.init();
   init_camera_core0();  // Init OV2640 GDMA + I2C0 (pins 40/41) on Core 0
   g_hw.initRest();      // Init PMW3901 SPI3 + VL53L1X sharing I2C0 + ADC VBAT on Core 0
   g_ekf.reset();

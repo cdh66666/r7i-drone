@@ -46,7 +46,7 @@ struct Input {
 };
 
 // THR=v,r,p,h,y,cm,armSeq,frame,boot. No missing/defaulted fields.
-inline bool decode(const char* p, Input& out) {
+inline bool decode(const char* p, Input& out, bool coordinates = false) {
   const long lo[] = {0, -1000, -1000, 0, -800, 15, 1, 1, 1};
   const long hi[] = {750, 1000, 1000, 2, 800, 150, 2147483647, 2147483647, 2147483647};
   long a[9];
@@ -58,6 +58,8 @@ inline bool decode(const char* p, Input& out) {
     if (errno || e == p || a[i] < lo[i] || a[i] > hi[i] || *e != (i == 8 ? '\0' : ',')) return false;
     p = e + 1;
   }
+  // 仅路线 A 的悬停帧允许 ±1000 的坐标；手飞倾角按原 ±150 mrad 边界拒绝越界输入。
+  if (!(coordinates && a[3] == 1) && (labs(a[1]) > 150 || labs(a[2]) > 150)) return false;
   out = {(int)a[0], (int)a[1],      (int)a[2],      (int)a[3],     (int)a[4],
          (int)a[5], (uint32_t)a[6], (uint32_t)a[7], (uint32_t)a[8]};
   return true;
@@ -69,6 +71,8 @@ struct Guard {
   bool armed = false;
   uint32_t boot = 0, seq = 0, last = 0;
   Fault fault = NONE;
+  bool returning = false;
+  uint32_t returnDescent = 0;
 
   void stop(uint32_t requested = 0, Fault why = NONE) {
     if (requested > seq)
@@ -76,6 +80,8 @@ struct Guard {
     else if (!requested || armed)
       ++seq;
     armed = false;
+    returning = false;
+    returnDescent = 0;
     cmd = Input{};
     last = 0;
     fault = why;
@@ -120,13 +126,22 @@ struct Guard {
     // expiry. Only an already airborne hover may enter a bounded descent.
     int32_t age = (int32_t)(now - last);
     if (age > 500) {
-      // #049 路线 B 纯机载自主探索断链容错：空中 Wi-Fi 断链时不急停，触发机载 A* 自主返航，最长兜底 60 秒后原地降落
-      if (onboardAutonomous && cmd.mode == 1 && h.height >= 0.08f && age <= 60000) {
+      // #049 只有已离地、测距和光流仍新鲜时才允许断链返航。
+      // 返航占用的时间不能吃掉降落窗口，也不能刷新无线时间戳让旧指令重新生效。
+      if (onboardAutonomous && cmd.mode == 1 && h.height >= 0.08f && age <= 60000 &&
+          h.tofAge <= 180 && h.flowAge <= 350) {
+        returning = true;
         if (fault == NONE) fault = LINK;
         cmd.roll = cmd.pitch = cmd.yaw = 0;
         return;
       }
-      if (!cmd.mode || (cmd.mode == 1 && h.height < 0.08f) || age > 10500) return stop(0, LINK);
+      if (returning) {
+        if (!returnDescent) returnDescent = now;
+        if (now - returnDescent > 10000) return stop(0, LINK);
+      } else if (!cmd.mode || (cmd.mode == 1 && h.height < 0.08f) || age > 10500) {
+        return stop(0, LINK);
+      }
+      if (cmd.mode == 1 && (h.tofAge > 180 || h.flowAge > 350)) fault = h.tofAge > 180 ? RANGE : FLOW;
       if (fault == NONE) fault = LINK;
       cmd.mode = 2;
       cmd.roll = cmd.pitch = cmd.yaw = 0;
