@@ -721,6 +721,7 @@ static void wifi_mavlink_task(void* arg) {
 }
 
 static volatile bool g_camOk = false;
+static volatile bool g_camHwJpeg = false;
 static volatile int g_camErr = 0;
 static volatile uint32_t g_camFrames = 0;
 static volatile float g_camFps = 0.0f;
@@ -748,18 +749,43 @@ static void init_camera_core0() {
   c.pin_vsync = 3;
   c.pin_href = 9;
   c.pin_pclk = 14;
-  c.xclk_freq_hz = 20000000;
+  // V6.10-fast-fpv：第一阶段用 12 MHz 时钟探针尝试 OV2640 原生硬件 320x240 JPEG（零 CPU 压图满速 25fps）；
+  // 若首帧探针失败或超时，自动 deinit 并回退 100% 稳定的 20 MHz QQVGA (160x120) YUV422 + PSRAM 双缓冲（16-20fps）。
+  g_camHwJpeg = false;
+  g_camOk = false;
+  c.xclk_freq_hz = 12000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  // V6.9-hd-yuv：实机验证 100% 稳定的原生 YUV422 + HQVGA (240x176, 2.2x 像素) + PSRAM 双缓冲，绕开 OV2640 硬件 JPEG GDMA 阻塞！
-  c.pixel_format = PIXFORMAT_YUV422;
-  c.frame_size = FRAMESIZE_HQVGA;
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size = FRAMESIZE_QVGA;
+  c.jpeg_quality = 16;
   c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_PSRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
   esp_err_t cerr = esp_camera_init(&c);
+  if (cerr == ESP_OK) {
+    camera_fb_t* probe = esp_camera_fb_get();
+    if (probe && probe->len > 200 && probe->buf[0] == 0xFF && probe->buf[1] == 0xD8) {
+      g_camHwJpeg = true;
+      g_camOk = true;
+      esp_camera_fb_return(probe);
+    } else {
+      if (probe) esp_camera_fb_return(probe);
+      esp_camera_deinit();
+      g_camOk = false;
+    }
+  }
+  if (!g_camHwJpeg) {
+    c.xclk_freq_hz = 20000000;
+    c.pixel_format = PIXFORMAT_YUV422;
+    c.frame_size = FRAMESIZE_QQVGA;
+    c.fb_count = 2;
+    c.fb_location = CAMERA_FB_IN_PSRAM;
+    c.grab_mode = CAMERA_GRAB_LATEST;
+    cerr = esp_camera_init(&c);
+    g_camOk = (cerr == ESP_OK);
+  }
   g_camErr = (int)cerr;
-  g_camOk = (cerr == ESP_OK);
   if (g_camOk) {
     sensor_t* s = esp_camera_sensor_get();
     if (s) {
@@ -797,101 +823,127 @@ static void vision_task(void* arg) {
     }
     if (g_camOk) {
       camera_fb_t* fb = esp_camera_fb_get();
-      if (fb && fb->width >= 160 && fb->height >= 120 && fb->len >= (size_t)fb->width * fb->height * 2) {
+      const bool valid_hw = g_camHwJpeg && fb && fb->len > 200 && fb->len <= 38000 && fb->buf[0] == 0xFF && fb->buf[1] == 0xD8;
+      const bool valid_yuv = !g_camHwJpeg && fb && fb->width >= 160 && fb->height >= 120 && fb->len >= (size_t)fb->width * fb->height * 2;
+      if (valid_hw || valid_yuv) {
         int64_t tv0 = esp_timer_get_time();
         g_camFrames = g_camFrames + 1u;
-        // 仅在路线 B (g_visMode==5) 需要机载 TinyJEPA-S3 推理时才从原生 YUV422 直接下采样 RGB；
-        // 手飞 (m=0) 与 路线 A (m=3) 零 AI 推理开销，全力保障高清 20-25fps 丝滑图传！
+        // 仅在路线 B (g_visMode==5) 需要机载 TinyJEPA-S3 推理时才采样 RGB；手飞 (m=0) 与路线 A (m=3) 零 AI 开销！
         if (g_visMode == 5) {
+          static float rgb_s3[3][18][24];
+          bool rgb_ready = false;
           Snapshot snap;
           { Lock l; snap = published; }
-          const int w = (int)fb->width;
-          const int h = (int)fb->height;
-          const int pitch_shift = (int)fmaxf(-18.0f, fminf(18.0f, snap.s.pitch * 57.29578f * (h / 75.0f)));
-          static float rgb_s3[3][18][24];
-          const uint8_t* p = fb->buf;
-          for (int y = 0; y < 18; ++y) {
-            int sy = (y * h) / 18 + (h / 40) - pitch_shift;
-            if (sy < 0) sy = 0;
-            if (sy >= h) sy = h - 1;
-            for (int x = 0; x < 24; ++x) {
-              int sx = ((x * w) / 24 + 2) & ~1;
-              if (sx >= w - 1) sx = (w - 2) & ~1;
-              const uint8_t* px = p + (sy * w + sx) * 2;
-              const float Y = (float)px[0];
-              const float U = (float)px[1] - 128.0f;
-              const float V = (float)px[3] - 128.0f;
-              float r = (Y + 1.402f * V) * (1.0f / 255.0f);
-              float g = (Y - 0.344f * U - 0.714f * V) * (1.0f / 255.0f);
-              float b = (Y + 1.772f * U) * (1.0f / 255.0f);
-              rgb_s3[0][y][x] = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
-              rgb_s3[1][y][x] = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
-              rgb_s3[2][y][x] = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
-            }
-          }
-          const auto jp = tiny_jepa::infer(rgb_s3);
-          int strong_edges = 0, glass_glint = 0;
-          float lum_sum = 0.0f;
-          for (int y = 8; y <= 13; ++y) {
-            for (int x = 8; x <= 15; ++x) {
-              float lum = 0.3f * rgb_s3[0][y][x] + 0.59f * rgb_s3[1][y][x] + 0.11f * rgb_s3[2][y][x];
-              float lum_r = 0.3f * rgb_s3[0][y][x + 1] + 0.59f * rgb_s3[1][y][x + 1] + 0.11f * rgb_s3[2][y][x + 1];
-              float lum_d = 0.3f * rgb_s3[0][y + 1][x] + 0.59f * rgb_s3[1][y + 1][x] + 0.11f * rgb_s3[2][y + 1][x];
-              lum_sum += lum;
-              if (fabsf(lum - lum_r) + fabsf(lum - lum_d) > 0.24f) ++strong_edges;
-              if (lum > 0.82f && fabsf(lum - lum_r) > 0.28f && fabsf(lum - lum_d) < 0.08f) ++glass_glint;
-            }
-          }
-          const float mean_lum = lum_sum * (1.0f / 48.0f);
-          const bool frame_valid = (mean_lum > 0.07f && mean_lum < 0.94f);
-          static int prev_edges = 0;
-          const bool looming = (strong_edges >= 22 && (strong_edges - prev_edges) >= 10);
-          prev_edges = strong_edges;
-          g_visEdges = (uint32_t)strong_edges;
-          float jc_fused = jp.clr_c;
-          if (strong_edges >= 28 || looming || glass_glint >= 12) jc_fused = fminf(jc_fused, 0.24f);
-
-          AiSnap ai_cur;
-          portENTER_CRITICAL(&mutexAi);
-          ai_cur = g_ai;
-          portEXIT_CRITICAL(&mutexAi);
-          if (frame_valid) {
-            ai_cur.jL = 0.55f * ai_cur.jL + 0.45f * jp.clr_l;
-            ai_cur.jC = 0.55f * ai_cur.jC + 0.45f * jc_fused;
-            ai_cur.jR = 0.55f * ai_cur.jR + 0.45f * jp.clr_r;
-            ai_cur.jColl = 0.55f * ai_cur.jColl + 0.45f * jp.coll;
-          }
-          g_visDx = ai_cur.jL; g_visDy = ai_cur.jC; g_visConf = ai_cur.jR;
-          if (!armed()) {
-            g_map.reset();
-            ai_cur.mapMode = 0; ai_cur.mapCovPct = 0; ai_cur.mapObsCnt = 0;
-            ai_cur.tgtX = ai_cur.tgtY = ai_cur.rthDistM = 0.0f;
-            ai_cur.autoStartMs = snap.ms;
-          } else if (snap.s.pz > 0.22f && frame_valid) {
-            g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, ai_cur.jL, ai_cur.jC, ai_cur.jR);
-            int32_t elapsed_ms = (int32_t)(snap.ms - ai_cur.autoStartMs);
-            if (elapsed_ms < 0) elapsed_ms = 0;
-            bool link_lost = false;
-            { Lock l; link_lost = (control.fault == flight::LINK); }
-            const float rth_v_thresh = fminf(3.52f, 3.38f + 0.015f * g_map.rth_dist_m);
-            bool want_home = link_lost || (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < rth_v_thresh);
-            if (!want_home) {
-              if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000) {
-                g_map.mode = 1; want_home = true;
+          if (valid_yuv) {
+            const int w = (int)fb->width;
+            const int h = (int)fb->height;
+            const int pitch_shift = (int)fmaxf(-18.0f, fminf(18.0f, snap.s.pitch * 57.29578f * (h / 75.0f)));
+            const uint8_t* p = fb->buf;
+            for (int y = 0; y < 18; ++y) {
+              int sy = (y * h) / 18 + (h / 40) - pitch_shift;
+              if (sy < 0) sy = 0;
+              if (sy >= h) sy = h - 1;
+              for (int x = 0; x < 24; ++x) {
+                int sx = ((x * w) / 24 + 2) & ~1;
+                if (sx >= w - 1) sx = (w - 2) & ~1;
+                const uint8_t* px = p + (sy * w + sx) * 2;
+                const float Y = (float)px[0];
+                const float U = (float)px[1] - 128.0f;
+                const float V = (float)px[3] - 128.0f;
+                float r = (Y + 1.402f * V) * (1.0f / 255.0f);
+                float g = (Y - 0.344f * U - 0.714f * V) * (1.0f / 255.0f);
+                float b = (Y + 1.772f * U) * (1.0f / 255.0f);
+                rgb_s3[0][y][x] = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+                rgb_s3[1][y][x] = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
+                rgb_s3[2][y][x] = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
               }
             }
-            if (want_home && g_map.mode < 2) {
-              g_map.mode = 1;
-              g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 5.8f);
+            rgb_ready = true;
+          } else {
+            static uint8_t* s_rgb_psram = nullptr;
+            if (!s_rgb_psram) s_rgb_psram = (uint8_t*)heap_caps_malloc(320 * 240 * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (s_rgb_psram && fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, s_rgb_psram)) {
+              const int pitch_shift = (int)fmaxf(-24.0f, fminf(24.0f, snap.s.pitch * 57.29578f * 3.0f));
+              for (int y = 0; y < 18; ++y) {
+                int sy = (y * 240) / 18 + 6 - pitch_shift;
+                if (sy < 0) sy = 0;
+                if (sy > 239) sy = 239;
+                for (int x = 0; x < 24; ++x) {
+                  const int sx = (x * 320) / 24 + 6;
+                  const uint8_t* px = s_rgb_psram + (sy * 320 + sx) * 3;
+                  rgb_s3[0][y][x] = (float)px[2] * (1.0f / 255.0f);
+                  rgb_s3[1][y][x] = (float)px[1] * (1.0f / 255.0f);
+                  rgb_s3[2][y][x] = (float)px[0] * (1.0f / 255.0f);
+                }
+              }
+              rgb_ready = true;
             }
-            ai_cur.mapMode = g_map.mode;
-            ai_cur.mapCovPct = (uint8_t)fminf(100.0f, (float)g_map.explored_cnt * 100.0f / (float)(OnboardMapPlanner::N * OnboardMapPlanner::N));
-            ai_cur.mapObsCnt = g_map.obs_cnt;
-            ai_cur.tgtX = g_map.tgt_x; ai_cur.tgtY = g_map.tgt_y; ai_cur.rthDistM = g_map.rth_dist_m;
           }
-          portENTER_CRITICAL(&mutexAi);
-          g_ai = ai_cur;
-          portEXIT_CRITICAL(&mutexAi);
+          if (rgb_ready) {
+            const auto jp = tiny_jepa::infer(rgb_s3);
+            int strong_edges = 0, glass_glint = 0;
+            float lum_sum = 0.0f;
+            for (int y = 8; y <= 13; ++y) {
+              for (int x = 8; x <= 15; ++x) {
+                float lum = 0.3f * rgb_s3[0][y][x] + 0.59f * rgb_s3[1][y][x] + 0.11f * rgb_s3[2][y][x];
+                float lum_r = 0.3f * rgb_s3[0][y][x + 1] + 0.59f * rgb_s3[1][y][x + 1] + 0.11f * rgb_s3[2][y][x + 1];
+                float lum_d = 0.3f * rgb_s3[0][y + 1][x] + 0.59f * rgb_s3[1][y + 1][x] + 0.11f * rgb_s3[2][y + 1][x];
+                lum_sum += lum;
+                if (fabsf(lum - lum_r) + fabsf(lum - lum_d) > 0.24f) ++strong_edges;
+                if (lum > 0.82f && fabsf(lum - lum_r) > 0.28f && fabsf(lum - lum_d) < 0.08f) ++glass_glint;
+              }
+            }
+            const float mean_lum = lum_sum * (1.0f / 48.0f);
+            const bool frame_valid = (mean_lum > 0.07f && mean_lum < 0.94f);
+            static int prev_edges = 0;
+            const bool looming = (strong_edges >= 22 && (strong_edges - prev_edges) >= 10);
+            prev_edges = strong_edges;
+            g_visEdges = (uint32_t)strong_edges;
+            float jc_fused = jp.clr_c;
+            if (strong_edges >= 28 || looming || glass_glint >= 12) jc_fused = fminf(jc_fused, 0.24f);
+
+            AiSnap ai_cur;
+            portENTER_CRITICAL(&mutexAi);
+            ai_cur = g_ai;
+            portEXIT_CRITICAL(&mutexAi);
+            if (frame_valid) {
+              ai_cur.jL = 0.55f * ai_cur.jL + 0.45f * jp.clr_l;
+              ai_cur.jC = 0.55f * ai_cur.jC + 0.45f * jc_fused;
+              ai_cur.jR = 0.55f * ai_cur.jR + 0.45f * jp.clr_r;
+              ai_cur.jColl = 0.55f * ai_cur.jColl + 0.45f * jp.coll;
+            }
+            g_visDx = ai_cur.jL; g_visDy = ai_cur.jC; g_visConf = ai_cur.jR;
+            if (!armed()) {
+              g_map.reset();
+              ai_cur.mapMode = 0; ai_cur.mapCovPct = 0; ai_cur.mapObsCnt = 0;
+              ai_cur.tgtX = ai_cur.tgtY = ai_cur.rthDistM = 0.0f;
+              ai_cur.autoStartMs = snap.ms;
+            } else if (snap.s.pz > 0.22f && frame_valid) {
+              g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, ai_cur.jL, ai_cur.jC, ai_cur.jR);
+              int32_t elapsed_ms = (int32_t)(snap.ms - ai_cur.autoStartMs);
+              if (elapsed_ms < 0) elapsed_ms = 0;
+              bool link_lost = false;
+              { Lock l; link_lost = (control.fault == flight::LINK); }
+              const float rth_v_thresh = fminf(3.52f, 3.38f + 0.015f * g_map.rth_dist_m);
+              bool want_home = link_lost || (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < rth_v_thresh);
+              if (!want_home) {
+                if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000) {
+                  g_map.mode = 1; want_home = true;
+                }
+              }
+              if (want_home && g_map.mode < 2) {
+                g_map.mode = 1;
+                g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 5.8f);
+              }
+              ai_cur.mapMode = g_map.mode;
+              ai_cur.mapCovPct = (uint8_t)fminf(100.0f, (float)g_map.explored_cnt * 100.0f / (float)(OnboardMapPlanner::N * OnboardMapPlanner::N));
+              ai_cur.mapObsCnt = g_map.obs_cnt;
+              ai_cur.tgtX = g_map.tgt_x; ai_cur.tgtY = g_map.tgt_y; ai_cur.rthDistM = g_map.rth_dist_m;
+            }
+            portENTER_CRITICAL(&mutexAi);
+            g_ai = ai_cur;
+            portEXIT_CRITICAL(&mutexAi);
+          }
         }
         // #086 OTA 正式防变砖确认：必须安全跑满 5 秒且 IMU + 视觉均正常才取消自动回滚！
         if (!g_otaConfirmed && g_camFrames > 15 && g_imuCnt > 1000 && esp_timer_get_time() > 5000000LL) {
@@ -902,13 +954,19 @@ static void vision_task(void* arg) {
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
         int64_t now = esp_timer_get_time();
         if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
-          uint8_t* jpg = nullptr;
+          const uint8_t* jpg = nullptr;
+          uint8_t* jpg_alloc = nullptr;
           size_t jpg_len = 0;
-          // #082 按 Wi-Fi RSSI 与过温状态自适应 JPEG 质量（正常 78 高清锐利，中弱 60，极弱/过温 45）
-          uint8_t jpg_q = 78;
-          if (g_thermalThrottle || (g_lastStaRssi < 0 && g_lastStaRssi < -82)) jpg_q = 45;
-          else if (g_lastStaRssi < 0 && g_lastStaRssi < -72) jpg_q = 60;
-          if (frame2jpg(fb, jpg_q, &jpg, &jpg_len) && jpg && jpg_len > 100 && jpg_len <= 38000) {
+          if (valid_hw) {
+            jpg = fb->buf;
+            jpg_len = fb->len;
+          } else {
+            uint8_t jpg_q = (g_thermalThrottle || (g_lastStaRssi < 0 && g_lastStaRssi < -78)) ? 52 : 72;
+            if (frame2jpg(fb, jpg_q, &jpg_alloc, &jpg_len) && jpg_alloc && jpg_len > 100 && jpg_len <= 38000) {
+              jpg = jpg_alloc;
+            }
+          }
+          if (jpg && jpg_len > 100 && jpg_len <= 38000) {
             uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
             g_udpFrameId = fid;
             constexpr size_t kChunk = 1280;
@@ -925,7 +983,7 @@ static void vision_task(void* arg) {
                 pkt[3] = (uint8_t)(fid >> 8);
                 pkt[4] = idx;
                 pkt[5] = total;
-                pkt[6] = 0xFE;  // 高清 240x176 彩色 JPEG 分片
+                pkt[6] = 0xFE;  // 彩色 JPEG 分片标记
                 pkt[7] = 0xFF;
                 memcpy(pkt + 8, jpg + off, n);
                 sendto(g_udpVidSock, pkt, 8 + n, 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
@@ -933,7 +991,7 @@ static void vision_task(void* arg) {
               }
             }
           }
-          if (jpg) free(jpg);
+          if (jpg_alloc) free(jpg_alloc);
         }
         esp_camera_fb_return(fb);
         g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
@@ -943,8 +1001,11 @@ static void vision_task(void* arg) {
           f_cnt = 0;
           t_fps = now;
         }
+        // 主动让出 1 tick 给 httpd / udp_fast，防止高负载压图饿死 HTTP 遥测！
+        vTaskDelay(1);
       } else if (fb) {
         esp_camera_fb_return(fb);
+        vTaskDelay(1);
       }
     }
     // 满速 25 Hz 高清图传周期（过温时降至 10 Hz）
@@ -966,17 +1027,23 @@ static esp_err_t cam_jpg_handler(httpd_req_t* req) {
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "fb fail");
   g_camFrames = g_camFrames + 1u;
-  uint8_t* jpg = nullptr;
-  size_t jpg_len = 0;
   esp_err_t res = ESP_FAIL;
-  if (frame2jpg(fb, 78, &jpg, &jpg_len) && jpg && jpg_len > 100) {
+  if (g_camHwJpeg) {
     httpd_resp_set_type(req, "image/jpeg");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    res = httpd_resp_send(req, (const char*)jpg, jpg_len);
+    res = httpd_resp_send(req, (const char*)fb->buf, fb->len);
   } else {
-    res = httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "jpg fail");
+    uint8_t* jpg = nullptr;
+    size_t jpg_len = 0;
+    if (frame2jpg(fb, 75, &jpg, &jpg_len) && jpg && jpg_len > 100) {
+      httpd_resp_set_type(req, "image/jpeg");
+      httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+      res = httpd_resp_send(req, (const char*)jpg, jpg_len);
+    } else {
+      res = httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "jpg fail");
+    }
+    if (jpg) free(jpg);
   }
-  if (jpg) free(jpg);
   esp_camera_fb_return(fb);
   return res;
 }
@@ -1064,8 +1131,8 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.9-hd-yuv\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
-                     "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
+                     ",\"ver\":\"r7i-hover-v6.10-fast-fpv\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"hwJpeg\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
                      "\"apCh\":%d,\"chScore\":%d,\"txPwr\":%d,\"staIp\":\"%s\","
@@ -1076,7 +1143,7 @@ static int telemetry(char* b, size_t len, bool full) {
                      "\"socPct\":%.0f,\"mapMode\":%u,\"rthDistM\":%.2f,\"mapCovPct\":%u,\"mapObsCnt\":%u,"
                      "\"thermal\":%d,\"mImbal\":%d,\"ctrlStk\":%lu,\"visStk\":%lu,\"hoverThr\":%.1f",
                      (unsigned long)g_drdyIrqCnt, (unsigned long)g_dtMinUs, (unsigned long)g_dtMaxUs,
-                     (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camErr,
+                     (unsigned long)g_execUs, (unsigned long)g_execMaxUs, (double)g_mavHz, g_camOk, g_camHwJpeg ? 1 : 0, g_camErr,
                      (unsigned long)g_camFrames, (double)g_camFps, (double)g_visDx, (double)g_visDy,
                      (double)g_visConf, (double)g_visMs, (unsigned long)g_visEdges, (int)(ai_t.jColl * 100.0f), g_visMode,
                      g_apCh, g_chBestScore, g_txPwrQ, g_staIp, g_hw.imu_ok, g_hw.flow_ok, g_hw.tof_ok,
@@ -1732,7 +1799,7 @@ extern "C" void app_main(void) {
   xTaskCreatePinnedToCore(ctrl_task, "ctrlImu", 6144, nullptr, configMAX_PRIORITIES - 1, nullptr, 1);
   // Core 0: Async sensors + MAVLink v2 UDP + Web Debug Console
   xTaskCreatePinnedToCore(sensor_task, "sens100", 4096, nullptr, 8, nullptr, 0);
-  xTaskCreatePinnedToCore(vision_task, "vis20", 8192, nullptr, 6, nullptr, 0);
+  xTaskCreatePinnedToCore(vision_task, "vis20", 8192, nullptr, 3, nullptr, 0);
   xTaskCreatePinnedToCore(wifi_mavlink_task, "mav_qgc", 4096, nullptr, 5, nullptr, 0);
   xTaskCreatePinnedToCore(udp_fast_task, "udp_fast", 6144, nullptr, 7, nullptr, 0);
 }

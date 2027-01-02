@@ -1235,8 +1235,18 @@ def video_loop(station):
                         continue
                     jpg_bytes = None
                     if packet[6] == 0xFE and packet[7] == 0xFF:
-                        # 新版 320x240 彩色高清硬件 JPEG 分片协议（带乱序容错与头尾校验）
+                        # 彩色 JPEG 分片协议（带乱序容错与头尾校验）+ 实时 480x360 锐化超分
                         jpg_bytes = reasm.feed(packet)
+                        if jpg_bytes:
+                            arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+                            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                            if bgr is not None and bgr.shape[1] <= 240:
+                                up = cv2.resize(bgr, (480, 360), interpolation=cv2.INTER_CUBIC)
+                                blur = cv2.GaussianBlur(up, (0, 0), 1.0)
+                                sharp = cv2.addWeighted(up, 1.35, blur, -0.35, 0)
+                                ok, enc = cv2.imencode(".jpg", sharp, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                                if ok:
+                                    jpg_bytes = enc.tobytes()
                     elif len(packet) == 1416 and packet[5] == 1:
                         # 兼容旧版 64x44 4-bit 灰度单包协议
                         pixels = np.frombuffer(packet[8:], dtype=np.uint8)
