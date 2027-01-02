@@ -41,7 +41,7 @@ class CfEkfController {
   float ki_vel = 3.2f * (3.14159265f / 180.0f);
   float kp_att = 7.8f;
   float kp_att_p = 8.0f;
-  float kp_rate = 0.42f, ki_rate = 0.16f, kd_rate = 0.0160f;
+  float kp_rate = 0.42f, ki_rate = 0.52f, kd_rate = 0.0160f;
 
   CfState s;
 
@@ -592,7 +592,7 @@ class CfEkfController {
         pad_level_ = clampf(s.pz, 0.010f, 0.060f);
         pad_frac_ = airborne_handover ? 0.0f : clampf((0.08f - s.pz) / 0.04f, 0.0f, 1.0f);
         // 换电、换载荷后保守采纳历史值，电压修正留给最终输出。
-        const float pad_est = 408.0f + 0.45f * (clampf(saved_hover_thr_, 430.0f, 640.0f) - 430.0f);
+        const float pad_est = 408.0f + 0.85f * (clampf(saved_hover_thr_, 430.0f, 650.0f) - 430.0f);
         hover_thr_est_ += pad_frac_ * (pad_est - hover_thr_est_);
       }
       if (airborne_handover) {
@@ -609,7 +609,7 @@ class CfEkfController {
       const float trend = clampf(vz - 0.10f, 0.0f, 1.0f);
       const float air_rate = 125.0f * (i_err - 2.2f * tracking * trend);
       // 轻载时慢搜，重载且仍未离地才提速。检测到上升后停止搜索，避免悬停再次叠加。
-      const float search = 76.0f + 1.15f * clampf(hover_thr_est_ - 445.0f, 0.0f, 140.0f);
+      const float search = 76.0f + 2.0f * clampf(hover_thr_est_ - 445.0f, 0.0f, 150.0f);
       const float i_rate = air_rate + pad_frac_ * speed * (search - air_rate);
       hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
       // 低目标的额外起步推力仅在地面提供，随离地渐退，不写入悬停积分。
@@ -841,8 +841,9 @@ class CfEkfController {
     const float er = er_true - SMITH_K_RAD * (last_uR_ - uR_lag_) * auth;
     const float ep = ep_true - SMITH_K_RAD * (last_uP_ - uP_lag_) * auth;
     // Smoothly bleed integrators at low throttle and ramp in continuously with auth.
-    // 仅在彻底贴地未离地（pad_frac_ > 0.72）时锁内环积分，离地 1.5cm 立即平顺接管消除偏心扯歪
-    const float ground_lock = clampf((pad_frac_ - 0.72f) / 0.28f, 0.0f, 1.0f);
+    // 仅在彻底贴地未离地（pad_frac_ > 0.72）时锁内环积分，离地前高推力段提前释放部分积分抵消静态偏心
+    float ground_lock = clampf((pad_frac_ - 0.72f) / 0.28f, 0.0f, 1.0f);
+    ground_lock *= 1.0f - 0.65f * clampf((eff_thr_pm - 480.0f) / 100.0f, 0.0f, 1.0f);
     const float auth_i = auth * (1.0f - ground_lock);
     float bleed = 1.0f - (1.0f - auth_i) * 6.0f * dt;
     if (bleed < 0.0f) bleed = 0.0f;

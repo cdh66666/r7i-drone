@@ -60,7 +60,7 @@ static volatile float g_vbatScale = 1.0f;
 static char g_apiToken[36] = "";
 // #059 降落后 Core 0 异步写入 NVS 悬停油门基准
 static volatile bool g_needSaveHover = false;
-static volatile float g_saveHoverThr = 430.0f;
+static volatile float g_saveHoverThr = 580.0f;
 // #070 过温保护 + #082 RSSI 自适应图传质量
 static volatile bool g_thermalThrottle = false;
 static volatile int g_lastStaRssi = 0;
@@ -347,7 +347,7 @@ static void IRAM_ATTR __attribute__((optimize("O2"))) ctrl_task(void* arg) {
     bool newSession = c.armed && (!wasArmed || c.seq != activeSeq);
     if (!c.armed && wasArmed) {
       // #059 降落稳定后异步保存学习到的悬停油门基准到 NVS（由 Core 0 写闪存）
-      if (lift.lifted && g_ekf.hover_thr_est_ >= 240.0f && g_ekf.hover_thr_est_ <= 520.0f) {
+      if (lift.lifted && g_ekf.hover_thr_est_ >= 240.0f && g_ekf.hover_thr_est_ <= 680.0f) {
         g_ekf.saved_hover_thr_ = 0.7f * g_ekf.saved_hover_thr_ + 0.3f * g_ekf.hover_thr_est_;
         g_saveHoverThr = g_ekf.saved_hover_thr_;
         g_needSaveHover = true;
@@ -808,56 +808,34 @@ static void init_camera_core0() {
   c.pin_vsync = 3;
   c.pin_href = 9;
   c.pin_pclk = 14;
-  // V6.10-fast-fpv：第一阶段用 12 MHz 时钟探针尝试 OV2640 原生硬件 320x240 JPEG（零 CPU 压图满速 25fps）；
-  // 若首帧探针失败或超时，自动 deinit 并回退 100% 稳定的 20 MHz QQVGA (160x120) YUV422 + PSRAM 双缓冲（16-20fps）。
+  // V7.2-clean-cam-launch：直接干净初始化 16 MHz QQVGA YUV422 + PSRAM 双缓冲（移除本机不支持的 JPEG 探针避免脏寄存器残留）
   g_camHwJpeg = false;
   g_camOk = false;
-  c.xclk_freq_hz = 12000000;
+  c.xclk_freq_hz = 16000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  c.pixel_format = PIXFORMAT_JPEG;
-  c.frame_size = FRAMESIZE_QVGA;
-  c.jpeg_quality = 16;
+  c.pixel_format = PIXFORMAT_YUV422;
+  c.frame_size = FRAMESIZE_QQVGA;
   c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_PSRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
   esp_err_t cerr = esp_camera_init(&c);
-  if (cerr == ESP_OK) {
-    camera_fb_t* probe = esp_camera_fb_get();
-    if (probe && probe->len > 200 && probe->buf[0] == 0xFF && probe->buf[1] == 0xD8) {
-      g_camHwJpeg = true;
-      g_camOk = true;
-      esp_camera_fb_return(probe);
-    } else {
-      if (probe) esp_camera_fb_return(probe);
-      esp_camera_deinit();
-      g_camOk = false;
-    }
-  }
-  if (!g_camHwJpeg) {
-    c.xclk_freq_hz = 20000000;
-    c.pixel_format = PIXFORMAT_YUV422;
-    c.frame_size = FRAMESIZE_QQVGA;
-    c.fb_count = 2;
-    c.fb_location = CAMERA_FB_IN_PSRAM;
-    c.grab_mode = CAMERA_GRAB_LATEST;
-    cerr = esp_camera_init(&c);
-    g_camOk = (cerr == ESP_OK);
-  }
+  g_camOk = (cerr == ESP_OK);
   g_camErr = (int)cerr;
   if (g_camOk) {
     sensor_t* s = esp_camera_sensor_get();
     if (s) {
       s->set_brightness(s, 1);
       s->set_contrast(s, 1);
+      // 恢复自然室内自动白平衡（根因实锤为机身 PIN_LED 每 5 帧闪烁漏光进入镜头！）
+      s->set_wb_mode(s, 0);
       s->set_whitebal(s, 1);
       s->set_awb_gain(s, 1);
       s->set_exposure_ctrl(s, 1);
       s->set_aec2(s, 1);
       s->set_gain_ctrl(s, 1);
-      // 保持与 TinyJEPA-S3 v5 训练域一致的室内明亮曝光，同时开 BPC/WPC 抑制噪点
       s->set_ae_level(s, 0);
-      s->set_gainceiling(s, GAINCEILING_8X);
+      s->set_gainceiling(s, GAINCEILING_4X);
       s->set_bpc(s, 1);
       s->set_wpc(s, 1);
     }
@@ -1035,8 +1013,8 @@ static void vision_task(void* arg) {
           previousFrame = nowUs;
           previousImu = imu;
         }
-        uint32_t blinkDiv = armed() ? 2u : 5u;
-        gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
+        // V7.2-clean-cam-launch：停止 PIN_LED 每 5/2 帧闪烁，杜绝红蓝/紫光漏入紧邻的 OV2640 镜头干扰图传与 AI 视觉
+        gpio_set_level((gpio_num_t)r7i::PIN_LED, 0);
         int64_t now = esp_timer_get_time();
         if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
           const uint8_t* jpg = nullptr;
@@ -1226,7 +1204,7 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v7.1-dji-launch\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v7.2-clean-cam-launch\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"otaConfirmed\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"bbDropped\":%u,"
@@ -1581,10 +1559,13 @@ static esp_err_t reboot_post_handler(httpd_req_t* req) {
 
 // #090 在线热调参数接口（GET/POST /api/params），支持 NVS 持久化，免重刷调参
 static void load_params_from_nvs() {
+  // 21700 电池真实悬停基准冷启动预设为 580‰（不改 cf_ekf.h 轻载默认 430‰ 以保持离线回归兼容）
+  g_ekf.saved_hover_thr_ = 580.0f;
+  g_ekf.hover_thr_est_ = 580.0f;
   nvs_handle_t nh;
   if (nvs_open("r7i_params", NVS_READONLY, &nh) != ESP_OK) return;
   int32_t v = 0;
-  if (nvs_get_i32(nh, "hover_thr_x10", &v) == ESP_OK && v >= 2400 && v <= 5200) {
+  if (nvs_get_i32(nh, "hover_thr_x10", &v) == ESP_OK && v >= 5000 && v <= 6800) {
     g_ekf.saved_hover_thr_ = v * 0.1f;
     g_ekf.hover_thr_est_ = g_ekf.saved_hover_thr_;
   }
