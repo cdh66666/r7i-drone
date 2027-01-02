@@ -13,12 +13,14 @@ import collections
 import json
 import math
 import os
+import subprocess
 import threading
 import time
 import urllib.parse
 import urllib.request
 
 import cv2
+import imageio_ffmpeg
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
@@ -707,14 +709,13 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
         except Exception as ex:
             print(f"[JEPA_CAM] stream ended: {ex}", flush=True)
 
+    recorded_frames = []
+
     def ext_recorder():
+        """飞行期间仅轻量采集原始帧与快照（零 PIL/重渲染 GIL 阻塞！），落地后极速离线渲染 1080x540 高清 H.264！"""
         cap = cv2.VideoCapture(1, cv2.CAP_DSHOW)
         if not cap.isOpened():
             return
-        writer = cv2.VideoWriter(video_path, cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"H264"), 15.0, (1080, 540))
-        if not writer.isOpened():
-            writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (1080, 540))
-        frames = 0
         try:
             while not stop_ev.is_set():
                 tf = time.monotonic()
@@ -724,33 +725,72 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
                         p_cp = dict(live_pose)
                         i_cp = dict(live_info)
                         t_cp = list(trail_xy)
-                    dash = draw_jepa_dashboard(
-                        main_bgr=frm,
-                        front_bgr=latest_cam_bgr[0],
-                        planner=planner,
-                        px=p_cp["px"],
-                        py=p_cp["py"],
-                        yaw_rad=p_cp["yaw"],
-                        trail_xy=t_cp,
-                        info=i_cp,
-                        title_cn="R7i-JEPA v2 实机自主避障探索",
-                        colls=0,
-                    )
-                    writer.write(dash)
-                    frames += 1
+                        grid_cp = planner.grid.copy()
+                        path_cp = list(planner.path)
+                    fpv_cp = latest_cam_bgr[0].copy() if latest_cam_bgr[0] is not None else None
+                    recorded_frames.append((frm.copy(), fpv_cp, p_cp, i_cp, t_cp, grid_cp, path_cp))
                 dtf = time.monotonic() - tf
-                if dtf < 1.0 / 15.0:
-                    time.sleep(1.0 / 15.0 - dtf)
+                if dtf < 1.0 / 12.0:
+                    time.sleep(1.0 / 12.0 - dtf)
         finally:
-            writer.release()
             cap.release()
-            print(f"[JEPA_VIDEO] Saved {video_path} ({frames} frames)", flush=True)
+            raw_path = video_path + ".raw.mp4"
+            writer = cv2.VideoWriter(raw_path, cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (1080, 540))
+            for frm, fpv_cp, p_cp, i_cp, t_cp, grid_cp, path_cp in recorded_frames:
+                planner.grid = grid_cp
+                planner.path = path_cp
+                dash = draw_jepa_dashboard(
+                    main_bgr=frm,
+                    front_bgr=fpv_cp,
+                    planner=planner,
+                    px=p_cp["px"],
+                    py=p_cp["py"],
+                    yaw_rad=p_cp["yaw"],
+                    trail_xy=t_cp,
+                    info=i_cp,
+                    title_cn="路线 A · 公司网 RTX 4060 R7i-JEPA 实时建图探索",
+                    colls=0,
+                )
+                writer.write(dash)
+            writer.release()
+            ff = imageio_ffmpeg.get_ffmpeg_exe()
+            r = subprocess.run(
+                [ff, "-y", "-i", raw_path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", video_path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if r.returncode == 0 and os.path.exists(video_path):
+                os.remove(raw_path)
+            else:
+                os.replace(raw_path, video_path)
+            print(f"[JEPA_VIDEO] Saved H.264 {video_path} ({len(recorded_frames)} frames)", flush=True)
 
-    threading.Thread(target=cam_reader, daemon=True).start()
+    # 先用一张哑帧把 RTX 4060 CUDA kernel 彻底预热（消除空中首次推理 1~2s 卡顿触发 0.5s 心跳超时！）
+    with torch.no_grad():
+        _dummy = torch.zeros((1, 3, 64, 64), dtype=torch.float32, device=planner.device)
+        _z = planner.model.encode(_dummy)
+        _ = planner.model.cur_clear_head(_z)
+        _ = planner.model.imagine_rollout(_z.expand(5, -1), planner.cand_seqs)
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+    # 先预热外接相机与录像线程，绝不在解锁之后打开摄像头阻塞 GIL 导致 0.5s 心跳超时！
     rec_t = threading.Thread(target=ext_recorder, daemon=True)
     rec_t.start()
+    time.sleep(1.2)
 
-    urllib.request.urlopen(urllib.request.Request("http://192.168.4.1/api/mode?m=3", data=b"", method="POST"), timeout=2.0).read()
+    for _try in range(4):
+        try:
+            http_post("/api/mode?m=3", timeout=3.0)
+            break
+        except Exception:
+            time.sleep(0.5)
+    time.sleep(0.35)
+    for _ in range(25):
+        st = http_get(f"/api/state?cid={CID}")
+        if st.get("canArm"):
+            break
+        time.sleep(0.2)
     token = st.get("armToken")
     res = http_post(f"/api/arm?on=1&cid={CID}&token={urllib.parse.quote(token)}")
     if not res.get("ok"):
@@ -758,13 +798,14 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
     seq = int(res.get("armSeq") or res.get("seq"))
     recovery_id = int(st.get("recoveryId") or 0)
     frame = 0
+    threading.Thread(target=cam_reader, daemon=True).start()
 
     def send_sp(tx, ty, yaw_cmd=0, h=1, a=45):
         nonlocal frame
         frame += 1
-        # 修复：main.cpp 中 spPx = cmd.roll * 0.0025f, spPy = cmd.pitch * 0.0025f，上限放开至 ±960 (±2.4m)
-        ri = int(max(-960, min(960, round(tx / 0.0025))))
-        pi = int(max(-960, min(960, round(ty / 0.0025))))
+        # V6.7-routeA: cmd.roll * 0.005m -> body px, cmd.pitch * 0.005m -> body py，支持 ±5.0m 广域探索！
+        ri = int(max(-980, min(980, round(tx / 0.005))))
+        pi = int(max(-980, min(980, round(ty / 0.005))))
         q = f"cid={CID}&seq={seq}&frame={frame}&recovery={recovery_id}&v=0&r={ri}&p={pi}&h={int(h)}&y={int(yaw_cmd)}&a={int(a)}"
         try:
             http_post(f"/api/thr?{q}", timeout=0.6)
@@ -825,10 +866,11 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
                 )
                 if info["mode"] == "DONE" or (returning and math.hypot(px, py) <= 0.14):
                     break
-                # 将 JEPA 规划的步进转换为平滑目标速度（最大 0.22 m/s），彻底消除 4Hz 阶跃踹机抖动！
+                # 将 JEPA 规划的步进转换为平滑目标速度（返航限速 0.16 m/s 防冲过头，探索限速 0.22 m/s），零阶跃踹机！
+                spd_cap = 0.16 if returning else 0.22
                 c, sn = math.cos(yaw_rad), math.sin(yaw_rad)
-                vx_target = float(np.clip((c * df - sn * dr) * 1.15, -0.22, 0.22))
-                vy_target = float(np.clip((sn * df + c * dr) * 1.15, -0.22, 0.22))
+                vx_target = float(np.clip((c * df - sn * dr) * 1.05, -spd_cap, spd_cap))
+                vy_target = float(np.clip((sn * df + c * dr) * 1.05, -spd_cap, spd_cap))
                 yaw_target = float(np.clip(dyaw * 420.0, -320.0, 320.0))
 
             # 20Hz 连续加减速斜坡积分：像滑轨一样平滑推进 (sp_x, sp_y)，零阶跃冲击！
@@ -872,7 +914,7 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
         stop_ev.set()
         rec_t.join(timeout=3.0)
         try:
-            urllib.request.urlopen(urllib.request.Request("http://192.168.4.1/api/mode?m=0", data=b"", method="POST"), timeout=2.0).read()
+            http_post("/api/mode?m=0", timeout=2.0)
         except Exception:
             pass
 
@@ -942,8 +984,8 @@ def run_onboard_jepa_viewer(duration_s=40.0):
                     writer.write(dash)
                     frames += 1
                 dtf = time.monotonic() - tf
-                if dtf < 1.0 / 15.0:
-                    time.sleep(1.0 / 15.0 - dtf)
+                if dtf < 1.0 / 10.0:
+                    time.sleep(1.0 / 10.0 - dtf)
         finally:
             writer.release(); cap.release()
             print(f"[ONBOARD_S3_VIDEO] Saved {video_path} ({frames} frames)", flush=True)

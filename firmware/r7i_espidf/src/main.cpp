@@ -332,8 +332,9 @@ static void ctrl_task(void* arg) {
       const bool posMode = (g_visMode == 3 && cmd.mode == 1);
       const bool autoJepa = (g_visMode == 5 && cmd.mode == 1);
       const int trajMode = (g_visMode == 4 && cmd.mode == 1) ? 1 : 0;
-      float spPx = posMode ? (cmd.roll * 0.0025f) : 0.0f;
-      float spPy = posMode ? (cmd.pitch * 0.0025f) : 0.0f;
+      // 路线 A (m=3) 支持 ±5.0m 广域坐标控制（cmd ±1000 * 0.005m），并做坐标轴对齐与手飞安全限幅
+      float spPx = posMode ? (cmd.pitch * 0.005f) : 0.0f;
+      float spPy = posMode ? (cmd.roll * 0.005f) : 0.0f;
       float ffVx = 0.0f, ffVy = 0.0f, ffAx = 0.0f, ffAy = 0.0f;
       float yawInCmd = cmd.yaw * 0.001f;
       if (autoJepa) {
@@ -436,8 +437,8 @@ static void ctrl_task(void* arg) {
         ffVx = g_autoVy;
         ffVy = g_autoVx;
       }
-      const float cRoll = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.roll * 0.001f);
-      const float cPitch = (posMode || trajMode || autoJepa) ? 0.0f : (cmd.pitch * 0.001f);
+      const float cRoll = (posMode || trajMode || autoJepa) ? 0.0f : CfEkfController::clampf(cmd.roll * 0.001f, -0.15f, 0.15f);
+      const float cPitch = (posMode || trajMode || autoJepa) ? 0.0f : CfEkfController::clampf(cmd.pitch * 0.001f, -0.15f, 0.15f);
       done = g_ekf.mixBody(cmd.thrust, rates[0], rates[1], dt_s, motors, cRoll,
                            cPitch, cmd.mode, yawInCmd, rates[2], cmd.cm * 0.01f, spPx, spPy, trajMode, ffVx, ffVy, ffAx, ffAy);
     } else
@@ -1068,7 +1069,7 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.6-robust\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.7-routeA\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

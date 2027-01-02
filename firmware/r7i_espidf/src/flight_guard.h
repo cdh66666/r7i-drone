@@ -47,8 +47,8 @@ struct Input {
 
 // THR=v,r,p,h,y,cm,armSeq,frame,boot. No missing/defaulted fields.
 inline bool decode(const char* p, Input& out) {
-  const long lo[] = {0, -150, -150, 0, -800, 15, 1, 1, 1};
-  const long hi[] = {750, 150, 150, 2, 800, 150, 2147483647, 2147483647, 2147483647};
+  const long lo[] = {0, -1000, -1000, 0, -800, 15, 1, 1, 1};
+  const long hi[] = {750, 1000, 1000, 2, 800, 150, 2147483647, 2147483647, 2147483647};
   long a[9];
   for (int i = 0; i < 9; ++i) {
     if ((*p < '0' || *p > '9') && *p != '-') return false;

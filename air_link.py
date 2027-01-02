@@ -34,9 +34,21 @@ class AirLink:
             return s.getsockname()[0]
 
     def check(self):
+        addr = self.route()
+        # 支持公司局域网直连（如 SCF-IoT-2G 192.168.10.x）：校验 /api/state 确认为 R7i 实机即放行
+        if self.target != "192.168.4.1":
+            import json
+            import urllib.request
+            try:
+                with urllib.request.urlopen(f"http://{self.target}/api/state", timeout=1.0) as r:
+                    d = json.loads(r.read().decode("utf-8", errors="replace"))
+                    if isinstance(d.get("ver"), str) and d["ver"].startswith("r7i-"):
+                        return addr
+            except Exception:
+                return None
+            return None
         if not self.bssid:
             return None
-        addr = self.route()
         if not addr.startswith("192.168.4.") or self.target != "192.168.4.1" or os.name != "nt":
             return None
         output = subprocess.check_output(

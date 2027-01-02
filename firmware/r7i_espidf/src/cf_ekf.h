@@ -536,13 +536,11 @@ class CfEkfController {
         hold_x_ = s.px;
         hold_y_ = s.py;
         ivx_ = ivy_ = 0.0f;
-        // V6.5-elevator 单段直上直下起飞：从当前实际高度平滑匀速拉升至目标高度（与降落完全对称，彻底消除两段顿挫！）
+        // V6.7 单段匀速直上起飞：从当前地面高度即刻平滑匀速拉升至目标高度，零停顿、零两段！
         alt_ref_m_ = clampf(s.pz, 0.0f, 1.50f);
       } else {
-        const float climb_spd = (s.pz < 0.08f) ? 0.28f : 0.34f;
-        const float max_step = climb_spd * dt;
-        // 仅当起飞推力斜坡完成 80% 后推进参考高度，避免脚架未离地时提前拉高 alt_ref 造成阶跃猛蹿
-        if (takeoff_ramp_ >= 0.80f || airborne_handover) {
+        const float max_step = 0.36f * dt;
+        if (takeoff_ramp_ >= 0.45f || airborne_handover) {
           alt_ref_m_ += clampf(goal - alt_ref_m_, -0.34f * dt, max_step);
         }
       }
@@ -599,8 +597,8 @@ class CfEkfController {
       // the newly captured point, rather than flying back to the arm origin.
       const float stick2 = cmd_roll_rad * cmd_roll_rad + cmd_pitch_rad * cmd_pitch_rad;
       const float pilot = stick2 / (stick2 + 0.001f * 0.001f);
-      // 离地 <4.5cm 脚架擦地阶段平滑重置锚点，避免擦地微滑变成离地瞬间的弹弓回扯
-      const float slip_reset = (s.pz < 0.045f) ? 1.0f : pilot;
+      // 离地 <8.0cm 地面效应乱流区平滑跟随机身锚点，消除离地瞬间弹弓回扯导致的起飞晃动
+      const float slip_reset = (s.pz < 0.080f) ? 1.0f : pilot;
       hold_x_ += slip_reset * (s.px - hold_x_);
       hold_y_ += slip_reset * (s.py - hold_y_);
       // 大疆电影级 140ms 平移斜坡 + 温柔速度映射（5.2）：起步加速与松杆刹停均如滑轨般顺滑，彻底消除动起来时猛点头甩尾
