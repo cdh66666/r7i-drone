@@ -276,7 +276,7 @@ void altitudeReference() {
   CHECK(r.f.alt_ref_m_ == .45f);
   // Simulated airborne set-point changes applied at varying loop intervals.
   r.f.s.pz = .45f;
-  for (float goal : {1.50f, .15f, .45f}) {
+  for (float goal : {1.20f, .15f, .45f}) {
     for (int i = 0; i < 4800; ++i) {
       const float before = r.f.alt_ref_m_;
       const float interval = i % 2 ? .0011f : .0014f;

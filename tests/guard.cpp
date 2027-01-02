@@ -64,7 +64,7 @@ int main() {
   a.frame++;
   a.mode = 0;
   CHECK(!g.accept(a, 4140));
-  h.tofAge = 181;
+  h.tofAge = 551;
   g.check(4150, h);
   CHECK(g.cmd.mode == 2 && g.fault == RANGE);
   a.frame++;

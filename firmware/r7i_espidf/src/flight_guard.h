@@ -129,7 +129,7 @@ struct Guard {
       // #049 只有已离地、测距和光流仍新鲜时才允许断链返航。
       // 返航占用的时间不能吃掉降落窗口，也不能刷新无线时间戳让旧指令重新生效。
       if (onboardAutonomous && cmd.mode == 1 && h.height >= 0.08f && age <= 60000 &&
-          h.tofAge <= 180 && h.flowAge <= 350) {
+          h.tofAge <= 550 && h.flowAge <= 350) {
         returning = true;
         if (fault == NONE) fault = LINK;
         cmd.roll = cmd.pitch = cmd.yaw = 0;
@@ -141,13 +141,13 @@ struct Guard {
       } else if (!cmd.mode || (cmd.mode == 1 && h.height < 0.08f) || age > 10500) {
         return stop(0, LINK);
       }
-      if (cmd.mode == 1 && (h.tofAge > 180 || h.flowAge > 350)) fault = h.tofAge > 180 ? RANGE : FLOW;
+      if (cmd.mode == 1 && (h.tofAge > 550 || h.flowAge > 350)) fault = h.tofAge > 550 ? RANGE : FLOW;
       if (fault == NONE) fault = LINK;
       cmd.mode = 2;
       cmd.roll = cmd.pitch = cmd.yaw = 0;
     }
-    if (cmd.mode == 1 && (h.tofAge > 180 || h.flowAge > 350)) {
-      fault = h.tofAge > 180 ? RANGE : FLOW;
+    if (cmd.mode == 1 && (h.tofAge > 550 || h.flowAge > 350)) {
+      fault = h.tofAge > 550 ? RANGE : FLOW;
       cmd.mode = 2;
       cmd.roll = cmd.pitch = cmd.yaw = 0;
     }

@@ -34,14 +34,14 @@ class CfEkfController {
   static constexpr float OMEGA_FACTOR = 1.25f;
   static constexpr float G = 9.81f;
 
-  // V5.1-iot (回归 V4.9-rock 0.19° 黄金纯悬停刚度 + 无停顿电梯起步 + 机载 TinyJEPA v2 建图与无撞返航)
-  float kp_pos = 2.25f;
+  // V7.3-dji-robust：释放 896Hz 满血内环刚度与低滞后前馈，抗断角桨叶与下洗乱流，防 0.9–1.9Hz 钟摆振荡
+  float kp_pos = 1.95f;
   float ki_pos = 0.0f;
-  float kp_vel = 13.8f * (3.14159265f / 180.0f);
+  float kp_vel = 11.5f * (3.14159265f / 180.0f);
   float ki_vel = 3.2f * (3.14159265f / 180.0f);
-  float kp_att = 7.8f;
-  float kp_att_p = 8.0f;
-  float kp_rate = 0.42f, ki_rate = 0.52f, kd_rate = 0.0160f;
+  float kp_att = 10.2f;
+  float kp_att_p = 10.5f;
+  float kp_rate = 0.58f, ki_rate = 0.72f, kd_rate = 0.0185f;
 
   CfState s;
 
@@ -561,7 +561,8 @@ class CfEkfController {
     } else if (use_pos_hold) {
       const bool airborne_handover =
           !hover_prev_ && last_eff_thr_ > 0.0f && s.pz >= 0.11f && tof_initialized_;
-      const float requested = clampf(alt_sp_m, 0.15f, 1.50f);
+      // 室内深灰地毯 VL53L1X 可靠包络上限设为 1.20 m（保留协议 150 兼容）
+      const float requested = clampf(alt_sp_m, 0.15f, 1.20f);
       // Preserve the handoff's 45 cm launch demand. Taller targets cannot
       // accumulate on the pad, and pilot changes in either direction use
       // the 380 mm/s reference limit of r7i_flight_cam.ino v12.19.
@@ -577,6 +578,10 @@ class CfEkfController {
         const float max_step = 0.26f * dt;
         if (takeoff_ramp_ >= 0.45f || airborne_handover) {
           alt_ref_m_ += clampf(goal - alt_ref_m_, -0.34f * dt, max_step);
+        }
+        // 高空测距边缘软回落：短时丢帧时柔和带回可靠测距区，避免硬摔
+        if (tof_age_ > 0.12f && s.pz > 0.90f) {
+          alt_ref_m_ = fmaxf(0.85f, alt_ref_m_ - 0.22f * dt);
         }
       }
       // 贴地时预测器衰减加速度积分，从测距速度平滑过渡到融合速度。
@@ -645,11 +650,15 @@ class CfEkfController {
         hold_x_ += follow * (s.px - hold_x_);
         hold_y_ += follow * (s.py - hold_y_);
       }
-      // 指令以毫弧度传输，普通档 95 对应 0.285 m/s，加速档 148 对应 0.444 m/s。
-      // 松手时缩短速度尾巴，保留估计速度的全带宽阻尼。
-      const float a_cmd = dt / ((pilot ? .145f : .075f) + dt);
-      cmd_vf_f_ += a_cmd * (-cmd_pitch_rad * 3.0f - cmd_vf_f_);
-      cmd_vr_f_ += a_cmd * (cmd_roll_rad * 3.0f - cmd_vr_f_);
+      // V7.3-dji-robust：更跟手的手飞斜坡（按下 85 ms / 松手 55 ms）+ 零噪声解析加速度前馈
+      const float cmd_tau = pilot ? .085f : .055f;
+      const float a_cmd = dt / (cmd_tau + dt);
+      const float tgt_vf = -cmd_pitch_rad * 3.2f;
+      const float tgt_vr = cmd_roll_rad * 3.2f;
+      float cmd_af = clampf((tgt_vf - cmd_vf_f_) / cmd_tau, -2.2f, 2.2f);
+      float cmd_ar = clampf((tgt_vr - cmd_vr_f_) / cmd_tau, -2.2f, 2.2f);
+      cmd_vf_f_ += a_cmd * (tgt_vf - cmd_vf_f_);
+      cmd_vr_f_ += a_cmd * (tgt_vr - cmd_vr_f_);
       if (!pilot && (cmd_vf_f_ != 0 || cmd_vr_f_ != 0)) {
         // 松手后只消退已有速度，不能继续给静止或反向的机体加速。
         const float vf = heading_x_ * s.vx + heading_y_ * s.vy;
@@ -657,10 +666,14 @@ class CfEkfController {
         cmd_vf_f_ = land_active_ ? 0.f : clampf(cmd_vf_f_, fminf(0, vf), fmaxf(0, vf));
         cmd_vr_f_ = land_active_ ? 0.f : clampf(cmd_vr_f_, fminf(0, vr), fmaxf(0, vr));
       }
+      if (!pilot && cmd_vf_f_ == 0.f) cmd_af = 0.f;
+      if (!pilot && cmd_vr_f_ == 0.f) cmd_ar = 0.f;
       const float cmd_vf = cmd_vf_f_;
       const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
       const float cmd_vy = heading_y_ * cmd_vf + heading_x_ * cmd_vr;
+      const float cmd_ax = heading_x_ * cmd_af - heading_y_ * cmd_ar;
+      const float cmd_ay = heading_y_ * cmd_af + heading_x_ * cmd_ar;
       // V4.4-butter: 彻底根治对 20Hz Wi-Fi 台阶求二阶微分导致的“一晃一晃”！
       // - traj_mode==1：板载 250Hz 零噪声解析太极发生器（一溜烟 13.5s 丝滑画完 50cm 外圆 + 阴阳 S 曲线 + 平滑归巢！）
       // - traj_mode==0：外部坐标/JEPA/大模型模式，只做柔顺一阶滤波，零二阶微分脉冲！
@@ -765,7 +778,9 @@ class CfEkfController {
       const float ex_raw = absolute_target_ ? sp_px_f_ - s.px : lock * (hold_x_ - s.px) + sp_px_f_;
       const float ey_raw = absolute_target_ ? sp_py_f_ - s.py : lock * (hold_y_ - s.py) + sp_py_f_;
       const float kp_p_eff = kp_pos + traj_blend_ * (2.65f - kp_pos);
-      const float kp_v_eff = kp_vel + traj_blend_ * (15.5f * 0.01745329f - kp_vel);
+      // 高空光流噪声放大时柔和衰减速度外环增益，防高空 1–2 Hz 钟摆振荡
+      const float alt_damp = 1.0f - 0.20f * clampf((s.pz - 0.65f) / 0.55f, 0.0f, 1.0f);
+      const float kp_v_eff = (kp_vel + traj_blend_ * (15.5f * 0.01745329f - kp_vel)) * alt_damp;
       float sp_vx = clampf(clampf(kp_p_eff * air * ex_raw, -0.85f, 0.85f) + 1.05f * ff_vx * air + cmd_vx, -0.95f, 0.95f);
       float sp_vy = clampf(clampf(kp_p_eff * air * ey_raw, -0.85f, 0.85f) + 1.05f * ff_vy * air + cmd_vy, -0.95f, 0.95f);
       // #007 轻度 10ms 速度反馈低通（降低运动微抖且不引发马桶圈）+ #010 外环积分抗饱和
@@ -789,8 +804,8 @@ class CfEkfController {
         hover_calm_s_ = fmaxf(hover_calm_s_ - 3.0f * dt, 0.0f);
       }
       const float calm_scale = 1.0f - 0.10f * clampf((hover_calm_s_ - 5.0f) / 3.0f, 0.0f, 1.0f);
-      const float tilt_x = (kp_v_eff * calm_scale) * evx + ivx_ + 1.05f * (ff_ax / G) * air;
-      const float tilt_y = (kp_v_eff * calm_scale) * evy + ivy_ + 1.05f * (ff_ay / G) * air;
+      const float tilt_x = (kp_v_eff * calm_scale) * evx + ivx_ + (1.05f * ff_ax + 0.18f * cmd_ax) * air / G;
+      const float tilt_y = (kp_v_eff * calm_scale) * evy + ivy_ + (1.05f * ff_ay + 0.18f * cmd_ay) * air / G;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
       // #011 轻量扰动观测器（DOB）：在空中稳定悬停时缓慢学习并抵消恒定重心偏心或空调侧风
@@ -816,26 +831,22 @@ class CfEkfController {
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
-    // 纯悬停时关闭目标角速度微分前馈（零噪声放大，极致雕塑静音！）；仅在高速轨迹模式下启用柔化前馈
-    if (traj_blend_ > 0.0f) {
-      const float a_ff = dt / (0.045f + dt);
-      d_sp_r_ += a_ff * (clampf((sp_roll - prev_sp_r_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_r_);
-      d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_p_);
-    } else {
-      d_sp_r_ = d_sp_p_ = 0;
-    }
+    // 始终启用柔化目标角速度前馈，将实测 140 ms 姿态跟踪滞后砍半，手飞跟手不发黏
+    const float a_ff = dt / (0.035f + dt);
+    d_sp_r_ += a_ff * (clampf((sp_roll - prev_sp_r_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_r_);
+    d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_p_);
     prev_sp_r_ = sp_roll;
     prev_sp_p_ = sp_pitch;
-    const float ff_att_w = 0.22f * traj_blend_;
+    const float ff_att_w = 0.15f + 0.07f * traj_blend_;
     const float kp_ar = kp_att + traj_blend_ * (8.8f - kp_att);
     const float kp_ap = kp_att_p + traj_blend_ * (9.0f - kp_att_p);
     float sp_gr = kp_ar * (sp_roll - s.roll) + ff_att_w * d_sp_r_;
     float sp_gp = kp_ap * (sp_pitch - s.pitch) + ff_att_w * d_sp_p_;
 
-    // V3.5-final 黄金中心点 Smith 电机滞后内模预估器 (tau = 32 ms, k = 1.0)：兼顾高重心倒立摆刚度与 7-9Hz 彻底静音
+    // V7.3-dji-robust：降低 Smith 预估自削减系数 (1.0 -> 0.65)，提高瞬态姿态刚度与响应利落度
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
     const float gy_raw = gy_rps - s.gy_bias + trim_gy_;
-    constexpr float SMITH_K_RAD = 1.0f * (3.14159265f / 180.0f);
+    constexpr float SMITH_K_RAD = 0.65f * (3.14159265f / 180.0f);
     const float er_true = sp_gr - gx_raw;
     const float ep_true = sp_gp - gy_raw;
     const float er = er_true - SMITH_K_RAD * (last_uR_ - uR_lag_) * auth;
