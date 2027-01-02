@@ -1204,7 +1204,7 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v7.3-dji-robust\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v8.0-sysid-dji\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"otaConfirmed\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"bbDropped\":%u,"
@@ -1572,9 +1572,9 @@ static void load_params_from_nvs() {
   if (nvs_get_i32(nh, "kp_pos_x100", &v) == ESP_OK && v >= 80 && v <= 400) g_ekf.kp_pos = v * 0.01f;
   if (nvs_get_i32(nh, "kp_vel_d10", &v) == ESP_OK && v >= 60 && v <= 240)
     g_ekf.kp_vel = (v * 0.1f) * (3.14159265f / 180.0f);
-  if (nvs_get_i32(nh, "kp_att_x10", &v) == ESP_OK && v >= 40 && v <= 140) {
-    g_ekf.kp_att = v * 0.1f;
-    g_ekf.kp_att_p = v * 0.1f + 0.2f;
+  // 旧内环允许更大的姿态增益，保留旧键供回退，避免覆盖新内模的默认值。
+  if (nvs_get_i32(nh, "v8_att_x10", &v) == ESP_OK && v >= 40 && v <= 60) {
+    g_ekf.kp_att = g_ekf.kp_att_p = v * 0.1f;
   }
   if (nvs_get_i32(nh, "avoid_cm", &v) == ESP_OK && v >= 15 && v <= 80) g_paramAvoidM = v * 0.01f;
   if (nvs_get_i32(nh, "cruise_cms", &v) == ESP_OK && v >= 12 && v <= 60) g_paramCruiseSpd = v * 0.01f;
@@ -1617,10 +1617,9 @@ static esp_err_t params_post_handler(httpd_req_t* req) {
     if (has_nvs) nvs_set_i32(nh, "kp_vel_d10", (int32_t)lrintf(x * 10.0f));
   }
   if (httpd_query_key_value(q, "kp_att", v, sizeof(v)) == ESP_OK) {
-    float x = fmaxf(4.0f, fminf(14.0f, strtof(v, nullptr)));
-    g_ekf.kp_att = x;
-    g_ekf.kp_att_p = x + 0.2f;
-    if (has_nvs) nvs_set_i32(nh, "kp_att_x10", (int32_t)lrintf(x * 10.0f));
+    float x = fmaxf(4.0f, fminf(6.0f, strtof(v, nullptr)));
+    g_ekf.kp_att = g_ekf.kp_att_p = x;
+    if (has_nvs) nvs_set_i32(nh, "v8_att_x10", (int32_t)lrintf(x * 10.0f));
   }
   if (httpd_query_key_value(q, "avoid_m", v, sizeof(v)) == ESP_OK) {
     float x = fmaxf(0.15f, fminf(0.80f, strtof(v, nullptr)));
@@ -1857,8 +1856,9 @@ extern "C" void app_main(void) {
   }
   ESP_ERROR_CHECK(ret);
 
+  // 先写灭灯电平再使能输出，摄像头首帧前也不点亮指示灯。
+  gpio_set_level((gpio_num_t)r7i::PIN_LED, 0);
   gpio_set_direction((gpio_num_t)r7i::PIN_LED, GPIO_MODE_OUTPUT);
-  gpio_set_level((gpio_num_t)r7i::PIN_LED, 1);
   // 配置 GPIO43 (VIN_DET) 为浮空输入（外部有 R6=100k / R7=150k 分压检测 5V 插电）
   gpio_reset_pin((gpio_num_t)r7i::PIN_PGOOD);
   gpio_set_direction((gpio_num_t)r7i::PIN_PGOOD, GPIO_MODE_INPUT);

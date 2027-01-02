@@ -36,15 +36,16 @@ struct RateDerivative {
 };
 
 // 把每段实测角速度按持续时间排队。头部可拆分，保证消费的积分窗口
-// 仅比当前窗口落后 18000 us，跨过多个采样点也不会丢掉剩余角位移。
+// 仅比当前窗口落后指定时长，跨过多个采样点也不会丢掉剩余角位移。
 class FlowGyroDelay {
   struct Sample { float x, y; uint32_t us; };
   static constexpr unsigned capacity = 40;  // 500 us 最短正常间隔，含两个边界
-  static constexpr unsigned delayUs = 18000;
+  unsigned delayUs;
   Sample queue_[capacity]{};
   unsigned head_ = 0, count_ = 0, pending_ = 0;
 
  public:
+  explicit FlowGyroDelay(unsigned us = 18000) : delayUs(us > 18000 ? 18000 : us) {}
   void reset() { head_ = count_ = pending_ = 0; }
   void integrate(float x, float y, uint32_t us, float& ix, float& iy) {
     if (!us) return;
