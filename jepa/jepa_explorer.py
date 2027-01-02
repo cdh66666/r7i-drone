@@ -30,8 +30,11 @@ from sim_env import IndoorDroneSim
 
 BASE = "http://127.0.0.1:8090"
 CID = "jepa_explorer"
-CKPT_V2 = r"D:\AI_Workspace\apps\r7i-hover\jepa\checkpoints\r7i_jepa_v2_real.pt"
-CKPT_PATH = CKPT_V2 if os.path.exists(CKPT_V2) else r"D:\AI_Workspace\apps\r7i-hover\jepa\checkpoints\r7i_jepa_v1.pt"
+CKPT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoints")
+CKPT_V3 = os.path.join(CKPT_DIR, "r7i_jepa_v3_office.pt")
+CKPT_V2 = os.path.join(CKPT_DIR, "r7i_jepa_v2_real.pt")
+CKPT_V1 = os.path.join(CKPT_DIR, "r7i_jepa_v1.pt")
+CKPT_PATH = next((p for p in (CKPT_V3, CKPT_V2) if os.path.isfile(p)), CKPT_V1)
 VIDEO_DIR = r"D:\AI_Workspace\apps\r7i-hover\records\videos"
 
 

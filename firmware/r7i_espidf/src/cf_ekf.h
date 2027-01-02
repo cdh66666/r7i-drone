@@ -592,7 +592,7 @@ class CfEkfController {
         pad_level_ = clampf(s.pz, 0.010f, 0.060f);
         pad_frac_ = airborne_handover ? 0.0f : clampf((0.08f - s.pz) / 0.04f, 0.0f, 1.0f);
         // 换电、换载荷后保守采纳历史值，电压修正留给最终输出。
-        const float pad_est = 406.0f + .10f * (clampf(saved_hover_thr_, 430.0f, 520.0f) - 430.0f);
+        const float pad_est = 408.0f + 0.45f * (clampf(saved_hover_thr_, 430.0f, 640.0f) - 430.0f);
         hover_thr_est_ += pad_frac_ * (pad_est - hover_thr_est_);
       }
       if (airborne_handover) {
@@ -606,10 +606,10 @@ class CfEkfController {
       pad_frac_ = fminf(pad_frac_, 1.0f - rise);
       const float speed = clampf(1.0f - fmaxf(vz - 0.03f, 0.0f) / 0.2f, 0.0f, 1.0f);
       const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
-      const float trend = clampf(vz - 0.05f, 0.0f, 1.0f);
-      const float air_rate = 110.0f * (i_err - 2.0f * tracking * trend);
+      const float trend = clampf(vz - 0.10f, 0.0f, 1.0f);
+      const float air_rate = 125.0f * (i_err - 2.2f * tracking * trend);
       // 轻载时慢搜，重载且仍未离地才提速。检测到上升后停止搜索，避免悬停再次叠加。
-      const float search = 76.0f + clampf(hover_thr_est_ - 430.0f, 0.0f, 68.0f);
+      const float search = 76.0f + 1.15f * clampf(hover_thr_est_ - 445.0f, 0.0f, 140.0f);
       const float i_rate = air_rate + pad_frac_ * speed * (search - air_rate);
       hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
       // 低目标的额外起步推力仅在地面提供，随离地渐退，不写入悬停积分。
@@ -637,7 +637,7 @@ class CfEkfController {
     if (use_pos_hold) {
       // 离地时保留速度阻尼，逐步固定锚点。仅在首次越过 8 cm 后淡入位置反馈，
       // 低目标也会定点，下降穿过同一高度时不重新触发起飞程序。
-      if (s.pz >= .08f && !land_active_) launch_blend_ = clampf(launch_blend_ + dt / .85f, 0, 1);
+      if (s.pz >= .055f && !land_active_) launch_blend_ = clampf(launch_blend_ + dt / .50f, 0, 1);
       const float lock = launch_blend_ * launch_blend_ * (3.f - 2.f * launch_blend_);
       const bool pilot = cmd_roll_rad != 0 || cmd_pitch_rad != 0;
       const float follow = (pilot || launch_blend_ == 0) ? 1.f : (1.f - lock) * dt / (.065f + dt);
@@ -773,7 +773,7 @@ class CfEkfController {
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air * lock;
-      const float maxTilt = .060f + air * (.010f + .090f * lock);
+      const float maxTilt = .075f + air * (.045f + .060f * lock);
       const bool sat_x = fabsf(kp_v_eff * evx + ivx_) > maxTilt;
       const bool sat_y = fabsf(kp_v_eff * evy + ivy_) > maxTilt;
       if (!sat_x || (evx * ivx_ < 0.0f)) {

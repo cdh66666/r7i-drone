@@ -13,4 +13,6 @@ __pycache__/
 
 jepa/checkpoints/
 jepa/real_frames/
+/jepa/office_data/
+VID_20270102_154044.mp4
 
