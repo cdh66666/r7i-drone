@@ -470,5 +470,45 @@ class GroundStationTest(unittest.TestCase):
             read()
 
 
+class JpegReassemblerTests(unittest.TestCase):
+    @staticmethod
+    def _pkt(fid, idx, total, payload):
+        return bytes((0x52, 0x37, fid & 0xFF, (fid >> 8) & 0xFF, idx, total, 0xFE, 0xFF)) + payload
+
+    @staticmethod
+    def _make_jpg(tag):
+        return b"\xff\xd8" + (bytes([tag]) * 80) + b"\xff\xd9"
+
+    def test_in_order_reassembly(self):
+        r = g.JpegReassembler(max_frames=4)
+        jpg = self._make_jpg(0x41)
+        p0, p1, p2 = jpg[:30], jpg[30:60], jpg[60:]
+        self.assertIsNone(r.feed(self._pkt(1, 0, 3, p0)))
+        self.assertIsNone(r.feed(self._pkt(1, 1, 3, p1)))
+        self.assertEqual(r.feed(self._pkt(1, 2, 3, p2)), jpg)
+
+    def test_interleaved_out_of_order_frames(self):
+        r = g.JpegReassembler(max_frames=4)
+        j1, j2 = self._make_jpg(0x11), self._make_jpg(0x22)
+        self.assertIsNone(r.feed(self._pkt(1, 0, 2, j1[:42])))
+        self.assertIsNone(r.feed(self._pkt(2, 0, 2, j2[:42])))
+        self.assertEqual(r.feed(self._pkt(1, 1, 2, j1[42:])), j1)
+        self.assertEqual(r.feed(self._pkt(2, 1, 2, j2[42:])), j2)
+
+    def test_rejects_missing_eoi_and_invalid_total(self):
+        r = g.JpegReassembler(max_frames=4)
+        bad = b"\xff\xd8" + (b"x" * 80)
+        self.assertIsNone(r.feed(self._pkt(10, 0, 1, bad)))
+        self.assertIsNone(r.feed(self._pkt(11, 0, 0, b"a" * 80)))
+        self.assertIsNone(r.feed(self._pkt(12, 0, 33, b"a" * 80)))
+
+    def test_evicts_old_incomplete_frames(self):
+        r = g.JpegReassembler(max_frames=4)
+        for fid in range(1, 7):
+            self.assertIsNone(r.feed(self._pkt(fid, 0, 2, b"\xff\xd8" + b"a" * 40)))
+        self.assertEqual(len(r.buf), 4)
+        self.assertEqual(list(r.buf.keys()), [3, 4, 5, 6])
+
+
 if __name__ == "__main__":
     unittest.main()

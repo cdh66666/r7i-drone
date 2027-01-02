@@ -751,12 +751,13 @@ static void init_camera_core0() {
   c.xclk_freq_hz = 20000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  // 改用 OV2640 原生 YUV422 彩色采集 + frame2jpg，彻底消除 RGB565 字节序错乱花屏
-  c.pixel_format = PIXFORMAT_YUV422;
-  c.frame_size = FRAMESIZE_QQVGA;
-  c.fb_count = 1;
-  c.fb_location = CAMERA_FB_IN_DRAM;
-  c.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+  // V6.8-hd-fpv：启用 OV2640 硬件 JPEG + 320x240 QVGA（4倍像素清晰度！）+ PSRAM 双缓冲，零 CPU 压图实现 25fps 高清丝滑 FPV！
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size = FRAMESIZE_QVGA;
+  c.jpeg_quality = 14;
+  c.fb_count = 2;
+  c.fb_location = CAMERA_FB_IN_PSRAM;
+  c.grab_mode = CAMERA_GRAB_LATEST;
   esp_err_t cerr = esp_camera_init(&c);
   g_camErr = (int)cerr;
   g_camOk = (cerr == ESP_OK);
@@ -797,137 +798,127 @@ static void vision_task(void* arg) {
     }
     if (g_camOk) {
       camera_fb_t* fb = esp_camera_fb_get();
-      if (fb && fb->len >= 160 * 120 * 2) {
+      if (fb && fb->len > 200 && fb->len <= 38000) {
         int64_t tv0 = esp_timer_get_time();
         g_camFrames = g_camFrames + 1u;
-        // 路线 B：从原生 160x120 YUV422 采样 24x18 RGB 并运行 TinyJEPA-S3 v5 INT8
-        // #035 机身俯仰角补偿视觉地平线：前飞低头时采样窗口自动上移，防止把远处地毯误判成近障！
-        {
-          Snapshot snap;
-          { Lock l; snap = published; }
-          const int pitch_shift = (int)fmaxf(-14.0f, fminf(14.0f, snap.s.pitch * 57.29578f * 1.6f));
-          static float rgb_s3[3][18][24];
-          const uint8_t* p = fb->buf;
-          for (int y = 0; y < 18; ++y) {
-            int sy = (y * 120) / 18 + 3 - pitch_shift;
-            if (sy < 0) sy = 0;
-            if (sy > 119) sy = 119;
-            for (int x = 0; x < 24; ++x) {
-              const int sx = ((x * 160) / 24 + 2) & ~1;
-              const uint8_t* px = p + (sy * 160 + sx) * 2;
-              const float Y = (float)px[0];
-              const float U = (float)px[1] - 128.0f;
-              const float V = (float)px[3] - 128.0f;
-              float r = (Y + 1.402f * V) * (1.0f / 255.0f);
-              float g = (Y - 0.344f * U - 0.714f * V) * (1.0f / 255.0f);
-              float b = (Y + 1.772f * U) * (1.0f / 255.0f);
-              rgb_s3[0][y][x] = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
-              rgb_s3[1][y][x] = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
-              rgb_s3[2][y][x] = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
-            }
-          }
-          const auto jp = tiny_jepa::infer(rgb_s3);
-          // #030 零样本视觉扩张率（Looming/TTC）+ #031 过曝/全黑帧质量门控 + #039 玻璃高光垂直条纹特征
-          int strong_edges = 0;
-          int glass_glint = 0;
-          float lum_sum = 0.0f;
-          for (int y = 8; y <= 13; ++y) {
-            for (int x = 8; x <= 15; ++x) {
-              float lum = 0.3f * rgb_s3[0][y][x] + 0.59f * rgb_s3[1][y][x] + 0.11f * rgb_s3[2][y][x];
-              float lum_r = 0.3f * rgb_s3[0][y][x + 1] + 0.59f * rgb_s3[1][y][x + 1] + 0.11f * rgb_s3[2][y][x + 1];
-              float lum_d = 0.3f * rgb_s3[0][y + 1][x] + 0.59f * rgb_s3[1][y + 1][x] + 0.11f * rgb_s3[2][y + 1][x];
-              lum_sum += lum;
-              if (fabsf(lum - lum_r) + fabsf(lum - lum_d) > 0.24f) ++strong_edges;
-              // 玻璃门/亚克力典型反射：水平亮暗尖峰突变但垂直方向平滑延续
-              if (lum > 0.82f && fabsf(lum - lum_r) > 0.28f && fabsf(lum - lum_d) < 0.08f) ++glass_glint;
-            }
-          }
-          const float mean_lum = lum_sum * (1.0f / 48.0f);
-          const bool frame_valid = (mean_lum > 0.07f && mean_lum < 0.94f);
-          static int prev_edges = 0;
-          const bool looming = (strong_edges >= 22 && (strong_edges - prev_edges) >= 10);
-          prev_edges = strong_edges;
-          g_visEdges = (uint32_t)strong_edges;
-
-          float jc_fused = jp.clr_c;
-          if (strong_edges >= 28 || looming || glass_glint >= 12) jc_fused = fminf(jc_fused, 0.24f);
-
-          AiSnap ai_cur;
-          portENTER_CRITICAL(&mutexAi);
-          ai_cur = g_ai;
-          portEXIT_CRITICAL(&mutexAi);
-
-          if (frame_valid) {
-            ai_cur.jL = 0.55f * ai_cur.jL + 0.45f * jp.clr_l;
-            ai_cur.jC = 0.55f * ai_cur.jC + 0.45f * jc_fused;
-            ai_cur.jR = 0.55f * ai_cur.jR + 0.45f * jp.clr_r;
-            ai_cur.jColl = 0.55f * ai_cur.jColl + 0.45f * jp.coll;
-          }
-          g_visDx = ai_cur.jL;
-          g_visDy = ai_cur.jC;
-          g_visConf = ai_cur.jR;
-
-          if (!armed()) {
-            g_map.reset();
-            ai_cur.mapMode = 0;
-            ai_cur.mapCovPct = 0;
-            ai_cur.mapObsCnt = 0;
-            ai_cur.tgtX = 0.0f;
-            ai_cur.tgtY = 0.0f;
-            ai_cur.rthDistM = 0.0f;
-            ai_cur.autoStartMs = snap.ms;
-          } else if (snap.s.pz > 0.22f && frame_valid) {
-            g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, ai_cur.jL, ai_cur.jC, ai_cur.jR);
-            int32_t elapsed_ms = (int32_t)(snap.ms - ai_cur.autoStartMs);
-            if (elapsed_ms < 0) elapsed_ms = 0;
-            // #049 断链自主返航检测
-            bool link_lost = false;
-            { Lock l; link_lost = (control.fault == flight::LINK); }
-            // #048 + #067 动态电量-返航距离预算：飞得越远越早触发 A* 无碰撞安全返航，保证 100% 飞回原点！
-            const float rth_v_thresh = fminf(3.52f, 3.38f + 0.015f * g_map.rth_dist_m);
-            bool want_home = link_lost || (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < rth_v_thresh);
-            if (!want_home) {
-              if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000) {
-                g_map.mode = 1;
-                want_home = true;
+        // 仅在路线 B (g_visMode==5) 需要机载 TinyJEPA-S3 推理时才按需解码 RGB（使用 8MB PSRAM，零占内部 SRAM）；
+        // 手飞 (m=0) 与 路线 A (m=3) 零解码开销，OV2640 硬件 320x240 JPEG 满速 25fps 直出图传！
+        static uint8_t* s_rgb_psram = nullptr;
+        if (g_visMode == 5) {
+          if (!s_rgb_psram) s_rgb_psram = (uint8_t*)heap_caps_malloc(320 * 240 * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+          if (s_rgb_psram && fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, s_rgb_psram)) {
+            Snapshot snap;
+            { Lock l; snap = published; }
+            const int pitch_shift = (int)fmaxf(-24.0f, fminf(24.0f, snap.s.pitch * 57.29578f * 3.0f));
+            static float rgb_s3[3][18][24];
+            for (int y = 0; y < 18; ++y) {
+              int sy = (y * 240) / 18 + 6 - pitch_shift;
+              if (sy < 0) sy = 0;
+              if (sy > 239) sy = 239;
+              for (int x = 0; x < 24; ++x) {
+                const int sx = (x * 320) / 24 + 6;
+                const uint8_t* px = s_rgb_psram + (sy * 320 + sx) * 3;
+                // fmt2rgb888 输出 BGR 顺序
+                rgb_s3[0][y][x] = (float)px[2] * (1.0f / 255.0f);
+                rgb_s3[1][y][x] = (float)px[1] * (1.0f / 255.0f);
+                rgb_s3[2][y][x] = (float)px[0] * (1.0f / 255.0f);
               }
             }
-            if (want_home && g_map.mode < 2) {
-              g_map.mode = 1;
-              g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 5.8f);
+            const auto jp = tiny_jepa::infer(rgb_s3);
+            int strong_edges = 0, glass_glint = 0;
+            float lum_sum = 0.0f;
+            for (int y = 8; y <= 13; ++y) {
+              for (int x = 8; x <= 15; ++x) {
+                float lum = 0.3f * rgb_s3[0][y][x] + 0.59f * rgb_s3[1][y][x] + 0.11f * rgb_s3[2][y][x];
+                float lum_r = 0.3f * rgb_s3[0][y][x + 1] + 0.59f * rgb_s3[1][y][x + 1] + 0.11f * rgb_s3[2][y][x + 1];
+                float lum_d = 0.3f * rgb_s3[0][y + 1][x] + 0.59f * rgb_s3[1][y + 1][x] + 0.11f * rgb_s3[2][y + 1][x];
+                lum_sum += lum;
+                if (fabsf(lum - lum_r) + fabsf(lum - lum_d) > 0.24f) ++strong_edges;
+                if (lum > 0.82f && fabsf(lum - lum_r) > 0.28f && fabsf(lum - lum_d) < 0.08f) ++glass_glint;
+              }
             }
-            ai_cur.mapMode = g_map.mode;
-            ai_cur.mapCovPct = (uint8_t)fminf(100.0f, (float)g_map.explored_cnt * 100.0f / (float)(OnboardMapPlanner::N * OnboardMapPlanner::N));
-            ai_cur.mapObsCnt = g_map.obs_cnt;
-            ai_cur.tgtX = g_map.tgt_x;
-            ai_cur.tgtY = g_map.tgt_y;
-            ai_cur.rthDistM = g_map.rth_dist_m;
-          }
-          portENTER_CRITICAL(&mutexAi);
-          g_ai = ai_cur;
-          portEXIT_CRITICAL(&mutexAi);
+            const float mean_lum = lum_sum * (1.0f / 48.0f);
+            const bool frame_valid = (mean_lum > 0.07f && mean_lum < 0.94f);
+            static int prev_edges = 0;
+            const bool looming = (strong_edges >= 22 && (strong_edges - prev_edges) >= 10);
+            prev_edges = strong_edges;
+            g_visEdges = (uint32_t)strong_edges;
+            float jc_fused = jp.clr_c;
+            if (strong_edges >= 28 || looming || glass_glint >= 12) jc_fused = fminf(jc_fused, 0.24f);
 
-          // #086 OTA 正式防变砖确认：必须安全跑满 5 秒且 IMU + 视觉均正常才取消自动回滚！
-          if (!g_otaConfirmed && g_camFrames > 15 && g_imuCnt > 1000 && esp_timer_get_time() > 5000000LL) {
-            esp_ota_mark_app_valid_cancel_rollback();
-            g_otaConfirmed = true;
+            AiSnap ai_cur;
+            portENTER_CRITICAL(&mutexAi);
+            ai_cur = g_ai;
+            portEXIT_CRITICAL(&mutexAi);
+            if (frame_valid) {
+              ai_cur.jL = 0.55f * ai_cur.jL + 0.45f * jp.clr_l;
+              ai_cur.jC = 0.55f * ai_cur.jC + 0.45f * jc_fused;
+              ai_cur.jR = 0.55f * ai_cur.jR + 0.45f * jp.clr_r;
+              ai_cur.jColl = 0.55f * ai_cur.jColl + 0.45f * jp.coll;
+            }
+            g_visDx = ai_cur.jL; g_visDy = ai_cur.jC; g_visConf = ai_cur.jR;
+            if (!armed()) {
+              g_map.reset();
+              ai_cur.mapMode = 0; ai_cur.mapCovPct = 0; ai_cur.mapObsCnt = 0;
+              ai_cur.tgtX = ai_cur.tgtY = ai_cur.rthDistM = 0.0f;
+              ai_cur.autoStartMs = snap.ms;
+            } else if (snap.s.pz > 0.22f && frame_valid) {
+              g_map.updateFromJepa(snap.s.px, snap.s.py, snap.s.yaw, ai_cur.jL, ai_cur.jC, ai_cur.jR);
+              int32_t elapsed_ms = (int32_t)(snap.ms - ai_cur.autoStartMs);
+              if (elapsed_ms < 0) elapsed_ms = 0;
+              bool link_lost = false;
+              { Lock l; link_lost = (control.fault == flight::LINK); }
+              const float rth_v_thresh = fminf(3.52f, 3.38f + 0.015f * g_map.rth_dist_m);
+              bool want_home = link_lost || (g_map.mode >= 1) || (elapsed_ms > 45000) || (snap.s.vbat_filt < rth_v_thresh);
+              if (!want_home) {
+                if (!g_map.planNextWaypoint(snap.s.px, snap.s.py, false, 5.5f) && elapsed_ms > 15000) {
+                  g_map.mode = 1; want_home = true;
+                }
+              }
+              if (want_home && g_map.mode < 2) {
+                g_map.mode = 1;
+                g_map.planNextWaypoint(snap.s.px, snap.s.py, true, 5.8f);
+              }
+              ai_cur.mapMode = g_map.mode;
+              ai_cur.mapCovPct = (uint8_t)fminf(100.0f, (float)g_map.explored_cnt * 100.0f / (float)(OnboardMapPlanner::N * OnboardMapPlanner::N));
+              ai_cur.mapObsCnt = g_map.obs_cnt;
+              ai_cur.tgtX = g_map.tgt_x; ai_cur.tgtY = g_map.tgt_y; ai_cur.rthDistM = g_map.rth_dist_m;
+            }
+            portENTER_CRITICAL(&mutexAi);
+            g_ai = ai_cur;
+            portEXIT_CRITICAL(&mutexAi);
           }
+        }
+        // #086 OTA 正式防变砖确认：必须安全跑满 5 秒且 IMU + 视觉均正常才取消自动回滚！
+        if (!g_otaConfirmed && g_camFrames > 15 && g_imuCnt > 1000 && esp_timer_get_time() > 5000000LL) {
+          esp_ota_mark_app_valid_cancel_rollback();
+          g_otaConfirmed = true;
         }
         uint32_t blinkDiv = armed() ? 2u : 5u;
         gpio_set_level((gpio_num_t)r7i::PIN_LED, ((g_camFrames / blinkDiv) & 1u) ? 1 : 0);
         int64_t now = esp_timer_get_time();
+        // #082 OV2640 硬件 JPEG 自适应画质（仅在信号/温度档位变化时写寄存器，零 CPU 压图开销）：
+        // 强信号 Q=12 锐利高清 / 中等 Q=16 / 弱信号或过温 Q=22 极速流畅
+        {
+          static int last_hw_q = 14;
+          int target_q = 12;
+          if (g_thermalThrottle || (g_lastStaRssi < 0 && g_lastStaRssi < -76)) target_q = 22;
+          else if (g_lastStaRssi < 0 && g_lastStaRssi < -64) target_q = 16;
+          if (target_q != last_hw_q) {
+            sensor_t* s = esp_camera_sensor_get();
+            if (s) s->set_quality(s, target_q);
+            last_hw_q = target_q;
+          }
+        }
         if (g_udpVidSock >= 0 && now < g_udpVidUntilUs) {
-          uint8_t* jpg = nullptr;
-          size_t jpg_len = 0;
-          // #082 按 Wi-Fi RSSI 与过温状态自适应 JPEG 压缩质量，弱信号保流畅不丢帧
-          uint8_t jpg_q = 65;
-          if (g_thermalThrottle || (g_lastStaRssi < 0 && g_lastStaRssi < -75)) jpg_q = 32;
-          else if (g_lastStaRssi < 0 && g_lastStaRssi < -62) jpg_q = 45;
-          if (frame2jpg(fb, jpg_q, &jpg, &jpg_len) && jpg && jpg_len > 100 && jpg_len <= 32768) {
-            uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
-            g_udpFrameId = fid;
-            constexpr size_t kChunk = 1280;
-            uint8_t total = (uint8_t)((jpg_len + kChunk - 1) / kChunk);
+          // 零 CPU 拷贝与软压缩：直接发送 OV2640 硬件 320x240 高清 JPEG！
+          const uint8_t* jpg = fb->buf;
+          const size_t jpg_len = fb->len;
+          uint16_t fid = (uint16_t)(g_udpFrameId + 1u);
+          g_udpFrameId = fid;
+          constexpr size_t kChunk = 1280;
+          uint8_t total = (uint8_t)((jpg_len + kChunk - 1) / kChunk);
+          if (total > 0 && total <= 32) {
             static uint8_t pkt[8 + kChunk];
             for (uint8_t idx = 0; idx < total; ++idx) {
               size_t off = (size_t)idx * kChunk;
@@ -939,14 +930,13 @@ static void vision_task(void* arg) {
               pkt[3] = (uint8_t)(fid >> 8);
               pkt[4] = idx;
               pkt[5] = total;
-              pkt[6] = 0xFE;  // 彩色 JPEG 分片标记
+              pkt[6] = 0xFE;  // 高清 320x240 彩色硬件 JPEG 分片
               pkt[7] = 0xFF;
               memcpy(pkt + 8, jpg + off, n);
               sendto(g_udpVidSock, pkt, 8 + n, 0, (struct sockaddr*)&g_udpVidPeer, sizeof(g_udpVidPeer));
-              if (idx + 1 < total) esp_rom_delay_us(350);
+              if (idx + 1 < total) esp_rom_delay_us(120);
             }
           }
-          if (jpg) free(jpg);
         }
         esp_camera_fb_return(fb);
         g_visMs = (float)(esp_timer_get_time() - tv0) * 0.001f;
@@ -960,8 +950,8 @@ static void vision_task(void* arg) {
         esp_camera_fb_return(fb);
       }
     }
-    // #043 动态视觉帧率：过温 6 Hz / 待机或纯悬停 10 Hz 省电 / 自主避障巡航 18 Hz 满速推理
-    const uint32_t vis_period_ms = g_thermalThrottle ? 166u : ((armed() && g_visMode == 5) ? 55u : 100u);
+    // 满速 25 Hz 高清 320x240 硬件 JPEG 图传（过温时降至 10 Hz）
+    const uint32_t vis_period_ms = g_thermalThrottle ? 100u : 40u;
     xTaskDelayUntil(&wake, pdMS_TO_TICKS(vis_period_ms));
   }
 }
@@ -1069,7 +1059,7 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.7-routeA\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.8-hd-fpv\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"

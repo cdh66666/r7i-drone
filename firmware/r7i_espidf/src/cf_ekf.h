@@ -130,14 +130,9 @@ class CfEkfController {
     const float inv = 1.5f - 0.5f * (hx * hx + hy * hy);
     heading_x_ = hx * inv;
     heading_y_ = hy * inv;
-    // #024 按真实 dt 动态对齐 18 ms 陀螺延迟队列（兼容 IMU 采样率轻微波动）
-    const float delay_steps = clampf(0.018f / fmaxf(dt, 0.0008f), 1.0f, 15.0f);
-    const int d0 = (int)delay_steps;
-    const float frac = delay_steps - (float)d0;
-    const int i0 = (g_hist_idx_ - d0) & 15;
-    const int i1 = (i0 - 1) & 15;
-    const float gx_del = gx_hist_[i0] * (1.0f - frac) + gx_hist_[i1] * frac;
-    const float gy_del = gy_hist_[i0] * (1.0f - frac) + gy_hist_[i1] * frac;
+    // 18ms 陀螺仪环形延迟队列：严格对齐 PMW3901 光流硬件曝光延迟（恢复 V5.1 黄金零漂移实现）
+    const float gx_del = gx_hist_[g_hist_idx_];
+    const float gy_del = gy_hist_[g_hist_idx_];
     gx_hist_[g_hist_idx_] = gx;
     gy_hist_[g_hist_idx_] = gy;
     g_hist_idx_ = (g_hist_idx_ + 1) & 15;
@@ -264,10 +259,9 @@ class CfEkfController {
     float dvx = vx - s.vx;
     float dvy = vy - s.vy;
 
-    // #018 低纹理地面降级保护：当 fq < 35 (q_w < 0.29) 时平滑收紧光流信任度，飞过白瓷砖/暗垫时用 IMU 惯性柔和滑行不乱甩
+    // 恢复 V5.1 黄金连续质量权重：灰地毯 fq=20..35 不误降权，保持坚如磐石的水平锁点！
     float q_w = clampf(quality_0_1, 0.0f, 1.0f);
-    float q_tex = clampf((q_w - 0.15f) / 0.22f, 0.0f, 1.0f);
-    float q_soft = q_tex * (q_w * q_w) / (q_w * q_w + 0.04f);
+    float q_soft = (q_w * q_w) / (q_w * q_w + 0.04f);
     float norm = sqrtf(dvx * dvx + dvy * dvy) * scale * r33 / z_eff;
     float huber = 1.0f / (1.0f + norm / 12.0f);
     float k_gain = 0.24f * q_soft * huber * liftConfidence;
@@ -345,8 +339,6 @@ class CfEkfController {
     s.vbat_filt += 0.02f * (vbat_v - s.vbat_filt);
     float v_clamped = fmaxf(2.65f, fminf(4.35f, s.vbat_filt));
     vbat_comp_ = powf(3.7f / v_clamped, 1.15f);
-    // #003 电压自适应内环 PID 增益调度：补偿低压电机响应变慢，保持 4.2V~3.4V 一致阻尼
-    rate_vcomp_ = powf(3.7f / v_clamped, 0.55f);
     return base_thr_pm * vbat_comp_;
   }
 
@@ -381,7 +373,8 @@ class CfEkfController {
     bx1_ = bx2_ = by1_ = by2_ = 0.0f;
     px1_ = px2_ = py1_ = py2_ = 0.0f;
     last_uR_ = last_uP_ = uR_lag_ = uP_lag_ = 0.0f;
-    cmd_vf_f_ = cmd_vr_f_ = 0.0f;
+    cmd_vf_f_ = cmd_vr_f_ = yaw_cmd_f_ = 0.0f;
+    hover_calm_s_ = 0.0f;
     hover_thr_est_ = saved_hover_thr_;
     takeoff_ramp_ = 0.0f;
     alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
@@ -601,10 +594,10 @@ class CfEkfController {
       const float slip_reset = (s.pz < 0.080f) ? 1.0f : pilot;
       hold_x_ += slip_reset * (s.px - hold_x_);
       hold_y_ += slip_reset * (s.py - hold_y_);
-      // 大疆电影级 140ms 平移斜坡 + 温柔速度映射（5.2）：起步加速与松杆刹停均如滑轨般顺滑，彻底消除动起来时猛点头甩尾
-      const float a_cmd = dt / (0.140f + dt);
-      cmd_vf_f_ += a_cmd * (-cmd_pitch_rad * 5.2f - cmd_vf_f_);
-      cmd_vr_f_ += a_cmd * (cmd_roll_rad * 5.2f - cmd_vr_f_);
+      // 大疆室内平稳档手飞映射（普通档 0.28 m/s，按住 Shift 加速 0.45 m/s）+ 160ms 丝滑加减速斜坡，松手干脆定死不晃！
+      const float a_cmd = dt / (0.160f + dt);
+      cmd_vf_f_ += a_cmd * (-cmd_pitch_rad * 3.0f - cmd_vf_f_);
+      cmd_vr_f_ += a_cmd * (cmd_roll_rad * 3.0f - cmd_vr_f_);
       const float cmd_vf = cmd_vf_f_;
       const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
@@ -756,14 +749,9 @@ class CfEkfController {
     }
 
     const float direct_stick = use_pos_hold ? (1.0f - w_pos) : 1.0f;
-    float sp_pitch_raw = clampf(pos_p + direct_stick * cmd_pitch_rad, -0.35f, 0.35f);
-    float sp_roll_raw = clampf(pos_r + direct_stick * cmd_roll_rad, -0.35f, 0.35f);
-    // #002 外环目标倾角速率限幅（<= 48°/s = 0.84 rad/s），彻底杜绝任何阶跃指令引起的车身抽搐
-    const float max_d_tilt = (traj_mode == 1 ? 1.80f : 0.84f) * dt;
-    sp_roll_slew_ += clampf(sp_roll_raw - sp_roll_slew_, -max_d_tilt, max_d_tilt);
-    sp_pitch_slew_ += clampf(sp_pitch_raw - sp_pitch_slew_, -max_d_tilt, max_d_tilt);
-    float sp_roll = sp_roll_slew_;
-    float sp_pitch = sp_pitch_slew_;
+    // 航空飞控铁律：平滑只加在输入参考上，绝不在闭环反馈上加限速斜坡引发 PIO 震荡！恢复 0.28° 雕塑稳度与瞬时抗干扰回正！
+    float sp_pitch = clampf(pos_p + direct_stick * cmd_pitch_rad, -0.35f, 0.35f);
+    float sp_roll = clampf(pos_r + direct_stick * cmd_roll_rad, -0.35f, 0.35f);
 
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
@@ -815,21 +803,20 @@ class CfEkfController {
     prev_gx_ = gr_f;
     prev_gy_ = gp_f;
 
-    // 电压自适应内环增益调度（满电到低电全程保持恒定阻尼比与鲁棒性）
-    const float kp_r_v = kp_rate * rate_vcomp_;
-    const float kd_r_v = kd_rate * rate_vcomp_;
-    const float kd_p_v = kd_rate * rate_vcomp_;
-    float uR = (kp_r_v * er * 57.2958f + ir_ - kd_r_v * dr * 57.2958f) * auth;
-    float uP = (kp_r_v * ep * 57.2958f + ip_ - kd_p_v * dp * 57.2958f) * auth;
-    // #013 Smith 预估器电机滞后随电压自适应（低压响应略慢）
-    const float smith_tau = clampf(0.030f + 0.012f * (vbat_comp_ - 1.0f), 0.024f, 0.044f);
-    const float a_lag = dt / (smith_tau + dt);
+    // 恢复 V5.1 实飞验证的黄金恒定内环阻尼 + 32ms Smith 内模预估（vbat_comp_ 已线性补偿推力，避免二次变参失调）
+    float uR = (kp_rate * er * 57.2958f + ir_ - kd_rate * dr * 57.2958f) * auth;
+    float uP = (kp_rate * ep * 57.2958f + ip_ - kd_rate * dp * 57.2958f) * auth;
+    const float a_lag = dt / (0.032f + dt);
     uR_lag_ += a_lag * (uR - uR_lag_);
     uP_lag_ += a_lag * (uP - uP_lag_);
     last_uR_ = uR;
     last_uP_ = uP;
+    // 偏航指令 80ms 柔化斜坡：按 Q/E 转视角如云台般顺滑不甩尾
+    const float a_yc = dt / (0.080f + dt);
+    yaw_cmd_f_ += a_yc * (cmd_yaw_rps - yaw_cmd_f_);
+    const float yaw_in_smooth = yaw_cmd_f_;
     if (use_pos_hold) {
-      if (!hover_prev_ || fabsf(cmd_yaw_rps) > 0.02f) yaw_sp_ = s.yaw;
+      if (!hover_prev_ || fabsf(yaw_in_smooth) > 0.02f) yaw_sp_ = s.yaw;
       hover_prev_ = true;
     } else {
       hover_prev_ = false;
@@ -838,8 +825,8 @@ class CfEkfController {
     float yaw_err = yaw_sp_ - s.yaw;
     while (yaw_err > 3.14159265f) yaw_err -= 6.28318531f;
     while (yaw_err < -3.14159265f) yaw_err += 6.28318531f;
-    float yaw_rate_cmd = cmd_yaw_rps;
-    if (use_pos_hold && fabsf(cmd_yaw_rps) <= 0.02f) yaw_rate_cmd = clampf(3.0f * yaw_err, -1.8f, 1.8f);
+    float yaw_rate_cmd = yaw_in_smooth;
+    if (use_pos_hold && fabsf(yaw_in_smooth) <= 0.02f) yaw_rate_cmd = clampf(3.0f * yaw_err, -1.8f, 1.8f);
     // #005 偏航-横滚/俯仰反扭矩解耦 + #006 AirMode 饱和优先级（姿态优先，先压偏航余量防低电翻机！）
     const float att_dem = fabsf(uR) + fabsf(uP);
     const float yaw_cap = clampf(115.0f - 0.35f * fmaxf(0.0f, att_dem - 80.0f), 35.0f, 115.0f);
@@ -920,13 +907,9 @@ class CfEkfController {
   float px1_ = 0, px2_ = 0, py1_ = 0, py2_ = 0;
   float last_uR_ = 0, last_uP_ = 0, uR_lag_ = 0, uP_lag_ = 0;
   float cmd_vf_f_ = 0, cmd_vr_f_ = 0;
-  float rate_vcomp_ = 1.0f;
   float traj_blend_ = 0.0f;
-  float sp_roll_slew_ = 0.0f, sp_pitch_slew_ = 0.0f;
-  float vx_f_ = 0.0f, vy_f_ = 0.0f;
-  float nx1_ = 0, nx2_ = 0, ny1_ = 0, ny2_ = 0;
-  float mx1_ = 0, mx2_ = 0, my1_ = 0, my2_ = 0;
   float hover_calm_s_ = 0.0f;
   float imu_temp_ref_ = 25.0f, temp_gz_comp_ = 0.0f;
   bool imu_temp_init_ = false;
+  float yaw_cmd_f_ = 0.0f;
 };

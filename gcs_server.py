@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1173,11 +1173,42 @@ def background_http_allowed(station):
         )
 
 
+class JpegReassembler:
+    """#083 UDP 高清 JPEG 分片乱序容错重组器（4 帧滑动窗口 + 头尾完整性校验，防乱序丢帧与花屏）。"""
+
+    def __init__(self, max_frames: int = 4):
+        self.max_frames = max_frames
+        self.buf: OrderedDict[int, tuple[int, dict[int, bytes]]] = OrderedDict()
+
+    def feed(self, packet: bytes) -> bytes | None:
+        if len(packet) < 9 or packet[:2] != b"R7" or packet[6] != 0xFE or packet[7] != 0xFF:
+            return None
+        fid = packet[2] | (packet[3] << 8)
+        idx, total = packet[4], packet[5]
+        if total == 0 or idx >= total or total > 32:
+            return None
+        entry = self.buf.get(fid)
+        if entry is None or entry[0] != total:
+            self.buf[fid] = (total, {idx: packet[8:]})
+        else:
+            entry[1][idx] = packet[8:]
+        while len(self.buf) > self.max_frames:
+            self.buf.popitem(last=False)
+        total_exp, chunks = self.buf[fid]
+        if len(chunks) == total_exp:
+            raw_jpg = b"".join(chunks[i] for i in range(total_exp))
+            stale = [k for k in self.buf if k == fid or 0 < ((fid - k) & 0xFFFF) < 0x8000]
+            for k in stale:
+                self.buf.pop(k, None)
+            if len(raw_jpg) > 64 and raw_jpg[:2] == b"\xff\xd8" and raw_jpg[-2:] == b"\xff\xd9":
+                return raw_jpg
+        return None
+
+
 def video_loop(station):
     import cv2
     import numpy as np
 
-    peer = (DRONE_IP, 14552)
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
     while True:
         with station.video:
@@ -1185,11 +1216,16 @@ def video_loop(station):
         # The airframe expires its video lease after 10 seconds. A new
         # socket on reopen also prevents redisplaying old queued frames.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+            except OSError:
+                pass
             sock.settimeout(0.25)
             last_sub, count, begin = -10, 0, time.monotonic()
-            cur_fid, cur_total, cur_chunks = None, 0, {}
+            reasm = JpegReassembler(max_frames=4)
             while station.viewers > 0:
                 try:
+                    peer = (DRONE_IP, 14552)
                     now = time.monotonic()
                     if now - last_sub > 2.5:
                         sock.sendto(b"SUB", peer)
@@ -1199,19 +1235,8 @@ def video_loop(station):
                         continue
                     jpg_bytes = None
                     if packet[6] == 0xFE and packet[7] == 0xFF:
-                        # 新版 320x240 彩色高清 JPEG 分片协议
-                        fid = packet[2] | (packet[3] << 8)
-                        idx, total = packet[4], packet[5]
-                        if total == 0 or idx >= total or total > 32:
-                            continue
-                        if fid != cur_fid:
-                            cur_fid, cur_total, cur_chunks = fid, total, {}
-                        cur_chunks[idx] = packet[8:]
-                        if len(cur_chunks) == cur_total:
-                            raw_jpg = b"".join(cur_chunks[i] for i in range(cur_total))
-                            if raw_jpg[:2] == b"\xff\xd8":
-                                jpg_bytes = raw_jpg
-                            cur_fid, cur_chunks = None, {}
+                        # 新版 320x240 彩色高清硬件 JPEG 分片协议（带乱序容错与头尾校验）
+                        jpg_bytes = reasm.feed(packet)
                     elif len(packet) == 1416 and packet[5] == 1:
                         # 兼容旧版 64x44 4-bit 灰度单包协议
                         pixels = np.frombuffer(packet[8:], dtype=np.uint8)
