@@ -77,6 +77,28 @@ h1 span {
   background: #283446;
   font-size: 12px;
 }
+#film {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+  min-width: 0;
+}
+#filmName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#film.recording strong {
+  color: #ff8088;
+}
+#film.recording strong::before {
+  content: "● ";
+}
+#film.error strong {
+  color: var(--amber);
+}
 body.sim #env {
   background: var(--amber);
   color: #2a1b00;
@@ -555,6 +577,17 @@ body.replay #chart {
   }
   #history {
     font-size: 12px;
+  }
+}
+@media (max-width: 640px) {
+  .bar:has(#film:not([hidden])) {
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: 9px;
+  }
+  #film {
+    order: 1;
+    flex-basis: 100%;
   }
 }
 @media (max-width: 410px) {

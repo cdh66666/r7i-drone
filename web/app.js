@@ -643,7 +643,9 @@ function render() {
       ? "模拟 · 不连实机"
       : ok
         ? st.protoOk
-          ? st.ver === "r7i-hover-v4.8-zen"
+          ? st.ver === "r7i-hover-v8.1-dji-terrain-video"
+            ? "实机 · V8.1"
+            : st.ver === "r7i-hover-v4.8-zen"
             ? "实机 · V3.10-taiji"
             : st.ver === "r7i-hover-v2.13-silk"
             ? "实机 · V2.13-silk"
@@ -673,6 +675,15 @@ function render() {
           : "实机 · 旧版"
         : "未连接",
   );
+  const recording = !!st.videoRecording && clock() - seen < 500;
+  const filmState = recording ? "录像中" : st.videoEncoding ? "保存中"
+    : st.lastVideoErr ? "录像异常" : st.lastVideo ? "最近录像" : "";
+  $("film").hidden = !filmState;
+  $("film").classList.toggle("recording", recording);
+  $("film").classList.toggle("error", !!st.lastVideoErr && !recording);
+  $("film").title = [st.lastVideoErr, st.lastVideo].filter(Boolean).join(" · ");
+  text("filmState", filmState);
+  text("filmName", st.lastVideo || "");
   text(
     "link",
     replay

@@ -7,7 +7,8 @@ import tempfile
 
 from run import ROOT, VC
 
-NAMES = "vertical vertical_extra horizontal horizontal_extra v7_takeoff controller control_filters guard mission landing_replay".split()
+NAMES = ("vertical vertical_extra horizontal horizontal_extra v7_takeoff controller control_filters "
+         "guard mission landing_replay spl06 terrain_landing").split()
 
 
 def host(names):
@@ -20,7 +21,7 @@ def host(names):
                        f'tests\\{name}.cpp /Fe"{file}.exe" /Fo"{file}.obj"')
             subprocess.run(command, shell=True, cwd=ROOT, check=True)
             test = subprocess.run([str(file)+".exe"], cwd=ROOT, capture_output=True)
-            print(name, test.returncode, test.stderr.decode(errors="replace")[-600:],
+            print(name, test.returncode, test.stderr.decode(errors="replace")[-2000:],
                   test.stdout.decode(errors="replace")[-500:], flush=True)
             if test.returncode:
                 failures.append(name)
@@ -36,7 +37,7 @@ def offline(event, args):
 sys.addaudithook(offline)
 unittest.main(module=None)
 """
-    for test in ("gcs", "link", "sysid_v8"):
+    for test in ("gcs", "link", "video_lease", "sysid_v8", "v81_terrain_video"):
         subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", block, "discover",
                         "-s", "tests", "-p", f"test_{test}.py"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory(prefix="r7i-jepa-") as directory:

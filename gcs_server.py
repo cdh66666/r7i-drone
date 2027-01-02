@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -57,6 +57,8 @@ SLOW = (
     "hwJpeg",
     "camFrames",
     "baroOk",
+    "baroAltMm",
+    "terrainMm",
     "baroTempC",
     "imuTempC",
     "chargeMode",
@@ -85,7 +87,8 @@ LOG_KEYS = (
     "cameraStateMs camFrames visDx visDy visConf visEdges "
     "linkState linkStableMs linkDropPct controlPaused requiresNeutral recoveryId resumeAfterFrame "
     "feedbackOnly uiAgeMs releaseReason "
-    "imuSpi imuErr imuSkip imuTimeout mixUs dshotUs overCtrl overLoop camFps hwJpeg visMode vidFps"
+    "imuSpi imuErr imuSkip imuTimeout mixUs dshotUs overCtrl overLoop camFps hwJpeg visMode vidFps "
+    "baroAltMm terrainMm"
 ).split()
 
 
@@ -207,6 +210,42 @@ class Station:
         self.video = threading.Condition()
         self.viewers = 0
         self.jpg, self.video_seq, self.fps, self.frame_time = b"", 0, 0, None
+        self.film, self.video_error = None, ""
+
+    @contextmanager
+    def video_viewer(self):
+        # 录像与浏览器共用一个图传订阅。最后一名读者退出时才清空缓存。
+        with self.video:
+            self.viewers += 1
+            last = self.video_seq
+            self.video.notify_all()
+        try:
+            yield last
+        finally:
+            with self.video:
+                self.viewers -= 1
+                if self.viewers == 0:
+                    self.jpg = b""
+                    self.frame_time = None
+                    self.fps = 0.0
+
+    def latest_jpeg(self):
+        with self.video:
+            return self.jpg if self.fresh(self.frame_time, 0.5) else b""
+
+    def video_telemetry(self):
+        with self.cv:
+            return self.sample_view()
+
+    def enable_video(self, folder=ROOT / "records" / "videos", frame_source=None):
+        # 只在正式服务成功绑定后启动，离线测试可注入本地帧。
+        try:
+            from flight_video import FlightVideo
+
+            self.film = FlightVideo(folder, frame_source or self.latest_jpeg,
+                                    self.video_telemetry, self.video_viewer)
+        except Exception as exc:
+            self.video_error = f"录像模块不可用，{exc}"
 
     def motion_reset(self):
         self.controller = self.arm_seq = None
@@ -422,6 +461,10 @@ class Station:
                 armBlock=a,
                 canHover=not h,
                 hoverBlock=h,
+                videoRecording=bool(self.film and self.film.recording),
+                videoEncoding=bool(self.film and self.film.encoding),
+                lastVideo=self.film.last_video if self.film else "",
+                lastVideoErr=self.video_error or (self.film.error if self.film else ""),
             )
             return d
 
@@ -575,6 +618,12 @@ class Station:
                 feedbackOnly=feedback_only,
             )
             self.raw.pop("simulated", None)  # Only the local simulator sets the badge.
+            if self.film:
+                # 只通知已验收的遥测状态，不从解锁请求、急停请求或过期包推断录像边沿。
+                try:
+                    self.film.observe(d["arm"], boot)
+                except Exception as exc:
+                    self.video_error = f"录像通知失败，{exc}"
             self.seq = max(self.seq, d.get("seq", 0))
             if d["arm"] and self.stop_confirmed:
                 self.stop_confirmed = None
@@ -1417,11 +1466,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.end_headers()
-        with s.video:
-            s.viewers += 1
-            last = s.video_seq
-            s.video.notify_all()
-        try:
+        with s.video_viewer() as last:
             while True:
                 with s.video:
                     if not s.video.wait_for(lambda: s.video_seq != last, timeout=10):
@@ -1434,13 +1479,6 @@ class Handler(BaseHTTPRequestHandler):
                     + jpg
                     + b"\r\n"
                 )
-        finally:
-            with s.video:
-                s.viewers -= 1
-                if s.viewers == 0:
-                    s.jpg = b""
-                    s.frame_time = None
-                    s.fps = 0.0
 
     def read_request(self):
         port = self.server.server_address[1]
@@ -1646,6 +1684,7 @@ def main():
     station = Station(DroneHTTP(), Recorder())
     # Bind first. A duplicate invocation must never start a second radio loop.
     with make_server(GCS_PORT, station) as server:
+        station.enable_video()
         threading.Thread(target=station.writer, daemon=True).start()
         threading.Thread(target=start_when_connected, args=(station,), daemon=True).start()
         print(f"R7i station http://127.0.0.1:{GCS_PORT}/", flush=True)
@@ -1656,6 +1695,8 @@ def main():
                 station.stop(station.controller)
             if station.recording:
                 station.flow_action(False)
+            if station.film:
+                station.film.close()
 
 
 if __name__ == "__main__":

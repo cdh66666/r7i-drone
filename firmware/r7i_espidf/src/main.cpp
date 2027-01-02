@@ -75,17 +75,18 @@ static flight::Guard control;
 static volatile bool driveReady = false;
 struct Sensors {
   uint32_t flowSeq = 0, tofSeq = 0, flowUs = 0, tofUs = 0, batUs = 0;
+  uint32_t baroUs = 0;
   int16_t dx = 0, dy = 0;
   uint8_t fq = 0, status = 255;
   uint32_t tofEvents = 0, tofDup = 0, tofErr = 0;
   int tofCounter = -1, rawMm = 0, tofPin = 255;
-  float z = 0, battery = 0;
+  float z = 0, battery = 0, baro_alt_m = 0;
 };
 struct Snapshot {
   CfState s;
   Sensors raw;
   uint32_t ms = 0, imuUs = 0;
-  float eff = 0, trust = 0, ref = 0;
+  float eff = 0, trust = 0, ref = 0, terrain = 0;
   int yawIn = 0, yawRate = 0;
   float bodyRollSp = 0, bodyPitchSp = 0;
   uint32_t imuReadUs = 0, controllerUs = 0, outputUs = 0;
@@ -234,7 +235,7 @@ static void IRAM_ATTR __attribute__((optimize("O2"))) ctrl_task(void* arg) {
   float rates[3] = {}, accel[3] = {};
   Snapshot t;
   uint32_t lastSampleUs = 0;
-  uint32_t lastBat = 0, lastFlow = 0, lastTof = 0, lastGoodFlow = 0;
+  uint32_t lastBat = 0, lastFlow = 0, lastTof = 0, lastBaro = 0, lastGoodFlow = 0;
 
   while (true) {
     const uint32_t edges = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(4));
@@ -287,6 +288,11 @@ static void IRAM_ATTR __attribute__((optimize("O2"))) ctrl_task(void* arg) {
       }
     }
     const auto& f = t.raw;
+    // 同一快照先更新独立气压锚点，再处理测距；无新气压时间戳就走纯惯导与测距。
+    if (f.baroUs && f.baroUs != lastBaro) {
+      g_ekf.updateBaro(f.baro_alt_m, lastBaro ? (f.baroUs - lastBaro) * 1e-6f : .0625f);
+      lastBaro = f.baroUs;
+    }
     if (f.tofUs != lastTof) {
       float interval = lastTof ? (f.tofUs - lastTof) * 1e-6f : 0.02f;
       g_ekf.updateTof(f.z, interval);
@@ -524,6 +530,7 @@ static void IRAM_ATTR __attribute__((optimize("O2"))) ctrl_task(void* arg) {
     t.bodyPitchSp = enabled ? -g_ekf.target_native_roll : 0;
     t.trust = g_ekf.flow_trust_;
     t.ref = g_ekf.alt_ref_m_;
+    t.terrain = g_ekf.terrainM();
     // Authority-adjusted yaw demand and measured body rate, both mrad/s.
     t.yawIn = enabled ? cmd.yaw : 0;
     t.yawRate = (int)lrintf(g_ekf.correctedYawRate(rates[2]) * 1000.0f);
@@ -624,6 +631,8 @@ static void IRAM_ATTR __attribute__((optimize("O2"))) ctrl_task(void* arg) {
 // Core 0: 100 Hz flow and range-ready polling, independent range cadence, 10 Hz ADC.
 static void sensor_task(void* arg) {
   Sensors f;
+  r7i::BaroReference reference;
+  uint32_t lastZeroUs = 0;
   TickType_t wake = xTaskGetTickCount();
   int vinStableCnt = 0;
   bool vinDebounced = (gpio_get_level((gpio_num_t)r7i::PIN_PGOOD) != 0);
@@ -669,8 +678,8 @@ static void sensor_task(void* arg) {
         f.batUs = (uint32_t)esp_timer_get_time();
       }
       if ((tick % 10u) == 0u) {
-        float bc = 0.0f;
-        if (g_hw.readBaroTemp(bc)) g_baroTempC = bc;
+        float pa;
+        if (g_hw.readBaro(pa)) g_baroTempC = g_hw.baro_temp_c;
       }
       {
         Lock l;
@@ -725,9 +734,19 @@ static void sensor_task(void* arg) {
         }
       }
     }
-    if (tick % 100 == 0) {
-      float bc = 0.0f;
-      if (g_hw.readBaroTemp(bc)) g_baroTempC = bc;
+    if (tick % 4 == 0) {
+      // 25 赫兹轮询，约 16 赫兹有效样本。总线事务在快照锁外完成。
+      float pa;
+      if (g_hw.readBaro(pa)) {
+        g_baroTempC = g_hw.baro_temp_c;
+        const uint32_t us = (uint32_t)esp_timer_get_time();
+        const bool ground = !armed() && f.tofUs && us - f.tofUs < 150000 && f.z < .06f;
+        if (ground) {
+          if (us - lastZeroUs > 1000000) reference = {};
+          lastZeroUs = us;
+        }
+        if (reference.height(pa, ground, f.baro_alt_m)) f.baroUs = us;
+      }
     }
     {
       Lock l;
@@ -1138,9 +1157,14 @@ static int telemetry(char* b, size_t len, bool full) {
     c = control;
     t = published;
   }
-  const auto h = health(t, (uint32_t)esp_timer_get_time());
+  const uint32_t nowUs = (uint32_t)esp_timer_get_time();
+  const auto h = health(t, nowUs);
   const auto& s = t.s;
   const auto& f = t.raw;
+  // 缺测或超过四个气压周期，发送空值，避免把无效高度显示成零米。
+  char baroMm[16] = "null";
+  if (f.baroUs && nowUs - f.baroUs < 250000)
+    snprintf(baroMm, sizeof(baroMm), "%d", (int)lrintf(f.baro_alt_m * 1000));
   AiSnap ai_t;
   portENTER_CRITICAL(&mutexAi);
   ai_t = g_ai;
@@ -1157,7 +1181,7 @@ static int telemetry(char* b, size_t len, bool full) {
       "\"vx\":%.3f,\"vy\":%.3f,\"vz\":%.3f,\"altEst\":%d,\"roll\":%.2f,\"pitch\":%.2f,"
       "\"yaw\":%.2f,\"yawIn\":%d,\"yawRate\":%d,\"vb\":%d,\"eff\":%d,\"m\":[%d,%d,%d,%d],"
       "\"obs\":%.2f,\"tx\":%.2f,\"ty\":%.2f,\"exMax\":%lu,\"drive\":%d,\"bbOk\":%d,\"refMm\":%d,\"batMv\":%d,"
-      "\"armAboveMv\":%d,\"armMaxMv\":%d,"
+      "\"armAboveMv\":%d,\"armMaxMv\":%d,\"baroAltMm\":%s,\"terrainMm\":%d,"
       "\"rollSp\":%.2f,\"pitchSp\":%.2f,\"imuReadUs\":%lu,\"controllerUs\":%lu,\"outputUs\":%lu",
       (unsigned long)c.boot, (unsigned long)t.ms, (unsigned long)c.seq, (unsigned long)c.cmd.frame, c.armed,
       c.cmd.thrust, c.cmd.mode, c.cmd.cm, (int)c.fault, (double)g_imuHz, (unsigned long)h.imuAge,
@@ -1167,7 +1191,8 @@ static int telemetry(char* b, size_t len, bool full) {
       s.pitch * 57.29578, s.yaw * 57.29578, t.yawIn, t.yawRate, flight::milliVolts(s.vbat_filt), (int)t.eff,
       t.m[0], t.m[1], t.m[2], t.m[3], (double)ai_t.jColl, (double)g_autoPx, (double)g_autoPy,
       (unsigned long)g_execMaxUs, h.drive, g_bb != nullptr, (int)(t.ref * 1000),
-      flight::milliVolts(h.battery), flight::kStartAboveMv, flight::kStartMaxMv, t.bodyRollSp * 57.29578,
+      flight::milliVolts(h.battery), flight::kStartAboveMv, flight::kStartMaxMv, baroMm,
+      (int)lrintf(t.terrain * 1000), t.bodyRollSp * 57.29578,
       t.bodyPitchSp * 57.29578, (unsigned long)t.imuReadUs, (unsigned long)t.controllerUs,
       (unsigned long)t.outputUs);
   if (n <= 0 || (size_t)n + 2 > len) return -1;
@@ -1203,8 +1228,9 @@ static int telemetry(char* b, size_t len, bool full) {
     // #089 栈高水位线监控（字节）
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
+    // 从 r7i-hover-v8.0-sysid-dji 升级，保留原协议，并增加相对气压高度与地形高度。
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v8.0-sysid-dji\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v8.1-dji-terrain-video\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"otaConfirmed\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"bbDropped\":%u,"
@@ -1234,7 +1260,7 @@ static int telemetry(char* b, size_t len, bool full) {
   return n;
 }
 static esp_err_t state_get_handler(httpd_req_t* req) {
-  char buf[2304];
+  char buf[2560];
   int n = telemetry(buf, sizeof(buf), true);
   if (n < 0) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "telemetry");
   httpd_resp_set_type(req, "application/json");

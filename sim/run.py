@@ -17,6 +17,7 @@ OUT = ROOT / "records/sysid_v8"
 HERE = ROOT / "sim"
 VC = r"D:\AI_Workspace\ai-models\vs-build-tools\VC\Auxiliary\Build\vcvars64.bat"
 BASE = "27fa000d63739d8956d14ee38d48714c0efbdc8c"
+V80 = "9c6b9273202ca35f770d7accf4b48fa2447c70fa"
 COLS = ("t x y z vx vy roll pitch rollSp pitchSp m0 m1 m2 m3 "
         "ax ay trueR trueP yaw vxEst vyEst trust zEst p q r").split()
 DEFAULT = dict(loss=.133, delay=31.4, tau=27.86, br=60.10, bp=52.83, drag=.70, damping=1.7,
@@ -28,19 +29,28 @@ GOOD = dict(loss=0, torqueR=.50, torqueP=.38, flowNoise=.43, noiseScale=.72)
 
 
 @contextmanager
-def build(old=False, edit=None):
+def build(old=False, edit=None, *, terrain=False, baseline=False):
     """隔离头文件和链接产物，释放动态库之后删除全部中间文件。"""
     with tempfile.TemporaryDirectory(prefix="r7i-sysid-") as path:
         dest = Path(path)
+        # 旧复现套件的两个版本均固定到原提交，新场景对比当前基线与工作区。
+        rev = (V80 if baseline else None) if terrain else (BASE if old else V80)
+        if terrain and baseline:
+            # 此次交付从 HEAD 提取，以后提交新版后仍能复算同一组旧轨迹。
+            if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() == V80:
+                rev = "HEAD"
+        extra = "terrain tof baro terrainEst trimR trimP eff cmdRoll cmdPitch cmdYaw".split() if terrain else []
+        options = DEFAULT | (dict(biasR=1.4, biasP=1., baroNoise=.065, baroHz=16, azPad=0., azAir=0.) if terrain else {})
         for name in ["mounted_frame.h", "cf_ekf.h", "control_filters.h"]:
-            content = (subprocess.check_output(["git", "show", f"{BASE}:firmware/r7i_espidf/src/{name}"],
-                                               cwd=ROOT) if old else (SRC/name).read_bytes())
+            content = (subprocess.check_output(["git", "show", f"{rev}:firmware/r7i_espidf/src/{name}"],
+                                               cwd=ROOT) if rev else (SRC/name).read_bytes())
             if edit and name == "cf_ekf.h":
                 content = edit(content.decode().replace("\r\n", "\n")).encode()
             (dest/name).write_bytes(content)
         libpath = dest/"twin.dll"
         source = HERE/"twin.cpp"
-        command = (f'call "{VC}" >nul && cl /nologo /utf-8 /O2 /std:c++17 /EHsc /LD '
+        defines = ("/DR7I_TERRAIN " + ("" if baseline else "/DR7I_V81 ")) if terrain else ""
+        command = (f'call "{VC}" >nul && cl /nologo /utf-8 /O2 /std:c++17 /EHsc /LD {defines}'
                    f'/I"{dest}" "{source}" /Fo"{dest}\\twin.obj" /Fe"{libpath}" '
                    f'/link /IMPLIB:"{dest}\\twin.lib"')
         res = subprocess.run(command, cwd=ROOT, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -51,13 +61,13 @@ def build(old=False, edit=None):
         lib.fly.restype = ctypes.c_int
 
         def run(script, **opts):
-            assert set(opts) <= set(DEFAULT)
-            conf = np.array(list((DEFAULT | opts).values()), dtype="d")
+            assert set(opts) <= set(options)
+            conf = np.array(list((options | opts).values()), dtype="d")
             steps = np.ascontiguousarray(script, dtype="d")
-            assert steps.ndim == 2 and steps.shape[1] == 6
-            out = np.zeros((len(steps), len(COLS)))
+            assert steps.ndim == 2 and steps.shape[1] == (7 if terrain else 6)
+            out = np.zeros((len(steps), len(COLS + extra)))
             n = lib.fly(conf.ctypes.data, steps.ctypes.data, len(steps), out.ctypes.data)
-            return pd.DataFrame(out[:n], columns=COLS)
+            return pd.DataFrame(out[:n], columns=COLS + extra)
         try:
             yield run
         finally:

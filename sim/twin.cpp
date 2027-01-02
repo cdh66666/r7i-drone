@@ -7,15 +7,26 @@
 namespace {
 constexpr int hz = 896;
 constexpr double dt = 1.0 / hz, rad = 0.0174532925199433, g = 9.81;
-struct Cmd { double right, pitch, turn, height, wind, longitudinal; };
+struct Cmd {
+  double right, pitch, turn, height, wind, longitudinal;
+#ifdef R7I_TERRAIN
+  double terrain;
+#endif
+};
 struct Row {
   double t, x, y, z, vx, vy, roll, pitch, rollSp, pitchSp, m0, m1, m2, m3;
   double ax, ay, trueR, trueP, yaw, vxEst, vyEst, trust, zEst, p, q, r;
+#ifdef R7I_TERRAIN
+  double terrain, tof, baro, terrainEst, trimR, trimP, eff, cmdRoll, cmdPitch, cmdYaw;
+#endif
 };
 struct Config {
   double loss, delay, tau, br, bp, drag, damping, inertiaR, inertiaP, timeScale, sag;
   double flowNoise, opticalR, opticalP, opticalDelay, torqueR, torqueP, gyroNoise;
   double seed, hold, shape, link, att, kp, kd, kin, tiltDrag, imudelay, noiseScale;
+#ifdef R7I_TERRAIN
+  double biasR, biasP, baroNoise, baroHz, azPad, azAir;
+#endif
 };
 struct Sample {
   double sx, sy, sz, wx, wy, wz, dx, dy, range;
@@ -36,6 +47,13 @@ extern "C" __declspec(dllexport) int fly(const Config& c, const Cmd* script, int
   std::mt19937 rng((unsigned)c.seed);
   std::normal_distribution<double> dist;
   auto noise = [&]() { return dist(rng); };
+#ifdef R7I_TERRAIN
+  // 独立随机流，保证开启气压计不改变其他传感器的噪声序列。
+  std::mt19937 baroRng((unsigned)c.seed+1);
+  std::normal_distribution<double> baroDist;
+  double tof = .020, baro = 0, terrainEst = 0;
+  int lastBaro = 0;
+#endif
   Sample ring[256]{};
   int k = 0, lastFlow = 0, lastTof = 0, spikes = 0;
   double x = 0, y = 0, z = .020, vx = 0, vy = 0, vz = 0;
@@ -69,9 +87,16 @@ extern "C" __declspec(dllexport) int fly(const Config& c, const Cmd* script, int
     const double u = ch*vy+sh*vx, v = -sh*vy+ch*vx;
     const double dragU = -c.drag*u + ch*air.wind + sh*air.longitudinal;
     const double dragV = -c.drag*v - sh*air.wind + ch*air.longitudinal;
+#ifdef R7I_TERRAIN
+    // 推力轴相对机体系有固定偏斜，在指定滚转、俯仰配平角处水平合力为零。
+    const double aa = a+c.biasP*rad, bb = b+c.biasR*rad;
+    const double au = -g*lift*sin(bb)*cos(aa) + dragU, av = g*lift*sin(aa) + dragV;
+    double az = g*(lift*cos(aa)*cos(bb)-1) - .40*vz;
+#else
     const double au = -g*lift*sb*ca + dragU, av = g*lift*sa + dragV;
-    const double ax = sh*au+ch*av, ay = ch*au-sh*av;
     double az = g*(lift*ca*cb-1) - .40*vz;
+#endif
+    const double ax = sh*au+ch*av, ay = ch*au-sh*av;
     bool pad = z <= .020 && az <= 0;
     if (pad) az = 0;
     // 作用线经过重心的自由刚体没有固定铰点。偏置、推力不均与风力臂进力矩方程。
@@ -89,17 +114,39 @@ extern "C" __declspec(dllexport) int fly(const Config& c, const Cmd* script, int
     now.sx = -sb*(1+az/g) - cb*au/g + .011*scale*noise();
     now.sy = cb*sa*(1+az/g) - (sb*sa*au+ca*av)/g + .010*scale*noise();
     now.sz = ca*cb*(1+az/g) - (sb*ca*au-sa*av)/g + (.002*pd+.00575*qd)/g + .009*scale*noise();
+#ifdef R7I_TERRAIN
+    now.sz += z < .05 ? c.azPad : c.azAir;
+#endif
     now.wx = p + c.gyroNoise*scale*rad*noise();
     now.wy = q + c.gyroNoise*scale*rad*noise();
     now.wz = r + .8*scale*rad*noise();
-    now.dx = dt*409.256*(u*ca*cb/z+c.opticalR*q);
-    now.dy = dt*409.256*(v*ca*cb/z-c.opticalP*p);
-    now.range = z/(ca*cb);
+    double clearance = z;
+#ifdef R7I_TERRAIN
+    clearance -= air.terrain;
+    if (clearance < .015) return k;
+#endif
+    now.dx = dt*409.256*(u*ca*cb/clearance+c.opticalR*q);
+    now.dy = dt*409.256*(v*ca*cb/clearance-c.opticalP*p);
+    now.range = clearance/(ca*cb);
     const Sample& im = ago(imuLag);
     f.sampleInterval(1116);
     f.predictImu(im.sx,im.sy,im.sz,im.wx,im.wy,im.wz,dt);
+#ifdef R7I_TERRAIN
+    if (int(i*c.baroHz/hz)!=int((i-1)*c.baroHz/hz)) {
+      baro = z-.020+c.baroNoise*baroDist(baroRng);
+#ifdef R7I_V81
+      f.updateBaro(baro,(i-lastBaro)*dt);
+#endif
+      lastBaro = i;
+    }
+#endif
     if (i*25/hz != (i-1)*25/hz) {
+#ifdef R7I_TERRAIN
+      tof = round(1000*ago(tofLag).range+3*noise())*.001;
+      f.updateTof(tof,(i-lastTof)*dt);
+#else
       f.updateTof(round(1000*ago(tofLag).range+3*noise())*.001,(i-lastTof)*dt);
+#endif
       lastTof = i;
     }
     mx += ago(opticalLag).dx;
@@ -121,12 +168,24 @@ extern "C" __declspec(dllexport) int fly(const Config& c, const Cmd* script, int
       auto s = f.bodyState();
       data[k] = {k*.01,x,y,z,vx,vy,s.roll/rad,s.pitch/rad,-f.target_native_pitch/rad,
         -f.target_native_roll/rad,double(now.motor[0]),double(now.motor[1]),double(now.motor[2]),
-        double(now.motor[3]),ax,ay,-b/rad,-a/rad,-h/rad,s.vx,s.vy,f.flow_trust_,s.pz,p,q,r};
+        double(now.motor[3]),ax,ay,-b/rad,-a/rad,-h/rad,s.vx,s.vy,f.flow_trust_,s.pz,p,q,r
+#ifdef R7I_TERRAIN
+#ifdef R7I_V81
+        ,air.terrain,tof,baro,f.terrainM()
+#else
+        ,air.terrain,tof,baro,terrainEst
+#endif
+        ,-s.dob_p/rad,-s.dob_r/rad,f.last_eff_thr_,cmd.right,cmd.pitch,cmd.turn
+#endif
+      };
       ++k;
     }
     double hd = (sa*q+ca*r)/cb;
     a += (p+sb*hd)*dt; b += (ca*q-sa*r)*dt; h += hd*dt;
     p += pd*dt; q += qd*dt; r += rd*dt;
+#ifdef R7I_TERRAIN
+    if (pad) { vx = vy = 0; continue; }
+#endif
     vx += ax*dt; vy += ay*dt; vz += az*dt;
     x += vx*dt; y += vy*dt; z += vz*dt;
     if (z<.020) { z=.020; vz=0; }

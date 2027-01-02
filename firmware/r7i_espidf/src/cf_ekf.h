@@ -62,8 +62,13 @@ class CfEkfController {
     gyro_x_ = gyro_y_ = gyro_time_ = 0.0f;
     gyro_delay_.reset();
     s.dob_r = s.dob_p = 0;
+    terrain_z_ = clearance_lift_ = 0.f;
+    baro_age_ = 1.f;
+    baro_ready_ = slope_active_ = false;
+    slope_f_ = flat_time_ = 0;
+    baro_pad_ = clampf(s.pz, .01f, .06f);
     predicted_z_ = false;
-    az_bias_ = 0.0f;
+    az_bias_ = ground_bias_;
     flow_trust_ = flow_target_ = 0.0f;
     flow_age_ = 1.0f;
     pending_x_ = pending_y_ = 0.0f;
@@ -180,12 +185,18 @@ class CfEkfController {
     float ay_cg = ay_g - corr_y;
     float az_cg = az_g - corr_z;
 
-    float acc_r = fast_atan2f(ay_cg, az_cg);
-    float acc_p = fast_atan2f(-ax_cg, sqrtf(ay_cg * ay_cg + az_cg * az_cg));
+    const float a_trim = dt / (.18f + dt);
+    quiet_r_ += a_trim * (clampf(ay_cg, -.12f, .12f) - quiet_r_);
+    quiet_p_ += a_trim * (clampf(-ax_cg, -.12f, .12f) - quiet_p_);
+    // 大于静止噪声的竖轴偏置也会改变重力方向和姿态可信度，连续淡入校正。
+    const float z_offset = az_bias_ * clampf((fabsf(az_bias_) - .025f) * 25.f, 0.f, 1.f);
+    const float gravity_z = az_cg - z_offset;
+    float acc_r = fast_atan2f(ay_cg, gravity_z);
+    float acc_p = fast_atan2f(-ax_cg, sqrtf(ay_cg * ay_cg + gravity_z * gravity_z));
     // Accelerometers measure specific force. With sustained thrust their
     // horizontal components are not a reliable gravity vector. Blend the
     // ground rate into a bounded in-air correction, 0.24 to 0.60 per second.
-    const float deviation = fmaxf(0.0f, fabsf(a_dev) - 0.02f) / 0.06f;
+    const float deviation = fmaxf(0.0f, fabsf(a_dev - z_offset) - 0.02f) / 0.06f;
     const float squared = deviation * deviation;
     const float confidence = 1.0f / (1.0f + squared * squared);
     float er = acc_r - s.roll;
@@ -196,12 +207,14 @@ class CfEkfController {
     const float a2 = (er * er + ep * ep) * (inv_scale * inv_scale);
     const float quiet = 1.0f / (1.0f + a2 * a2);
     const float rate = 0.240f + 0.360f * quiet;
-    const float alpha_att = dt * ((1.0f - w_air) * 3.584f + w_air * rate) * confidence;
+    // 平移时比力含机动分量，降低重力校正与零偏学习权重。
+    const float attitude_trust = confidence * (1.f - .85f * fminf(1.f, manual_ * 2.f));
+    const float alpha_att = dt * ((1.0f - w_air) * 3.584f + w_air * rate) * attitude_trust;
     s.roll += alpha_att * er;
     s.pitch += alpha_att * ep;
     // #016 修复持续悬停比力漂移：空中适度降低 Mahony 零偏积分增益，防止 CG 偏心倾角被误学成陀螺零偏导致 10 秒后慢漂
     constexpr float max_trim = 0.02094395f;  // 1.2 deg/s
-    float ki = (0.045f + 0.065f * quiet) * dt * confidence * w_air;
+    float ki = (0.045f + 0.065f * quiet) * dt * attitude_trust * w_air;
     float decay = 1.0f - (1.0f - w_air) * dt * 4.0f;
     trim_gx_ = clampf(trim_gx_ * decay + ki * clampf(er, -0.5236f, 0.5236f), -max_trim, max_trim);
     trim_gy_ = clampf(trim_gy_ * decay + ki * clampf(ep, -0.5236f, 0.5236f), -max_trim, max_trim);
@@ -209,8 +222,8 @@ class CfEkfController {
     // World-frame horizontal acceleration prediction (tilt projection)
     // Continuous altitude weight w_air in [0, 1] (no hard switch!): smoothly damps ground drift when pz ~ 0
     // Native control axes. The mounting transform is in mounted_frame.h.
-    float ax_b = -G * fast_sinf(s.pitch) * w_air;
-    float ay_b = G * fast_sinf(s.roll) * w_air;
+    float ax_b = -G * fast_sinf(s.pitch - s.dob_p) * w_air;
+    float ay_b = G * fast_sinf(s.roll - s.dob_r) * w_air;
     float ax_w = heading_x_ * ax_b - heading_y_ * ay_b;
     float ay_w = heading_y_ * ax_b + heading_x_ * ay_b;
     float damp = 1.0f - (1.0f - w_air) * 4.0f * dt;
@@ -218,7 +231,16 @@ class CfEkfController {
     s.vx = (s.vx + ax_w * dt) * vel_damp;
     s.vy = (s.vy + ay_w * dt) * vel_damp;
     // ToF + 890Hz 垂直加速度计 az 互补预测（消除纯 ToF 差分 80ms 滞后）
-    const float az_net = (az_cg * cr * cp - 1.0f - az_bias_) * G;
+    // 三轴比力完整投影到世界竖直轴，避免急加减速时横向分量伪装成坡面。
+    const float vertical = (az_cg * cr + ay_cg * sr) * cp - ax_cg * sp - 1.f;
+    if (s.pz < .06f && last_eff_thr_ == 0 && fabsf(vertical) < .15f)
+      ground_bias_ += dt / (.20f + dt) * (vertical - ground_bias_);
+    const float az_net = (vertical - az_bias_) * G;
+    baro_age_ = fminf(1.f, baro_age_ + dt);
+    if (baro_ready_ && baro_age_ < .22f) {
+      baro_v_ = clampf(baro_v_ + az_net * dt, -2.f, 2.f);
+      baro_z_ += baro_v_ * dt;
+    }
     if (tof_initialized_) {
       predicted_z_ = true;
       s.vz = clampf((s.vz + az_net * dt * w_air) * (1.0f - (1.0f - w_air) * 6.0f * dt), -3.0f, 3.0f);
@@ -268,7 +290,8 @@ class CfEkfController {
     float r33 = tiltCos(s.roll) * tiltCos(s.pitch);
     if (r33 < 0.25f) r33 = 0.25f;
     // Do not multiply a near-pad count by an assumed 80 mm of clearance.
-    float z_eff = fmaxf(s.pz, 0.025f);
+    // 光流像素对应的尺度取决于脚下净空。
+    float z_eff = fmaxf(s.pz - terrain_z_, 0.025f);
     const float liftConfidence = clampf((s.pz - 0.015f) / 0.025f, 0.0f, 1.0f);
 
     float scale = (dt_flow * NPIX) / THETAPIX;
@@ -317,7 +340,38 @@ class CfEkfController {
     (void)vis_conf_pct;
   }
 
-  // Crazyflie zranger2.c ToF update with R33 tilt projection
+  float terrainM() const { return terrain_z_; }
+
+  // 独立气压与惯性观测器。地面气压零点与测距光心间留有安装偏距。
+  void updateBaro(float baro_alt_m, float dt_s) {
+    if (!isfinite(baro_alt_m) || fabsf(baro_alt_m) > 4.f || !(dt_s > 0 && dt_s <= 1.f)) return;
+    if (!hover_prev_ || land_active_ || s.pz < .23f || baro_age_ >= .22f) {
+      baro_ready_ = false;
+    }
+    baro_age_ = 0.f;
+    if (!baro_ready_) {
+      baro_z_ = s.pz;
+      baro_v_ = s.vz;
+      baro_ready_ = hover_prev_ && !land_active_ && s.pz > .26f && flat_time_ > 2.5f;
+      return;
+    }
+    const float e = clampf(baro_alt_m + baro_pad_ - baro_z_, -.15f, .15f) * fminf(dt_s, .1f);
+    baro_z_ += .26f * e;
+    baro_v_ += .25f * e;
+    if (slope_active_) {
+      // 若独立气压和惯导持续分离，加快速度校正。单个毛刺不足以切换增益。
+      baro_error_ += (e - baro_error_ * fminf(dt_s, .1f)) * 2.f;
+      if (fabsf(baro_error_) > .11f) {
+        baro_v_ += 2.f * e;
+        baro_z_ += 1.4f * e;
+        az_bias_ = clampf(az_bias_ - .08f * e, -.15f, .15f);
+      }
+      // 坡面上给独立速度观测器加入弱阻尼，抑制持续的加计残差。
+      baro_v_ *= 1.f - .1f * dt_s;
+    }
+  }
+
+  // 测距先沿竖直方向投影，再区分地形与机身的位移。
   void R7I_HOT updateTof(float range_m, float dt_s = 0.020f) {
     if (!(range_m >= 0.0f && range_m <= 4.0f && dt_s > 0.0f && isfinite(dt_s))) return;
     float r33 = fmaxf(0.3f, tiltCos(s.roll) * tiltCos(s.pitch));
@@ -333,21 +387,72 @@ class CfEkfController {
     const float previous_z = tof_prev_z_;
     float raw_vz = (z_meas - tof_prev_z_) / dt_s;
     tof_prev_z_ = z_meas;
-    // #019 + #020 跨桌/跨椅地面台阶突变抑制：当 ToF 瞬间跳变 > 14cm 但 IMU 垂直加速度平稳时，
-    // 判定为下方出现桌子/箱子台阶而非机身掉高，平滑降权避免猛掉高或猛冲天花板！
-    float err = z_meas - s.pz;
-    const bool terrain_step = (s.pz > 0.20f) && (fabsf(err) > 0.14f) && (fabsf(raw_vz) > 1.8f);
+    const bool flying = !land_active_ && s.pz > .20f && hover_prev_;
+    const bool anchored = flying && baro_ready_ && baro_age_ < .22f;
+    float err = z_meas + terrain_z_ - s.pz;
+    const bool terrain_step = flying && fabsf(err) > .10f &&
+                              (restart || fabsf(raw_vz - s.vz) > 1.5f);
+    if (terrain_step) {
+      // 两侧边沿都更新持久偏置，下一帧零差分也不会把台阶送进高度环。
+      terrain_z_ = clampf(s.pz - z_meas, -1.5f, 1.5f);
+      if (fabsf(terrain_z_) < .040f) terrain_z_ = 0;
+      tof_vz_ = s.vz;
+      slope_active_ = false;
+      slope_f_ = 0;
+      baro_z_ = s.pz;
+      baro_v_ = s.vz;
+      err = 0;
+    }
+    if (anchored && !terrain_step && !restart) {
+      // 独立积分速度与测距位移不符时，连续估计坡面；平地重新捕获测距锚。
+      const float slope = z_meas - previous_z - baro_v_ * dt_s;
+      const float ground = baro_z_ - z_meas - terrain_z_;
+      slope_f_ += elapsed / (.12f + elapsed) * (slope / dt_s - slope_f_);
+      if (!slope_active_ && fabsf(slope_f_) > .064f && fabsf(ground) > .013f &&
+          (s.vx*s.vx+s.vy*s.vy > .0064f || fabsf(ground) > .04f) && fabsf(s.vz) < .35f) {
+        // 按测距周期和独立速度的回拉比例补偿坡面判定前混入的测距变化。
+        baro_z_ = s.pz - elapsed * slope_f_;
+        baro_v_ -= .12f * slope_f_;
+        slope_active_ = true;
+        baro_error_ = flat_time_ = 0;
+      }
+      if (slope_active_) {
+        const float correction = clampf(baro_z_ - s.pz, -.08f, .08f);
+        s.pz += elapsed * 2.5f * correction;
+        s.vz += elapsed * (9.f * (baro_v_ - s.vz) + correction);
+        tof_vz_ = s.vz;
+        terrain_z_ = clampf(s.pz - z_meas, -1.5f, 1.5f);
+        flat_time_ = fabsf(slope_f_) < .035f ? flat_time_ + elapsed : 0.f;
+        if (flat_time_ > .32f || (flat_time_ > 0 && fabsf(terrain_z_) < .04f)) {
+          if (fabsf(terrain_z_) < .04f) terrain_z_ = 0;
+          slope_active_ = false;
+        }
+        predicted_z_ = false;
+        return;
+      }
+      // 平地抑制惯性漂移，移动时保留独立的速度证据。
+      baro_v_ += elapsed * 3.f * (s.vz - baro_v_);
+      baro_z_ += elapsed * 1.6f * (s.pz - baro_z_);
+    } else {
+      slope_active_ = false;
+      slope_f_ = 0;
+    }
     if (!terrain_step) {
       tof_vz_ += elapsed / (0.045f + elapsed) * (clampf(raw_vz, -3.0f, 3.0f) - tof_vz_);
     }
-    float huber = terrain_step ? 0.08f : (1.0f / (1.0f + fabsf(err) / 0.25f));
+    float huber = terrain_step ? 0.f : (anchored ? .24f : 1.f) * (1.0f / (1.0f + fabsf(err) / 0.25f));
+    // 平地且测距连续时按预测与测量速度的创新跟踪空中振动引起的慢偏置。
+    // 预热时快速收敛，气压锚就绪后减小增益，避免追逐测距量化噪声。
+    if (flying && !restart && !terrain_step && predicted_z_ && fabsf(s.vz) < .20f) {
+      flat_time_ = fminf(3.f, flat_time_ + elapsed);
+      az_bias_ = clampf(az_bias_ + (anchored ? .0025f : .042f) * clampf(s.vz - tof_vz_, -.15f, .15f), -.15f, .15f);
+    } else flat_time_ = 0;
     s.pz += elapsed / (0.045f + elapsed) * huber * err;
     s.vz += 0.35f * huber * (tof_vz_ - s.vz) + 1.8f * elapsed * huber * err;
     // 两帧测距间没有惯性预测时，距离残差含有整段正常位移，不能再积分一次。
     if (restart) s.vz = 0.0f;
     else if (!predicted_z_ && !terrain_step) s.vz = tof_vz_;
     predicted_z_ = false;
-    if (!terrain_step) az_bias_ = clampf(az_bias_ - 0.12f * elapsed * huber * err, -0.15f, 0.15f);
     // Touchdown must be observed across distinct fresh range exposures.
     // A single near-floor return held for many controller ticks is insufficient.
     if (land_closed_) {
@@ -407,7 +512,8 @@ class CfEkfController {
     damp_x_ = damp_y_ = 0;
     cmd_vf_f_ = cmd_vr_f_ = yaw_cmd_f_ = yaw_entry_ = 0.0f;
     turning_ = false;
-    manual_ = 0;
+    manual_ = cmd_af_ = cmd_ar_ = fast_ = 0;
+    pilot_prev_ = false;
     hover_thr_est_ = saved_hover_thr_;
     takeoff_ramp_ = 0.0f;
     alt_ref_m_ = pad_frac_ = pad_level_ = 0.0f;
@@ -427,7 +533,8 @@ class CfEkfController {
 
   // 切换绝对坐标导航和手飞时，清掉上一种坐标基准下的移动目标，保留内环配平。
   void changeReference(bool absolute) {
-    manual_ = 0;
+    manual_ = cmd_af_ = cmd_ar_ = fast_ = 0;
+    pilot_prev_ = false;
     damp_x_ = s.vx;
     damp_y_ = s.vy;
     hold_x_ = absolute ? 0.f : s.px;
@@ -476,6 +583,12 @@ class CfEkfController {
     if (tof_age_ > 0.25f && tof_initialized_) invalidateTof();
     if (hover_mode == 2 && !land_active_) {
       land_active_ = true;
+      // 下降改用原始净空坐标，同时平移参考，保持入口误差和推力连续。
+      if (terrain_z_ != 0.f && tof_initialized_) {
+        alt_ref_m_ = fmaxf(0.f, alt_ref_m_ + tof_prev_z_ - s.pz);
+        s.pz = tof_prev_z_;
+        terrain_z_ = 0;
+      }
       land_start_z_ = clampf(s.pz, 0.0f, 1.5f);
       land_start_thr_ = last_collective_;
       land_closed_ = hover_prev_ && takeoff_ramp_ >= 1.0f && tof_initialized_ && land_start_z_ > 0.045f;
@@ -523,7 +636,7 @@ class CfEkfController {
         // A climb interrupted before settling still carries upward momentum.
         // Brake against the entry height before advancing the downward
         // reference. This never raises the target or extends the time limit.
-        constexpr float braking_accel = 1.0f;  // m/s^2, reference scheduling only
+        constexpr float braking_accel = 2.0f;  // m/s^2, reference scheduling only
         const float brake_time = land_entry_climb_ / braking_accel;
         const float descent_s = fmaxf(0.0f, land_t_ - brake_time);
         // #062 着陆区悬崖/桌沿突变保护：若下降时测距瞬间剧烈跳变，短暂暂停参考下降 0.25s 稳定机身
@@ -544,7 +657,7 @@ class CfEkfController {
         const float handover = clampf(1.0f - (land_t_ - dt) * fade, 0.0f, 1.0f);
         const float vz = clampf(s.vz, -2.0f, 2.0f);
         const float climbing = clampf(land_entry_climb_ / descent_rate_, 0.0f, 1.0f);
-        const float brake = climbing * (1.0f - handover) * fmaxf(0.0f, vz);
+        const float brake = climbing * (1.0f - handover) * clampf(2.8f * vz, 0.f, 1.6f);
         const float descent = hover_thr_est_ + 220.0f * err - kd * (vz + brake);
         eff_thr_pm = clampf(descent + handover * land_entry_delta_, 0.0f,
                             fminf(820.0f, land_start_thr_ / vbat_comp_));
@@ -574,7 +687,10 @@ class CfEkfController {
       // Preserve the handoff's 45 cm launch demand. Taller targets cannot
       // accumulate on the pad, and pilot changes in either direction use
       // the 380 mm/s reference limit of r7i_flight_cam.ino v12.19.
-      const float goal = fminf(requested, 0.45f + fmaxf(0.0f, s.pz - 0.11f));
+      const bool low = tof_age_ < .10f && tof_prev_z_ < .22f && terrain_z_ > .03f && s.pz > .23f;
+      const float lift = low ? clampf(.22f - tof_prev_z_, 0.f, .020f) : 0.f;
+      clearance_lift_ += clampf(lift - clearance_lift_, -.06f*dt, .05f*dt);
+      const float goal = fminf(fminf(requested + clearance_lift_, 1.20f), 0.45f + fmaxf(0.0f, s.pz - 0.11f));
       if (!hover_prev_) {
         hold_x_ = absolute_target_ ? 0.f : s.px;
         hold_y_ = absolute_target_ ? 0.f : s.py;
@@ -598,7 +714,12 @@ class CfEkfController {
       const float alt_err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.6f);
       const float climb_limit = clampf(alt_ref_m_ - 0.07f, 0.08f, 0.38f);
       const float excess = clampf(vz - climb_limit, 0.0f, 0.60f);
-      const float alt_pd = 220.0f * alt_err - kd * (vz + excess);
+      // 晚离地时高度参考已走远，限住追赶速度。离地过渡结束前淡出，不改变巡航阻尼。
+      const float catch_up = clampf((s.pz - .14f) * 20.f, 0.f, 1.f) *
+                             clampf((1.f - launch_blend_) * 4.f, 0.f, 1.f) *
+                             clampf((alt_ref_m_ - .28f) * 10.f, 0.f, 1.f) *
+                             clampf((alt_err - .015f) * 10.f, 0.f, 1.f);
+      const float alt_pd = 220.0f * alt_err - kd * (vz + excess) - 160.f * catch_up * clampf(vz - .22f, 0.f, .55f);
       const float i_err = alt_err - fminf(fmaxf(0.0f, alt_err), 0.50f * excess);
       const float full_bat_boost = (vbat_comp_ < 1.0f) ? (1.0f / fmaxf(0.80f, vbat_comp_)) : 1.0f;
       if (!hover_prev_) {
@@ -620,7 +741,9 @@ class CfEkfController {
       const float speed = clampf(1.0f - fmaxf(vz - 0.03f, 0.0f) / 0.2f, 0.0f, 1.0f);
       const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
       const float trend = clampf(vz - 0.10f, 0.0f, 1.0f);
-      const float air_rate = 125.0f * (i_err - 2.2f * tracking * trend);
+      // 离地后的上升惯性会暴露搜推过量，超过爬升参考时及时卸掉积分。
+      const float unload = clampf((s.pz - alt_ref_m_ + .02f) * 12.f, 0.f, 1.f);
+      const float air_rate = 125.0f * (i_err - (2.2f * tracking + 5.1f * unload) * trend);
       // 轻载时慢搜，重载且仍未离地才提速。检测到上升后停止搜索，避免悬停再次叠加。
       const float search = 76.0f + 2.0f * clampf(hover_thr_est_ - 445.0f, 0.0f, 150.0f);
       const float i_rate = air_rate + pad_frac_ * speed * (search - air_rate);
@@ -647,59 +770,44 @@ class CfEkfController {
     // stale frames. Never let the near-field path learn a position trim.
     float w_pos = (air + 0.32f * near * (1.0f - air)) * flow_trust_;
     float pos_r = 0.0f, pos_p = 0.0f;
-    float edge_r = 0, edge_p = 0;
     if (use_pos_hold) {
-      // 离地时保留速度阻尼，逐步固定锚点。仅在首次越过 8 cm 后淡入位置反馈，
-      // 低目标也会定点，下降穿过同一高度时不重新触发起飞程序。
       if (s.pz >= .055f && !land_active_) launch_blend_ = clampf(launch_blend_ + dt / .50f, 0, 1);
       const float lock = launch_blend_ * launch_blend_ * (3.f - 2.f * launch_blend_);
       const bool pilot = cmd_roll_rad != 0 || cmd_pitch_rad != 0;
-      // 松杆时用当前位置与估速捕获前方制动点，避免停下后反向追逐松杆点。
-      if (!pilot && manual_ == 1.f && !land_active_ && !absolute_target_) {
-        const float coasting = .335f * w_pos;
-        hold_x_ += coasting * s.vx;
-        hold_y_ += coasting * s.vy;
-        // 短按尚无平移和倾转时，平滑消去前馈记忆，避免松杆产生反向脉冲。
-        // 已经运动则完整保留制动和执行器状态，静态配平始终保留。
-        const float keep = clampf(400.f * (s.vx*s.vx + s.vy*s.vy) +
-            16.f * (gx_rps*gx_rps + gy_rps*gy_rps) + 900.f * (s.roll*s.roll + s.pitch*s.pitch), 0.f, 1.f);
-        prev_sp_r_ *= keep;
-        prev_sp_p_ *= keep;
-        d_sp_r_ *= keep;
-        d_sp_p_ *= keep;
-        last_uR_ = ir_ + keep * (last_uR_ - ir_);
-        last_uP_ = ip_ + keep * (last_uP_ - ip_);
-        uR_lag_ = ir_ + keep * (uR_lag_ - ir_);
-        uP_lag_ = ip_ + keep * (uP_lag_ - ip_);
+      if (!pilot && pilot_prev_ && !land_active_ && !absolute_target_) {
+        // 静止短按不保留虚假的倾角与速度指令。
+        if (s.vx*s.vx+s.vy*s.vy < .0004f && gx_rps*gx_rps+gy_rps*gy_rps < .001f) {
+          cmd_vf_f_ = cmd_vr_f_ = cmd_af_ = cmd_ar_ = 0;
+          prev_sp_r_ = s.dob_r;
+          prev_sp_p_ = s.dob_p;
+          d_sp_r_ = d_sp_p_ = 0;
+          last_uR_ = uR_lag_ = ir_;
+          last_uP_ = uP_lag_ = ip_;
+        }
       }
-      manual_ = land_active_ ? 0.f : (pilot ? 1.f : fmaxf(0.f, manual_ - dt * .96f));
-      const float follow = (pilot || launch_blend_ == 0) ? 1.f : (1.f - lock) * dt / (.065f + dt);
+      pilot_prev_ = pilot;
+      manual_ += clampf((pilot ? 1.f : 0.f) - manual_, -dt * .65f, dt * 9.f);
+      const float amp = cmd_roll_rad*cmd_roll_rad + cmd_pitch_rad*cmd_pitch_rad;
+      fast_ += clampf(clampf((amp - .010f) * 90.f, 0.f, 1.f) - fast_, -dt, dt * 8.f);
+      // 制动时先减速再锁点，随手飞权重连续减小锚点跟随量。
+      const float braking = clampf((manual_ - .16f)*3.f, 0.f, 1.f);
+      const float follow = (pilot || launch_blend_ == 0) ? 1.f :
+                           fmaxf((1.f - lock) * dt / (.065f + dt), braking * dt / (.012f + dt));
       if (!absolute_target_) {
         hold_x_ += follow * (s.px - hold_x_);
         hold_y_ += follow * (s.py - hold_y_);
       }
-      // 手飞仍使用原来的毫弧度协议和斜向归一化。失去光流时直通倾角不随速度增益放大。
-      const float cmd_tau = pilot ? .035f : .028f;
-      const float a_cmd = dt / (cmd_tau + dt);
-      const float tgt_vf = -cmd_pitch_rad * 6.3f;
-      const float tgt_vr = cmd_roll_rad * 6.3f;
-      float cmd_af = clampf((tgt_vf - cmd_vf_f_) / cmd_tau, -2.2f, 2.2f);
-      float cmd_ar = clampf((tgt_vr - cmd_vr_f_) / cmd_tau, -2.2f, 2.2f);
-      cmd_vf_f_ += a_cmd * (tgt_vf - cmd_vf_f_);
-      cmd_vr_f_ += a_cmd * (tgt_vr - cmd_vr_f_);
-      if (!pilot && (cmd_vf_f_ != 0 || cmd_vr_f_ != 0)) {
-        // 松手后只消退已有速度，不能继续给静止或反向的机体加速。
-        const float vf = heading_x_ * s.vx + heading_y_ * s.vy;
-        const float vr = -heading_y_ * s.vx + heading_x_ * s.vy;
-        cmd_vf_f_ = land_active_ ? 0.f : clampf(cmd_vf_f_, fminf(0, vf), fmaxf(0, vf));
-        cmd_vr_f_ = land_active_ ? 0.f : clampf(cmd_vr_f_, fminf(0, vr), fmaxf(0, vr));
-      }
-      if (!pilot && cmd_vf_f_ == 0.f) cmd_af = 0.f;
-      if (!pilot && cmd_vr_f_ == 0.f) cmd_ar = 0.f;
-      // 仅对驾驶员的速度阶跃做有界前馈。制动时已按当前实速裁剪，失去光流则淡出。
-      const float lead = (pilot ? 4.5f : 7.f) * w_pos * air * lock;
-      edge_r = lead * clampf(tgt_vr - cmd_vr_f_, -.65f, .65f);
-      edge_p = lead * clampf(cmd_vf_f_ - tgt_vf, -.65f, .65f);
+      // 速度指令与加速度前馈分别平滑，不向角速率环注入按键脉冲。
+      const float dvf = -cmd_pitch_rad * 5.95f - cmd_vf_f_;
+      const float dvr = cmd_roll_rad * 5.95f - cmd_vr_f_;
+      const float a_cmd = dt / (.14f + dt);
+      cmd_vf_f_ += a_cmd * dvf;
+      cmd_vr_f_ += a_cmd * dvr;
+      const float a_acc = dt / (.060f + dt);
+      cmd_af_ += a_acc * (clampf(dvf / .14f, -1.25f, 1.25f) - cmd_af_);
+      cmd_ar_ += a_acc * (clampf(dvr / .14f, -1.25f, 1.25f) - cmd_ar_);
+      if (land_active_) cmd_vf_f_ = cmd_vr_f_ = cmd_af_ = cmd_ar_ = 0;
+      const float cmd_af = cmd_af_, cmd_ar = cmd_ar_;
       const float cmd_vf = cmd_vf_f_;
       const float cmd_vr = cmd_vr_f_;
       const float cmd_vx = heading_x_ * cmd_vf - heading_y_ * cmd_vr;
@@ -819,8 +927,8 @@ class CfEkfController {
       // V6.6-robust 零相位滞后速度反馈（直接用 EKF 融合速度 s.vx/s.vy，最大化相位裕度与抗干扰鲁棒性！）
       float evx = sp_vx - s.vx;
       float evy = sp_vy - s.vy;
-      float w_i = auth * w_pos * air * lock;
-      const float maxTilt = .075f + air * (.045f + .060f * lock);
+      float w_i = auth * w_pos * air * lock * (1.f - fminf(1.f, 2.f * manual_));
+      const float maxTilt = .075f + air * lock * (.023f + .046f * fast_);
       // 小误差降低光流噪声回授，强风、手飞与制动恢复速度阻尼。沿用原倾角限幅。
       const float e2 = evx*evx + evy*evy;
       const float calm = (1.f - manual_) * (1.f - traj_blend_) * air * lock;
@@ -828,14 +936,14 @@ class CfEkfController {
       const float gust = clampf((s.pz - .30f) * 10.f, 0.f, 1.f) *
                          clampf((damp_x_*damp_x_ + damp_y_*damp_y_ - .004f) * 50.f, 0.f, 1.f);
       const float boost = manual_ + calm * gust;
-      const float vel_k = kp_v_eff * (1.f - .86f * calm / (1.f + 50.f * e2)) + (pilot ? .24f : .38f) * boost;
+      const float vel_k = kp_v_eff * (1.f - .86f * calm / (1.f + 50.f * e2)) + (.122f - 0.125f / (1.f + 90.f * e2)) * boost;
       // 小速度时仍需制动阻尼。只对速度低通，避免把锁点位置噪声引入慢速回摆。
       const float smooth = dt / (.080f + dt);
       damp_x_ += smooth * (s.vx - damp_x_);
       damp_y_ += smooth * (s.vy - damp_y_);
       const float damping = .105f * calm * (1.f - gust);
-      const float sat_ff_x = (1.05f * ff_ax + .38f * cmd_ax + .18f * cmd_vx) * air / G - damping * damp_x_;
-      const float sat_ff_y = (1.05f * ff_ay + .38f * cmd_ay + .18f * cmd_vy) * air / G - damping * damp_y_;
+      const float sat_ff_x = (1.05f * ff_ax + .32f * cmd_ax + .54f * cmd_vx) * air / G - damping * damp_x_;
+      const float sat_ff_y = (1.05f * ff_ay + .32f * cmd_ay + .54f * cmd_vy) * air / G - damping * damp_y_;
       const bool sat_x = fabsf(vel_k * evx + ivx_ + sat_ff_x) > maxTilt;
       const bool sat_y = fabsf(vel_k * evy + ivy_ + sat_ff_y) > maxTilt;
       if (!sat_x || (evx * ivx_ < 0.0f)) {
@@ -848,40 +956,53 @@ class CfEkfController {
       const float tilt_y = vel_k * evy + ivy_ + sat_ff_y;
       const float forward = heading_x_ * tilt_x + heading_y_ * tilt_y;
       const float right = -heading_y_ * tilt_x + heading_x_ * tilt_y;
-      // #011 轻量扰动观测器（DOB）：在空中稳定悬停时缓慢学习并抵消恒定重心偏心或空调侧风
-      if (air > 0.8f && w_pos > 0.8f && fabsf(evx) < 0.15f && fabsf(evy) < 0.15f) {
-        const float dob_k = 0.08f * dt;
-        s.dob_p = clampf(s.dob_p + dob_k * (-forward - s.dob_p), -0.055f, 0.055f);
-        s.dob_r = clampf(s.dob_r + dob_k * (right - s.dob_r), -0.055f, 0.055f);
+      // 仅在可信静悬时移交世界积分，正交变换后从原积分中扣除实际接收量。
+      // 低速比力提供配平的独立观测。转向、平移与下降阶段冻结。
+      if (w_i > .75f && manual_ < .01f && !pilot && !land_active_ && !absolute_target_ &&
+          !traj_mode && fabsf(gz_rps) < .10f && fabsf(s.vz) < .12f && s.vx*s.vx+s.vy*s.vy < .01f) {
+        const float ir = heading_x_ * ivy_ - heading_y_ * ivx_;
+        const float ip = -heading_x_ * ivx_ - heading_y_ * ivy_;
+        const float cap = .07853982f;
+        const float dr = clampf(s.dob_r + dt * ir, -cap, cap) - s.dob_r;
+        const float dp = clampf(s.dob_p + dt * ip, -cap, cap) - s.dob_p;
+        ivx_ += heading_x_ * dp + heading_y_ * dr;
+        ivy_ += heading_y_ * dp - heading_x_ * dr;
+        s.dob_r = clampf(s.dob_r + dr + .85f * dt * (quiet_r_ - s.dob_r), -cap, cap);
+        s.dob_p = clampf(s.dob_p + dp + .85f * dt * (quiet_p_ - s.dob_p), -cap, cap);
       }
-      pos_p = clampf((-forward + 0.18f * s.dob_p) * w_pos, -maxTilt, maxTilt);
-      pos_r = clampf((right + 0.18f * s.dob_r) * w_pos, -maxTilt, maxTilt);
+      pos_p = -forward * w_pos;
+      pos_r = right * w_pos;
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);
-      cmd_vf_f_ = cmd_vr_f_ = 0.0f;
+      cmd_vf_f_ = cmd_vr_f_ = cmd_af_ = cmd_ar_ = fast_ = 0.f;
+      pilot_prev_ = false;
       manual_ = 0;
       damp_x_ = damp_y_ = 0.f;
     }
 
     const float direct_stick = use_pos_hold ? air * (1.0f - w_pos) : 1.0f;
     // 光流权重不足时的直接倾角通道也走同一条输入斜坡，避免按键边沿穿透。
-    const float stick_p = use_pos_hold ? -cmd_vf_f_ / 6.3f : cmd_pitch_rad;
-    const float stick_r = use_pos_hold ? cmd_vr_f_ / 6.3f : cmd_roll_rad;
-    float sp_pitch = clampf(pos_p + direct_stick * stick_p, -0.35f, 0.35f);
-    float sp_roll = clampf(pos_r + direct_stick * stick_r, -0.35f, 0.35f);
-
+    const float stick_p = use_pos_hold ? -cmd_vf_f_ / 5.95f : cmd_pitch_rad;
+    const float stick_r = use_pos_hold ? cmd_vr_f_ / 5.95f : cmd_roll_rad;
+    // 每轴在机体配平两侧留出等量机动空间，直通与光流通道共用包络。
+    const float tr = use_pos_hold ? air * s.dob_r : 0.f;
+    const float tp = use_pos_hold ? air * s.dob_p : 0.f;
+    const float limit = use_pos_hold ? .098f + .046f * fast_ : .35f;
+    const float lim_p = fminf(limit, .14f + .05f * fast_ - fabsf(tp));
+    const float lim_r = fminf(limit, .14f + .05f * fast_ - fabsf(tr));
+    float sp_pitch = tp + clampf(pos_p + direct_stick * stick_p, -lim_p, lim_p);
+    float sp_roll = tr + clampf(pos_r + direct_stick * stick_r, -lim_r, lim_r);
     target_native_roll = sp_roll;
     target_native_pitch = sp_pitch;
-    // 目标微分与手飞边沿分开，避免将光流量化误差放大到手飞前馈通道。
     const float a_ff = dt / (0.035f + dt);
     d_sp_r_ += a_ff * (clampf((sp_roll - prev_sp_r_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_r_);
     d_sp_p_ += a_ff * (clampf((sp_pitch - prev_sp_p_) / fmaxf(dt, 0.0005f), -3.0f, 3.0f) - d_sp_p_);
     prev_sp_r_ = sp_roll;
     prev_sp_p_ = sp_pitch;
-    const float ff_att_w = .10f + .12f * traj_blend_ + .21f * manual_;
-    float sp_gr = kp_att * (sp_roll - s.roll) + ff_att_w * d_sp_r_ + edge_r;
-    float sp_gp = kp_att_p * (sp_pitch - s.pitch) + ff_att_w * d_sp_p_ + edge_p;
+    const float ff_att_w = .10f + .12f * traj_blend_ + .15f * manual_;
+    float sp_gr = kp_att * (sp_roll - s.roll) + ff_att_w * d_sp_r_ + s.pitch * yaw_cmd_f_;
+    float sp_gp = kp_att_p * (sp_pitch - s.pitch) + ff_att_w * d_sp_p_ - s.roll * yaw_cmd_f_;
 
     // 两级低通之差估计执行器尚未释放的中频速率，直流配平仍由真实角速率误差积分。
     const float gx_raw = gx_rps - s.gx_bias + trim_gx_;
@@ -1004,7 +1125,10 @@ class CfEkfController {
   FlowGyroDelay gyro_delay_;
   uint32_t sample_us_ = 0;
   bool predicted_z_ = false;
-  float az_bias_ = 0.0f;
+  float az_bias_ = 0.0f, ground_bias_ = 0, flat_time_ = 0;
+  float terrain_z_ = 0, clearance_lift_ = 0, slope_f_ = 0;
+  float baro_z_ = 0, baro_v_ = 0, baro_error_ = 0, baro_pad_ = .02f, baro_age_ = 1;
+  bool baro_ready_ = false, slope_active_ = false;
   float d_sp_r_ = 0.0f, d_sp_p_ = 0.0f;
   float sp_px_f_ = 0.0f, sp_py_f_ = 0.0f, v_sp_x_ = 0.0f, v_sp_y_ = 0.0f, a_sp_x_ = 0.0f, a_sp_y_ = 0.0f;
   float taiji_t_ = 0.0f;
@@ -1018,7 +1142,9 @@ class CfEkfController {
   float last_uR_ = 0, last_uP_ = 0, uR_lag_ = 0, uP_lag_ = 0;
   float cmd_vf_f_ = 0, cmd_vr_f_ = 0;
   float traj_blend_ = 0.0f;
-  float manual_ = 0;
+  float manual_ = 0, fast_ = 0;
+  float cmd_af_ = 0, cmd_ar_ = 0, quiet_r_ = 0, quiet_p_ = 0;
+  bool pilot_prev_ = false;
   float damp_x_ = 0, damp_y_ = 0;
   float imu_temp_ref_ = 25.0f, temp_gz_comp_ = 0.0f;
   bool imu_temp_init_ = false;
