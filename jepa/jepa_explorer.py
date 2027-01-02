@@ -310,7 +310,13 @@ class JEPAFullExplorer:
 
         look_idx = min(4, len(self.path) - 1)
         tx, ty = self._g2w(*self.path[look_idx])
-        desired_yaw = math.atan2(ty - py, tx - px)
+        path_yaw = math.atan2(ty - py, tx - px)
+        path_yaw_err = (path_yaw - yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
+        # 主动视线左右扫视（Active Visual Gaze Sweep）：
+        # 平移继续沿路径笔直丝滑推进，机头柔和左右轻扫 ±36°（返航 ±18°），把单目 55° 视野扩成 125° 广角，彻底看到左右两侧椅子与障碍！
+        sweep_amp = 0.62 if self.mode == "EXPLORE" else 0.30
+        sweep_off = sweep_amp * math.sin(self.step_cnt * 0.22)
+        desired_yaw = path_yaw + sweep_off
         yaw_err = (desired_yaw - yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
 
         # 势场丝滑避障 + Pure-Pursuit 连续过弯（永远不停下来看两眼！）
@@ -333,10 +339,9 @@ class JEPAFullExplorer:
                     self.bad_frontiers.add(self.path[-1])
                 self.path = []
 
-        # 2. 连续滑行速度：转弯时自然收一点油门（绝不刹停看两眼！），贴墙时柔和侧滑弧线脱开（绝不顶墙）
-        base_yaw = float(np.clip(yaw_err * 0.90, -0.58, 0.58))
+        # 2. 连续滑行速度：平移严格按路径方向 path_yaw_err 分解（斜飞/侧移保持轨迹笔直），机头独立完成左右主动扫视！
+        base_yaw = float(np.clip(yaw_err * 0.95, -0.62, 0.62))
         target_yaw_r = float(np.clip(avoid_yaw if avoiding else base_yaw, -0.75, 0.75))
-        align = max(0.0, math.cos(yaw_err))
         if avoiding and (cur_clr[1] < 0.42 or fwd_coll_p > 0.50):
             target_vf = -0.05  # 遇墙柔和弧线侧滑脱开，绝不死顶墙面
             target_yaw_r = 0.72 * self.turn_bias
@@ -345,8 +350,9 @@ class JEPAFullExplorer:
             target_vf = 0.15 * max(0.40, min(1.0, (cur_clr[1] - 0.30) / 0.35))
             target_vl = 0.08 * self.turn_bias
         else:
-            target_vf = min(0.24, max(0.11, 0.24 * (0.42 + 0.58 * align)))
-            target_vl = float(np.clip(0.08 * math.sin(yaw_err), -0.08, 0.08))
+            cruise = 0.22 if self.mode == "EXPLORE" else 0.16
+            target_vf = cruise * math.cos(path_yaw_err)
+            target_vl = cruise * math.sin(path_yaw_err)
 
         # 一阶惯性动量滤波：让速度和转向像鸟一样顺滑连贯，零顿挫！
         self.v_fwd_smooth = 0.55 * self.v_fwd_smooth + 0.45 * target_vf
@@ -912,7 +918,7 @@ def run_real_drone(duration_s=50.0, bound_r=1.20):
     finally:
         time.sleep(0.8)
         stop_ev.set()
-        rec_t.join(timeout=3.0)
+        rec_t.join(timeout=35.0)
         try:
             http_post("/api/mode?m=0", timeout=2.0)
         except Exception:
@@ -1060,7 +1066,7 @@ def run_onboard_jepa_viewer(duration_s=40.0):
     finally:
         time.sleep(0.8)
         stop_ev.set()
-        rec_t.join(timeout=3.0)
+        rec_t.join(timeout=35.0)
         try:
             urllib.request.urlopen(urllib.request.Request(f"http://{drone_ip}/api/mode?m=0", data=b"", method="POST"), timeout=2.0).read()
         except Exception:
