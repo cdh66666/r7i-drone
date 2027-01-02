@@ -53,8 +53,8 @@ static float g_stuckRefX = 0.0f, g_stuckRefY = 0.0f;
 static uint32_t g_stuckMs = 0;
 static volatile bool g_otaConfirmed = false;
 // #090 在线热调参数（持久化到 NVS）+ #073 ADC 分压校准 + #093 可选轻量 API 鉴权 Token
-static volatile float g_paramAvoidM = 0.32f;
-static volatile float g_paramCruiseSpd = 0.30f;
+static volatile float g_paramAvoidM = 0.25f;
+static volatile float g_paramCruiseSpd = 0.32f;
 static volatile float g_vbatScale = 1.0f;
 static char g_apiToken[36] = "";
 // #059 降落后 Core 0 异步写入 NVS 悬停油门基准
@@ -385,18 +385,18 @@ static void ctrl_task(void* arg) {
               }
             } else if (hard_avoid || stuck_escape) {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-              const float vf_t = (jc < 0.20f) ? -0.05f : 0.04f;
-              const float vl_t = 0.12f * g_autoBias;
+              const float vf_t = (jc < 0.18f) ? -0.06f : 0.03f;
+              const float vl_t = 0.14f * g_autoBias;
               vxt = cy * vf_t - sy * vl_t;
               vyt = sy * vf_t + cy * vl_t;
-              yr_t = 0.42f * g_autoBias;
+              yr_t = 0.78f * g_autoBias;  // 果断转身离开死角，朝向开阔走廊
             } else if (soft_avoid) {
               const float cy = cosf(bs.yaw), sy = sinf(bs.yaw);
-              const float vf_t = fminf(0.20f, g_paramCruiseSpd * 0.7f);
-              const float vl_t = 0.07f * g_autoBias;
+              const float vf_t = fminf(0.22f, g_paramCruiseSpd * 0.75f);
+              const float vl_t = 0.08f * g_autoBias;
               vxt = cy * vf_t - sy * vl_t;
               vyt = sy * vf_t + cy * vl_t;
-              yr_t = 0.28f * g_autoBias;
+              yr_t = 0.45f * g_autoBias;
             } else if (dist_t > 0.22f) {
               const float spd = fminf(g_paramCruiseSpd, fmaxf(0.18f, dist_t * 0.75f));
               vxt = (dx_t / dist_t) * spd;
@@ -769,9 +769,9 @@ static void init_camera_core0() {
       s->set_exposure_ctrl(s, 1);
       s->set_aec2(s, 1);
       s->set_gain_ctrl(s, 1);
-      // #033 室内逆光稳定性优化：压低 1 档曝光补偿并限制增益上限，防止对着窗户或白墙过曝发白
-      s->set_ae_level(s, -1);
-      s->set_gainceiling(s, GAINCEILING_4X);
+      // 保持与 TinyJEPA-S3 v5 训练域一致的室内明亮曝光，同时开 BPC/WPC 抑制噪点
+      s->set_ae_level(s, 0);
+      s->set_gainceiling(s, GAINCEILING_8X);
       s->set_bpc(s, 1);
       s->set_wpc(s, 1);
     }
@@ -844,12 +844,12 @@ static void vision_task(void* arg) {
           const float mean_lum = lum_sum * (1.0f / 48.0f);
           const bool frame_valid = (mean_lum > 0.07f && mean_lum < 0.94f);
           static int prev_edges = 0;
-          const bool looming = (strong_edges >= 14 && (strong_edges - prev_edges) >= 7);
+          const bool looming = (strong_edges >= 22 && (strong_edges - prev_edges) >= 10);
           prev_edges = strong_edges;
           g_visEdges = (uint32_t)strong_edges;
 
           float jc_fused = jp.clr_c;
-          if (strong_edges >= 18 || looming || glass_glint >= 5) jc_fused = fminf(jc_fused, 0.28f);
+          if (strong_edges >= 28 || looming || glass_glint >= 12) jc_fused = fminf(jc_fused, 0.24f);
 
           AiSnap ai_cur;
           portENTER_CRITICAL(&mutexAi);
@@ -1068,7 +1068,7 @@ static int telemetry(char* b, size_t len, bool full) {
     const unsigned long ctrlStk = g_ctrlTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_ctrlTaskHandle) : 0ul;
     const unsigned long visStk = g_visTaskHandle ? (unsigned long)uxTaskGetStackHighWaterMark(g_visTaskHandle) : 0ul;
     int k = snprintf(b + n, len - n,
-                     ",\"ver\":\"r7i-hover-v6.4-pro\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
+                     ",\"ver\":\"r7i-hover-v6.6-robust\",\"drdyIrq\":%lu,\"minUs\":%lu,\"maxUs\":%lu,"
                      "\"execUs\":%lu,\"execMaxUs\":%lu,\"mavHz\":%.1f,\"camOk\":%d,\"camErr\":%d,"
                      "\"camFrames\":%lu,\"camFps\":%.1f,\"visDx\":%.2f,\"visDy\":%.2f,\"visConf\":%.1f,"
                      "\"visMs\":%.2f,\"visEdges\":%lu,\"kf\":%d,\"visMode\":%d,"
@@ -1291,12 +1291,25 @@ static uint8_t scan_best_channel(int scores[14], int* outApCount) {
 }
 
 static esp_err_t mode_post_handler(httpd_req_t* req) {
-  if (armed()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "armed");
+  // 允许空中在 m=0(纯悬停) 与 m=5(纯机载AI探索) 之间无缝切换，实现一次起飞完成全部试验！
   char q[32] = {}, v[8] = {};
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
       httpd_query_key_value(q, "m", v, sizeof(v)) == ESP_OK) {
     int m = atoi(v);
-    if (m >= 0 && m <= 5) g_visMode = (uint8_t)m;
+    if (m >= 0 && m <= 5) {
+      if (armed() && m != 0 && m != 5) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "armed");
+      if (m == 5 && g_visMode != 5) {
+        // 空中切入路线 B 时以当前位置重置探索计时器与起飞缓冲，立即丝滑出发
+        Snapshot s = snapshot();
+        g_autoPx = s.s.px; g_autoPy = s.s.py; g_autoVx = g_autoVy = g_autoYaw = 0.0f;
+        g_autoAvoidLatch = false;
+        g_stuckRefX = s.s.px; g_stuckRefY = s.s.py; g_stuckMs = s.ms;
+        portENTER_CRITICAL(&mutexAi);
+        g_ai.autoStartMs = s.ms;
+        portEXIT_CRITICAL(&mutexAi);
+      }
+      g_visMode = (uint8_t)m;
+    }
   }
   char out[48];
   snprintf(out, sizeof(out), "{\"ok\":1,\"visMode\":%u}", (unsigned)g_visMode);

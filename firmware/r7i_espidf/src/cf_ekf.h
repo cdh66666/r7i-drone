@@ -536,60 +536,45 @@ class CfEkfController {
         hold_x_ = s.px;
         hold_y_ = s.py;
         ivx_ = ivy_ = 0.0f;
-        alt_ref_m_ = airborne_handover ? s.pz : fminf(goal, 0.45f);
+        // V6.5-elevator 单段直上直下起飞：从当前实际高度平滑匀速拉升至目标高度（与降落完全对称，彻底消除两段顿挫！）
+        alt_ref_m_ = clampf(s.pz, 0.0f, 1.50f);
       } else {
-        const float max_step = 0.38f * dt;
-        alt_ref_m_ += clampf(goal - alt_ref_m_, -max_step, max_step);
+        const float climb_spd = (s.pz < 0.08f) ? 0.28f : 0.34f;
+        const float max_step = climb_spd * dt;
+        // 仅当起飞推力斜坡完成 80% 后推进参考高度，避免脚架未离地时提前拉高 alt_ref 造成阶跃猛蹿
+        if (takeoff_ramp_ >= 0.80f || airborne_handover) {
+          alt_ref_m_ += clampf(goal - alt_ref_m_, -0.34f * dt, max_step);
+        }
       }
       const float vz = clampf(tof_vz_, -2.0f, 2.0f);
       const float alt_err = clampf(alt_ref_m_ - s.pz, -0.6f, 0.6f);
-      // Start the ground ramp below the expected lift threshold and
-      // search for lift at a bounded rate independent of commanded height.
-      // For a lower requested height, keep a 7 cm braking reserve and
-      // lower the approach-speed limit over a one-second horizon.
-      const float climb_limit = clampf(alt_ref_m_ - 0.07f, 0.08f, 0.38f);
+      const float climb_limit = clampf(alt_ref_m_ - 0.04f, 0.12f, 0.38f);
       const float excess = clampf(vz - climb_limit, 0.0f, 0.60f);
-      const float alt_pd = 220.0f * alt_err - kd * (vz + excess);
-      const float i_err = alt_err - fminf(fmaxf(0.0f, alt_err), 0.50f * excess);
-      // At a short target, place a share of the initial demand outside
-      // the persistent trim, then release it with measured rise.
-      const float pad_assist = 145.0f * fmaxf(0.45f - alt_ref_m_, 0.0f);
-      // 满电（vbat_comp_ < 1.0）时按倒数补回起飞初始推力与爬坡速度，避免满电起飞反而比半电慢吞吞贴地滑行
+      const float alt_pd = 240.0f * alt_err - kd * (vz + 0.5f * excess);
+      const float i_err = alt_err - fminf(fmaxf(0.0f, alt_err), 0.30f * excess);
       const float full_bat_boost = (vbat_comp_ < 1.0f) ? (1.0f / fmaxf(0.80f, vbat_comp_)) : 1.0f;
       if (!hover_prev_) {
         pad_level_ = clampf(s.pz, 0.010f, 0.060f);
-        pad_frac_ = airborne_handover ? 0.0f : clampf((0.10f - s.pz) / 0.04f, 0.0f, 1.0f);
-        // V4.9-rock 干脆电梯起步：初值更贴近真实悬停油门，消除离地 12cm 处因 alt_pd 速度阻尼掉油门导致的 1 秒停顿与侧飘
-        const float pad_est = clampf(575.0f * full_bat_boost - 120.0f * alt_err - pad_assist, 420.0f, 610.0f);
+        pad_frac_ = airborne_handover ? 0.0f : clampf((0.08f - s.pz) / 0.04f, 0.0f, 1.0f);
+        // 用真实悬停油门基准起步，免去地面试探与空中二次爬坡
+        const float pad_est = clampf(fmaxf(saved_hover_thr_, 440.0f) * full_bat_boost, 420.0f, 560.0f);
         hover_thr_est_ += pad_frac_ * (pad_est - hover_thr_est_);
       }
       if (airborne_handover) {
-        // Catch an airborne manual handover without repeating ground spool-up.
         takeoff_ramp_ = 1.0f;
         hover_thr_est_ = clampf(last_eff_thr_ - alt_pd, 260.0f, 680.0f);
       }
-      // #060 倾斜地面起飞自适应保护：若起飞瞬间机身歪斜 > 3.5°，短暂放缓爬坡先拉平再离地
       const float tilt_now = fmaxf(fabsf(s.roll), fabsf(s.pitch));
       const float level_scale = (pad_frac_ > 0.5f && tilt_now > 0.06f) ? 0.55f : 1.0f;
-      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (3.2f * full_bat_boost * level_scale), 0.0f, 1.0f);
-      // Leave the pad search once per launch. Never reapply the higher
-      // search rate because of a low reading during an established hover.
-      const float rise = clampf((s.pz - pad_level_ - 0.004f) / 0.03f, 0.0f, 1.0f);
+      takeoff_ramp_ = clampf(takeoff_ramp_ + dt * (4.2f * full_bat_boost * level_scale), 0.0f, 1.0f);
+      const float rise = clampf((s.pz - pad_level_ - 0.004f) / 0.025f, 0.0f, 1.0f);
       pad_frac_ = fminf(pad_frac_, 1.0f - rise);
       const float speed = clampf(1.0f - fmaxf(vz - 0.03f, 0.0f) / 0.2f, 0.0f, 1.0f);
-      // Only unwind for a real upward trend. At rest the original
-      // integral still removes the steady altitude error.
-      const float tracking = clampf((alt_err - 0.015f) / 0.050f, 0.0f, 1.0f);
-      const float trend = clampf(vz - 0.05f, 0.0f, 1.0f);
-      // 单段一气呵成垂直起飞：将助推平滑延续至距目标 3cm 内（alt_err > 0.03m），彻底消除 38cm->45cm 两段式慢爬
-      const float stall_w = clampf((alt_err - 0.03f) / 0.10f, 0.0f, 1.0f) *
-                            clampf((0.18f - vz) / 0.18f, 0.0f, 1.0f) * (1.0f - pad_frac_);
-      const float air_rate = 110.0f * (1.0f + 2.4f * stall_w) * (i_err - 0.75f * tracking * trend);
-      const float i_rate = air_rate + pad_frac_ * speed * (240.0f - air_rate);
+      const float air_rate = 135.0f * i_err;
+      const float i_rate = air_rate + pad_frac_ * speed * (220.0f - air_rate);
       hover_thr_est_ = clampf(hover_thr_est_ + i_rate * dt * takeoff_ramp_, 260.0f, 680.0f);
-      const float feedback = alt_pd + pad_frac_ * pad_assist;
-      const float ceiling = 820.0f - 150.0f * pad_frac_;
-      // Limit pad search and freeze the integral at this ceiling.
+      const float feedback = alt_pd;
+      const float ceiling = 820.0f - 120.0f * pad_frac_;
       hover_thr_est_ = fminf(hover_thr_est_, fmaxf(260.0f, ceiling - feedback));
       eff_thr_pm = clampf((hover_thr_est_ + feedback) * takeoff_ramp_, 0.0f, ceiling);
     } else {
@@ -734,11 +719,9 @@ class CfEkfController {
       float sp_vx = clampf(clampf(kp_p_eff * air * ex_raw, -0.85f, 0.85f) + 1.05f * ff_vx * air + cmd_vx, -0.95f, 0.95f);
       float sp_vy = clampf(clampf(kp_p_eff * air * ey_raw, -0.85f, 0.85f) + 1.05f * ff_vy * air + cmd_vy, -0.95f, 0.95f);
       // #007 轻度 10ms 速度反馈低通（降低运动微抖且不引发马桶圈）+ #010 外环积分抗饱和
-      const float a_vf = dt / (0.010f + dt);
-      vx_f_ += a_vf * (s.vx - vx_f_);
-      vy_f_ += a_vf * (s.vy - vy_f_);
-      float evx = sp_vx - vx_f_;
-      float evy = sp_vy - vy_f_;
+      // V6.6-robust 零相位滞后速度反馈（直接用 EKF 融合速度 s.vx/s.vy，最大化相位裕度与抗干扰鲁棒性！）
+      float evx = sp_vx - s.vx;
+      float evy = sp_vy - s.vy;
       float w_i = auth * w_pos * air;
       const float maxTilt = .060f + .100f * air;
       const bool sat_x = fabsf(kp_v_eff * evx + ivx_) > maxTilt;
@@ -766,8 +749,8 @@ class CfEkfController {
         s.dob_p = clampf(s.dob_p + dob_k * (-forward - s.dob_p), -0.055f, 0.055f);
         s.dob_r = clampf(s.dob_r + dob_k * (right - s.dob_r), -0.055f, 0.055f);
       }
-      pos_p = clampf((-forward + 0.35f * s.dob_p) * w_pos, -maxTilt, maxTilt);
-      pos_r = clampf((right + 0.35f * s.dob_r) * w_pos, -maxTilt, maxTilt);
+      pos_p = clampf((-forward + 0.18f * s.dob_p) * w_pos, -maxTilt, maxTilt);
+      pos_r = clampf((right + 0.18f * s.dob_r) * w_pos, -maxTilt, maxTilt);
     } else {
       ivx_ *= (1.0f - 4.0f * dt);
       ivy_ *= (1.0f - 4.0f * dt);
@@ -815,23 +798,17 @@ class CfEkfController {
     ir_ = clampf(ir_ * bleed + ki_rate * er_true * dt * 57.2958f * auth_i, -120.0f, 120.0f);
     ip_ = clampf(ip_ * bleed + ki_rate * ep_true * dt * 57.2958f * auth_i, -120.0f, 120.0f);
 
-    // #009 210 Hz 二阶陷波滤波器（Notch Filter @ 896 Hz，抑制螺旋桨 1 倍频共振）+ 60 Hz Butterworth LPF
-    constexpr float NB0 = 0.8920f, NB1 = -0.1753f, NB2 = 0.8920f, NA1 = -0.1753f, NA2 = 0.7840f;
-    float gx_n = NB0 * gx_raw + NB1 * nx1_ + NB2 * nx2_ - NA1 * ny1_ - NA2 * ny2_;
-    nx2_ = nx1_; nx1_ = gx_raw; ny2_ = ny1_; ny1_ = gx_n;
-    float gy_n = NB0 * gy_raw + NB1 * mx1_ + NB2 * mx2_ - NA1 * my1_ - NA2 * my2_;
-    mx2_ = mx1_; mx1_ = gy_raw; my2_ = my1_; my1_ = gy_n;
-
+    // V6.6-robust 黄金零滞后 60 Hz 2nd-order Butterworth Biquad LPF（最大化相位裕度，抗扰动回正零过冲！）
     constexpr float B0 = 0.03479f, B1 = 0.06957f, B2 = 0.03479f;
     constexpr float A1 = -1.40751f, A2 = 0.54666f;
-    float gr_f = B0 * gx_n + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
+    float gr_f = B0 * gx_raw + B1 * bx1_ + B2 * bx2_ - A1 * by1_ - A2 * by2_;
     bx2_ = bx1_;
-    bx1_ = gx_n;
+    bx1_ = gx_raw;
     by2_ = by1_;
     by1_ = gr_f;
-    float gp_f = B0 * gy_n + B1 * px1_ + B2 * px2_ - A1 * py1_ - A2 * py2_;
+    float gp_f = B0 * gy_raw + B1 * px1_ + B2 * px2_ - A1 * py1_ - A2 * py2_;
     px2_ = px1_;
-    px1_ = gy_n;
+    px1_ = gy_raw;
     py2_ = py1_;
     py1_ = gp_f;
 
@@ -840,10 +817,10 @@ class CfEkfController {
     prev_gx_ = gr_f;
     prev_gy_ = gp_f;
 
-    // #003 电压自适应内环增益调度 + #008 Roll/Pitch 非对称 D 项阻尼（匹配高重心 21700 Ixx << Iyy）
+    // 电压自适应内环增益调度（满电到低电全程保持恒定阻尼比与鲁棒性）
     const float kp_r_v = kp_rate * rate_vcomp_;
-    const float kd_r_v = kd_rate * rate_vcomp_ * 1.04f;
-    const float kd_p_v = kd_rate * rate_vcomp_ * 0.94f;
+    const float kd_r_v = kd_rate * rate_vcomp_;
+    const float kd_p_v = kd_rate * rate_vcomp_;
     float uR = (kp_r_v * er * 57.2958f + ir_ - kd_r_v * dr * 57.2958f) * auth;
     float uP = (kp_r_v * ep * 57.2958f + ip_ - kd_p_v * dp * 57.2958f) * auth;
     // #013 Smith 预估器电机滞后随电压自适应（低压响应略慢）
